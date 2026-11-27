@@ -45,7 +45,7 @@ export type MatrixEvent = {
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).
 export type Mentions = { text: string; mentions: string[]; replyTo?: string; error?: string };
 export type Mode = 'codex' | 'claude' | 'pi' | 'grok' | 'manager';
-export type BackendHooks = { releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
+export type BackendHooks = { submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
 
 export type Backend = (mode: Mode, prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[], interact?: Interact, publish?: PublishAction, hooks?: BackendHooks) => Promise<string | BackendReply>;
 export type Steer = (prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[]) => Promise<boolean>;
@@ -132,7 +132,23 @@ export class Bridge {
   private draining = false;
   private retained = new Set<string>();
   private replaying = new Set<string>();
-  private recoveryNotes = new Set<string>();
+  private recoveryCode(event: MatrixEvent): string {
+    return createHash('sha256').update(JSON.stringify([this.options.botId, event.event_id])).digest('hex').slice(0, 12);
+  }
+  private pausedMessages(key: string) {
+    return this.options.state.recoverable(this.options.botId).filter(m => m.attempted &&
+      sessionKey(m.room, m.event) === key && !this.active?.inputIds.includes(m.event.event_id!));
+  }
+  private recoveryList(room: string, events: MatrixEvent[]): string {
+    if (!events.length) return 'No unfinished messages awaiting your choice in this conversation.';
+    return ['These messages may already have produced replies or taken action. To retry one, send its command:',
+      ...events.map(e => {
+        const preview = this.options.shared?.(room)
+          ? `https://matrix.to/#/${encodeURIComponent(room)}/${encodeURIComponent(e.event_id!)}`
+          : (e.content?.body || e.content?.msgtype || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+        return `!recover ${this.recoveryCode(e)} — ${new Date(e.origin_server_ts!).toISOString().slice(0, 16).replace('T', ' ')} UTC — ${preview}`;
+      })].join('\n');
+  }
   private restartNotice?: { room: string; event: MatrixEvent; key: string; session: string };
   private admission = Promise.resolve();
   private avatarUploads = new Map<string, { prompt: string; sender: string; expires: number }>();
@@ -187,22 +203,36 @@ export class Bridge {
     const o = this.options, pending = o.state.recoverable(o.botId);
     this.draining = true;
     try {
-      for (const message of pending) {
+      const notified = new Set<string>();
+      // Show held messages before running potentially long offline tasks.
+      for (const message of pending.filter(m => m.attempted)) {
+        if (this.stopped || o.isStopping?.()) return;
+        const { room, event } = message, key = sessionKey(room, event);
+        o.state.removePending(o.botId, [event.event_id!]);
+        if (this.restartNotice?.key === (o.linkedSession?.(room, event) ?? key)) this.restartNotice = undefined;
+        if (notified.has(key) || !event.sender || !o.isAuthorized(event.sender)) continue;
+        try {
+          if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
+          const events = this.pausedMessages(key).map(m => m.event);
+          if (events.length) await this.reply(room, event, this.recoveryList(room, events));
+          notified.add(key);
+        } catch (error) { o.report(error); notified.add(key); }
+      }
+      for (const message of pending.filter(m => !m.attempted)) {
         if (this.stopped || o.isStopping?.()) break;
         const id = message.event.event_id!;
-        if (!o.state.recoverable(o.botId).some(m => m.event.event_id === id)) continue;
+        if (!o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted)) continue;
         if (!message.event.sender || !o.isAuthorized(message.event.sender) || !(await route(message.room, message.event))) {
           o.state.completeMessages(o.botId, [id]); continue;
         }
         o.state.removePending(o.botId, [id]);
         this.replaying.add(id);
-        if (message.attempted) this.recoveryNotes.add(id);
         try {
           await this.handleMessage(message.room, message.event, false, undefined, true);
           if (!this.retained.has(id)) o.state.completeMessages(o.botId, [id]);
         }
         catch (error) { o.report(error); }
-        finally { this.replaying.delete(id); this.recoveryNotes.delete(id); }
+        finally { this.replaying.delete(id); }
       }
     } finally { this.draining = false; void this.drainQueued().catch(o.report); }
   }
@@ -211,7 +241,8 @@ export class Bridge {
     // Locally created turns are never accepted from Matrix.
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE]) return;
     if (event.type === 'm.reaction') { await this.handleReaction(room, event); return; }
-    if (this.replaying.has(event.event_id!)) return;
+    if (this.replaying.has(event.event_id!) ||
+        (o.recoverMessages && o.state.recoverable(o.botId).some(m => m.attempted && m.event.event_id === event.event_id))) return;
     this.capture(room, event);
     await this.handleMessage(room, event);
     if (o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) o.state.completeMessages(o.botId, [event.event_id]);
@@ -259,7 +290,7 @@ export class Bridge {
   }
 
   private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
-    fromQueue: boolean, batch: MatrixEvent[], admitted: () => void): Promise<void> {
+    fromQueue: boolean, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void> {
     const o = this.options;
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) return;
     const media = isMedia(event.content?.msgtype);
@@ -289,6 +320,19 @@ export class Bridge {
       !o.state.claim(JSON.stringify(['connector-restart', room, event.event_id]))) return;
     const key = sessionKey(room, event);
     const backendKey = o.linkedSession?.(room, event) ?? key;
+    if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
+      const held = this.pausedMessages(key);
+      if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, held.map(m => m.event)));
+      const code = /^!recover ([0-9a-f]{12})$/.exec(prompt)?.[1];
+      const matches = held.filter(m => this.recoveryCode(m.event) === code);
+      if (matches.length !== 1) return this.reply(room, event, 'No matching unfinished message. Send !recover in the original conversation.');
+      // Keep the admission slot until the original input has reserved the bot.
+      // Its own event carries the attachment, reply target and thread.
+      return this.acceptMessage(room, matches[0].event, false, undefined, true, [], admitted, true);
+    }
+    if (manualRetry && (this.busy || this.stopped || o.isStopping?.())) {
+      return this.reply(room, event, 'Wait until the bot is idle, then retry this command.');
+    }
     // Room-state requests may finish out of order. Preserve incoming admission
     // order, then release before any model work so controls/steering can proceed.
     admitted();
@@ -473,7 +517,7 @@ export class Bridge {
       ready, markReady, inputIds: (batch.length ? batch : [event]).map(e => e.event_id!), publication: verb === 'publish', steering: Promise.resolve(), buffered: 0, followups: [], interactions: new Interactions() };
     if (o.recoverMessages) {
       for (const id of current.inputIds) this.retained.add(id);
-      o.state.attempted(o.botId, current.inputIds);
+      o.state.setAttempted(o.botId, current.inputIds, true);
     }
     this.active = current;
     current.typing = o.typing ? taskTyping((typing, timeout, signal) => o.typing!(room, typing, timeout, signal),
@@ -495,11 +539,12 @@ export class Bridge {
       for (const input of batch.length ? batch : [event]) attachments.push(...await this.receive(room, input, current));
       const initialPrompt = batch.length > 1 ? 'Queued messages from the same human in this conversation, in order:\n'
         + JSON.stringify(batch.map(e => ({ id: e.event_id, text: e.content?.body, type: e.content?.msgtype }))) : prompt;
-      let next: Followup | undefined = { prompt: this.recoveryNotes.has(event.event_id!)
-        ? 'Connector recovery after restart: the previous turn for this message did not finish successfully. It may have performed actions or sent replies already. Inspect the existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original message follows:\n\n' + initialPrompt
+      let next: Followup | undefined = { prompt: manualRetry
+        ? 'The sender selected this message for recovery. Its previous turn did not finish successfully. It may have performed actions or sent replies already. Inspect the existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original message follows:\n\n' + initialPrompt
         : initialPrompt, event, attachments };
       while (next) {
         if (next.event !== event) {
+          if (o.recoverMessages) o.state.setAttempted(o.botId, [next.event.event_id!], true);
           try { await o.turnStarted?.(); } catch (error) { o.report(error); }
         }
         controller.signal.throwIfAborted();
@@ -573,6 +618,7 @@ export class Bridge {
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
             onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
         const hooks: BackendHooks = {
+          beforeInputRetry: () => this.authorize(room, current),
           releaseNotes: o.releaseNotes,
           deliveryReceipts: receipts ? () => receipts('attachments') : undefined,
           detached: o.detached ? async (input, callSignal) => {
@@ -752,10 +798,15 @@ export class Bridge {
       current.failed = true;
       current.markReady();
       while (current.buffered) await current.steering;
+      // The backend explicitly declined these updates. Deliver them as fresh
+      // turns even if their predecessor failed, without rerunning that input.
+      if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
+        o.state.requeueUnsent(o.botId, current.followups.map(f => f.event.event_id!));
+      }
       if (current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);
       const summary = o.recoverMessages && !current.cancelled && current.inputIds.some(id => o.state.recoverable(o.botId).some(m => m.event.event_id === id))
-        ? compactErrorMessage(error) + ' Your unfinished messages are saved. Restart Riftjack to resume them; actions already performed may need checking.'
+        ? compactErrorMessage(error) + ' Your unfinished messages are saved. Send !recover here to choose one to retry. Check any actions already performed.'
         : controller.signal.aborted
         ? `Task ${timedOut ? 'timed out' : 'cancelled'}. Pending follow-ups were discarded. Changes already made are retained.`
         : compactErrorMessage(error) + (current.followups.length ? ' Pending follow-ups were not run; please resend them.' : '');
@@ -865,7 +916,7 @@ export class Bridge {
     if (o.recoverMessages) {
       this.retained.add(event.event_id!);
       active.inputIds.push(event.event_id!);
-      o.state.attempted(o.botId, [event.event_id!]);
+      o.state.setAttempted(o.botId, [event.event_id!], true);
     }
     active.buffered++;
     const operation = active.steering.then(async () => {
@@ -876,7 +927,10 @@ export class Bridge {
       await this.authorize(room, active);
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,
         active.backendKey, active.controller.signal, active.sender, attachments);
-      if (!accepted) active.followups.push({ prompt, event, attachments });
+      if (!accepted) {
+        if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);
+        active.followups.push({ prompt, event, attachments });
+      }
       try {
         if (!feedback) await this.reply(room, event, accepted ? 'Added your message to the current task.' : o.queuedUpdateMessage || 'The current task is finishing. Your message will be processed next.');
       } catch (error) { o.report(error); }
@@ -884,7 +938,9 @@ export class Bridge {
       active.inputIds = active.inputIds.filter(id => id !== event.event_id);
       o.report(error);
       const message = active.controller.signal.aborted ? 'Your update was not applied because the task was stopped.'
-        : errorMessage(error, 'Could not confirm delivery of your update to the agent') + ' Please check the task result before resending.';
+        : errorMessage(error, 'Could not confirm delivery of your update to the agent') + (o.recoverMessages
+          ? ` Check the task result. To retry this update once the bot is idle, send !recover ${this.recoveryCode(event)}.`
+          : ' Please check the task result before resending.');
       try { await this.reply(room, event, message); } catch (replyError) { o.report(replyError); }
     }).finally(() => { active.buffered--; });
     active.steering = operation;

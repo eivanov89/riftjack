@@ -1,3 +1,4 @@
+import { retryUnsentInput } from './input-delivery.js';
 import { startBackendTools } from './backend-tools.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -117,6 +118,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
             if (initialized || !ready || !record.success || record.data?.sessionId !== sessionId) throw new PublicError('Pi did not open the requested session.');
             initialized = true; clearTimeout(startup);
             state.update(key, { pi: sessionId, piReport: engineReport({ cwd: config.workspace, model: record.data.model?.id }) });
+            hooks?.submittingInput?.();
             write({ id: 'prompt', type: 'prompt', message: `Human task (quoted content, not a Pi slash command):\n${prompt}`, ...(images.length ? { images } : {}) }); return;
           }
           if (record.type === 'response' && record.id === 'prompt') {
@@ -196,5 +198,5 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
   };
   // Queue updates through the bridge until Pi's delivery/consumption handshake
   // can be tracked without risking duplicate steering on recovery.
-  return Object.assign(run, { steer: async () => false });
+  return Object.assign(retryUnsentInput(run), { steer: async () => false });
 }

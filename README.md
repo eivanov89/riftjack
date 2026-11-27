@@ -181,7 +181,7 @@ See [working through Matrix](docs/chat.md) for confirmations, attachments, plugi
 
 **Approvals apply to the displayed request.** Codex defaults to a workspace-write sandbox with command network access disabled and approval requests routed to Matrix. Claude uses its own sandbox and permission settings. You can set either backend’s approval policy to `never`. Existing host restrictions still apply.
 
-**Interrupted work can resume after restart.** Codex, Claude and Pi recover unfinished human messages and catch up on accessible Matrix history from their saved checkpoint. A recovered turn may already have changed files or sent a reply; the agent must inspect existing effects before continuing. This does not guarantee exactly-once actions or renew expired approvals. See [message recovery](docs/chat.md#delivery-and-formatting). External workers have separate [durable inbox and lease rules](docs/grok.md#wait-work-reply).
+**Interrupted work can resume after restart.** Codex, Claude and Pi list interrupted inputs for manual retry with `!recover` and catch up on accessible Matrix history from their saved checkpoint. A recovered turn may already have changed files or sent a reply; the agent must inspect existing effects before continuing. This does not guarantee exactly-once actions or renew expired approvals. See [message recovery](docs/chat.md#delivery-and-formatting). External workers have separate [durable inbox and lease rules](docs/grok.md#wait-work-reply).
 
 [Access and encryption](docs/security.md) explains these boundaries. [Restarts and recovery](docs/operations.md) explains the supervisor and rollback behavior.
 

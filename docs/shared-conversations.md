@@ -316,8 +316,8 @@ keep their observer role. Human control remains tied to the configured owner.
   The queue accepts 20 messages and explicitly reports overflow.
 
 Queued messages survive restart and access is checked again before execution.
-Unfinished human messages are recovered after restart with a warning to inspect
-actions that may already have happened. Codex and Claude catch up on accessible
+After restart, previously attempted human messages wait for the original sender
+to select them with `!recover ID` in the same room and thread. Codex and Claude catch up on accessible
 Matrix history from their saved synchronization checkpoint. Deleted history or
 messages for which the bot has no decryption keys cannot be recovered.
 

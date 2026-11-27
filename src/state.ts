@@ -53,8 +53,8 @@ export class State {
     messages.push({ ...message, attempted: false }); this.save();
   }
   recoverable(bot: string): Recoverable[] { return [...this.data.messages?.[bot] ?? []]; }
-  attempted(bot: string, ids: string[]) {
-    for (const message of this.data.messages?.[bot] ?? []) if (ids.includes(message.event.event_id!)) message.attempted = true;
+  setAttempted(bot: string, ids: string[], attempted: boolean) {
+    for (const message of this.data.messages?.[bot] ?? []) if (ids.includes(message.event.event_id!)) message.attempted = attempted;
     this.save();
   }
   completeMessages(bot: string, ids: string[]) {
@@ -67,7 +67,8 @@ export class State {
     this.data.seen = this.data.seen.slice(-10_000); this.save();
   }
   removePending(bot: string, ids: string[]) {
-    if (this.data.pending?.[bot]) this.data.pending[bot] = this.data.pending[bot].filter(m => !ids.includes(m.event.event_id!));
+    if (!this.data.pending?.[bot]?.some(m => ids.includes(m.event.event_id!))) return;
+    this.data.pending[bot] = this.data.pending[bot].filter(m => !ids.includes(m.event.event_id!));
     this.save();
   }
   cancelMessages(bot: string, room: string, sender: string, thread: string | null) {
@@ -88,6 +89,15 @@ export class State {
     const queue = (this.data.pending ??= {})[bot] ??= [];
     if (queue.length >= 20) return false;
     queue.push(message); this.save(); return true;
+  }
+  requeueUnsent(bot: string, ids: string[]) {
+    // Live updates were already admitted while the failed turn was running.
+    // Keep their place ahead of work waiting for that turn to finish.
+    const updates = this.recoverable(bot).filter(m => !m.attempted && ids.includes(m.event.event_id!));
+    if (!updates.length) return;
+    const pending = this.data.pending ??= {};
+    pending[bot] = [...updates, ...(pending[bot] ?? []).filter(m => !ids.includes(m.event.event_id!))];
+    this.save();
   }
   dequeueBatch(bot: string): Pending[] {
     const queue = this.data.pending?.[bot];

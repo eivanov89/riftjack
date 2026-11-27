@@ -1,3 +1,4 @@
+import { retryUnsentInput } from './input-delivery.js';
 import { startReleaseNotesMcp, RELEASE_NOTES_SERVER } from './release-notes-mcp.js';
 import { startBackendTools } from './backend-tools.js';
 import { startDetachedMcp, DETACHED_SERVER } from './detached-mcp.js';
@@ -233,6 +234,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       }
       const initialCheckpoint = checkpoint.notice();
       const restoreInput = initialCheckpoint ? '\n\n' + await checkpoint.deliveryText(initialCheckpoint) : '';
+      hooks?.submittingInput?.();
       const started = await server.request<{ turn: Turn }>('turn/start', {
         threadId: current.threadId, input: input(prompt + restoreInput, attachments),
         // Explicit settings also override values persisted in resumed threads.
@@ -297,5 +299,5 @@ export function createCodexBackend(configuration: Config | (() => Config), state
     current.steering.add(request);
     try { return await request; } finally { current.steering.delete(request); }
   };
-  return Object.assign(run, { steer });
+  return Object.assign(retryUnsentInput(run), { steer });
 }

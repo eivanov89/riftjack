@@ -1,3 +1,4 @@
+import { retryUnsentInput } from './input-delivery.js';
 import { startReleaseNotesMcp, RELEASE_NOTES_SERVER, RELEASE_NOTES_TOOL } from './release-notes-mcp.js';
 import { startBackendTools } from './backend-tools.js';
 import { startDetachedMcp, DETACHED_SERVER, DETACHED_TOOL } from './detached-mcp.js';
@@ -60,12 +61,12 @@ export function claudeEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-type ClaudeInput = { write: (message: object) => void; end: () => void };
+type ClaudeInput = { write: (message: object) => boolean; end: () => void };
 
 // keepOpen leaves stdin open after input so control responses and live updates
 // can be written; consume must call end(). started receives the input at once.
 function runClaude(config: Config, args: string[], signal: AbortSignal, consume: (line: string, stdin: ClaudeInput) => void, input?: string, keepOpen = false,
-  started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0]): Promise<{ code: number; diagnostic: string }> {
+  started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0], submittingInput?: () => void): Promise<{ code: number; diagnostic: string }> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe' });
@@ -87,7 +88,11 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       stop();
     });
     const stdin: ClaudeInput = {
-      write: message => { if (!child.stdin.writableEnded) child.stdin.write(JSON.stringify(message) + '\n'); },
+      write: message => {
+        if (!child.stdin.writable) return false;
+        child.stdin.write(JSON.stringify(message) + '\n');
+        return true;
+      },
       end: () => { if (!child.stdin.writableEnded) child.stdin.end(); },
     };
     // Raw diagnostics stay in a bounded owner-only host journal, never in chat.
@@ -109,6 +114,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       else resolve({ code, diagnostic: diagnostic.hint() });
     });
     if (signal.aborted) abort();
+    if (child.pid) submittingInput?.();
     if (keepOpen) child.stdin.write(input ?? ''); else child.stdin.end(input);
     started?.(stdin);
   });
@@ -303,7 +309,10 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       if (!accepting || steerSignal.aborted) return false;
       const uuid = randomUUID();
       const acknowledged = new Promise<boolean>((resolve, reject) => updates.set(uuid, { resolve, reject }));
-      stdinRef.write({ type: 'user', uuid, message });
+      if (!stdinRef.write({ type: 'user', uuid, message })) {
+        updates.delete(uuid);
+        return false; // No bytes submitted. The bridge delivers it as the next turn.
+      }
       return acknowledged;
     };
     if (checkpoint) checkpointSender = checkpointDelivery(checkpoint, text => steerHere(text, [], signal));
@@ -484,7 +493,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         if (updates.size) { grace ??= setTimeout(finish, UPDATE_GRACE_MS); return; }
         finish();
       }
-    }, input, interactive || replay, stdin => { stdinRef = stdin; });
+    }, input, interactive || replay, stdin => { stdinRef = stdin; }, [0], hooks?.submittingInput);
       await progress;
     } finally {
       await compactions.close();
@@ -503,5 +512,5 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
   // With --replay-user-messages, an update is written to the running turn's input
   // and accepted once Claude echoes it; otherwise Bridge runs it as a follow-up.
   const steer: Steer = async (prompt, key, signal, _sender, attachments = []) => live.get(key)?.(prompt, attachments, signal) ?? false;
-  return Object.assign(run, { steer });
+  return Object.assign(retryUnsentInput(run), { steer });
 }

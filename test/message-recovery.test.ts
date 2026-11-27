@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { retryUnsentInput } from '../src/input-delivery.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -10,6 +12,10 @@ import { MessageMatrixClient, fillTimeline } from '../src/message-matrix-client.
 const bot = '@bot:example.com', owner = '@alice:example.com', room = '!dm:example.com';
 const event = (id: string, body = id): MatrixEvent => ({ type: 'm.room.message', event_id: id, sender: owner,
   origin_server_ts: 2000, content: { msgtype: 'm.text', body } });
+function retry(id: string, commandId = '$retry') {
+  const code = createHash('sha256').update(JSON.stringify([bot, id])).digest('hex').slice(0, 12);
+  return event(commandId, '!recover ' + code);
+}
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'message-recovery-'));
@@ -27,7 +33,7 @@ function fixture(t: { after(fn: () => void): void }) {
   return { create, file };
 }
 
-test('failed turn survives a fresh State and Bridge, replays once with original context and warning', async t => {
+test('failed turn survives a fresh State and Bridge, waits for explicit retry in the original thread', async t => {
   const { create } = fixture(t);
   const first = create({ run: async () => { throw new Error('backend disconnected'); } });
   const original = event('$1', 'Continue the change');
@@ -38,6 +44,14 @@ test('failed turn survives a fresh State and Bridge, replays once with original 
   await first.bridge.drainQueued();
   const second = create();
   await second.bridge.recoverMessages();
+  assert.deepEqual(second.prompts, [] as string[]);
+  assert.match(second.replies[0], /!recover [a-f0-9]{12}.*Continue the change/);
+  await second.bridge.handle(room, original); // A Matrix redelivery must leave the choice intact.
+  await second.bridge.handle(room, retry('$1', '$wrongThread'));
+  assert.equal(second.prompts.length, 0);
+  const choice = retry('$1');
+  choice.content!['m.relates_to'] = original.content!['m.relates_to'];
+  await Promise.all([second.bridge.handle(room, choice), second.bridge.handle(room, choice)]);
   assert.match(second.prompts[0], /previous turn.*did not finish/);
   assert.match(second.prompts[0], /Continue the change/);
   assert.equal(second.state.recoverable(bot).length, 0);
@@ -66,7 +80,8 @@ test('shutdown recovers active input and accepted steering; explicit cancellatio
     if (cancel) await first.bridge.handle(room, event('$cancel', '!cancel')); else first.bridge.stop();
     await run;
     const second = create(); await second.bridge.recoverMessages();
-    assert.equal(second.prompts.length, cancel ? 0 : 2);
+    assert.equal(second.prompts.length, 0);
+    assert.equal(second.state.recoverable(bot).length, cancel ? 0 : 2);
   }
 });
 
@@ -77,7 +92,7 @@ test('queued other-room input survives dequeue followed by backend failure', asy
   await first.bridge.handle('!other:example.com', event('$2')); finish.resolve(); await task;
   while (first.bridge.busy) await new Promise(resolve => setImmediate(resolve));
   const second = create(); await second.bridge.recoverMessages();
-  assert.equal(second.prompts.length, 1); assert.match(second.prompts[0], /\$2/);
+  assert.equal(second.prompts.length, 0); assert.match(second.replies[0], /\$2/);
 });
 
 test('success, NO_REPLY, and cancellation of failed input are terminal', async t => {
@@ -113,8 +128,13 @@ test('failed final delivery retains input; failed steering remains recoverable e
   const task = running.bridge.handle(room, event('$original')); await ready.promise;
   await running.bridge.handle(room, event('$update')); finish.resolve(); await task;
   const second = create(); await second.bridge.recoverMessages();
-  assert.equal(second.prompts.length, 2);
-  assert.match(second.prompts[1], /\$update/);
+  assert.equal(second.prompts.length, 0);
+  assert.match(second.replies[0], /\$delivery/);
+  assert.match(second.replies[0], /\$update/);
+  await second.bridge.handle(room, retry('$update'));
+  assert.equal(second.prompts.length, 1);
+  assert.match(second.prompts[0], /\$update/);
+  assert.equal(second.state.recoverable(bot)[0].event.event_id, '$delivery');
 });
 
 test('saved startup boundary accepts offline input but ignores pre-install history', async t => {
@@ -221,6 +241,84 @@ test('abrupt process exit during model work leaves a recoverable original messag
   const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], { encoding: 'utf8' });
   assert.equal(child.status, 23, child.stderr);
   const restarted = create(); await restarted.bridge.recoverMessages();
+  assert.equal(restarted.prompts.length, 0);
+  await restarted.bridge.handle(room, retry('$crash'));
   assert.equal(restarted.prompts.length, 1); assert.match(restarted.prompts[0], /\$crash/);
   assert.match(restarted.prompts[0], /Inspect the existing results/);
+});
+
+test('temporary startup failure gets one immediate retry only before submission', async () => {
+  for (const scenario of ['success', 'twice', 'submitted', 'cancel', 'revoked', 'permanent']) {
+    const controller = new AbortController();
+    let attempts = 0, rechecks = 0;
+    const run = retryUnsentInput(async (...args) => {
+      attempts++;
+      if (scenario === 'submitted') args[8]?.submittingInput?.();
+      if (scenario === 'cancel') controller.abort();
+      if (attempts === 1 || scenario === 'twice') {
+        throw Object.assign(new Error('temporary startup failure'), { code: scenario === 'permanent' ? 'EACCES' : 'EAGAIN' });
+      }
+      return 'delivered';
+    });
+    const result = run('claude', 'input', 'key', controller.signal, owner, [], undefined, undefined,
+      { beforeInputRetry: async () => { rechecks++; if (scenario === 'revoked') throw Error('revoked'); } });
+    if (scenario === 'success') assert.equal(await result, 'delivered');
+    else await assert.rejects(result);
+    assert.equal(attempts, ['success', 'twice'].includes(scenario) ? 2 : 1);
+    assert.equal(rechecks, ['success', 'twice', 'revoked'].includes(scenario) ? 1 : 0);
+  }
+});
+
+test('mixed restart lists held work, consumes offline input and leaves the choice with the sender', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('lost acknowledgement'); } });
+  await first.bridge.handle(room, event('$held'));
+  first.bridge.capture(room, event('$offline'));
+  const second = create({ isAuthorized: () => true });
+  await second.bridge.recoverMessages();
+  assert.deepEqual(second.prompts, ['$offline']);
+  assert.match(second.replies[0], /!recover [0-9a-f]{12}.*\$held/);
+  await second.bridge.handle(room, { ...retry('$held', '$foreign'), sender: '@another:example.com' });
+  assert.deepEqual(second.prompts, ['$offline']);
+  await second.bridge.handle(room, retry('$held'));
+  assert.equal(second.prompts.length, 2); assert.match(second.prompts[1], /\$held/);
+  assert.equal(second.state.recoverable(bot).length, 0);
+});
+
+test('recovery is available immediately after failure without a restart; cancellation also works', async t => {
+  let calls = 0;
+  const f = fixture(t).create({ run: async () => { calls++; throw Error('lost reply'); } });
+  await f.bridge.handle(room, event('$held'));
+  await f.bridge.handle(room, event('$list', '!recover'));
+  assert.match(f.replies.at(-1)!, /!recover [0-9a-f]{12}.*\$held/);
+  await f.bridge.handle(room, retry('$held'));
+  assert.equal(calls, 2);
+  await f.bridge.handle(room, event('$stop', '!cancel'));
+  await f.bridge.handle(room, retry('$held', '$stale'));
+  assert.equal(calls, 2); assert.equal(f.state.recoverable(bot).length, 0);
+});
+
+test('a pending restart notice cannot start the agent on its paused conversation', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(room, event('$held'));
+  first.state.update(JSON.stringify([room, owner, null]), { codex: 'session' });
+  const second = create();
+  second.bridge.scheduleRestart('boot', room, owner, 'session');
+  await second.bridge.recoverMessages(); await second.bridge.resumeRestart();
+  assert.deepEqual(second.prompts, []); assert.equal(second.replies.length, 1);
+});
+
+test('a definitely unsent follow-up runs immediately when its predecessor fails', async t => {
+  const ready = gate(), finish = gate(), prompts: string[] = [];
+  const f = fixture(t).create({ steer: async () => false, run: async (_mode, prompt) => {
+    prompts.push(prompt);
+    if (prompt === 'first') { ready.resolve(); await finish.promise; throw Error('turn failed'); }
+    return 'done';
+  } });
+  const first = f.bridge.handle(room, event('$first', 'first'));
+  await ready.promise;
+  await f.bridge.handle(room, event('$second', 'second'));
+  finish.resolve(); await first;
+  while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(prompts, ['first', 'second']);
+  assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$first', true]]);
 });

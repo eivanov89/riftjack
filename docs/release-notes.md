@@ -5,6 +5,14 @@ the running Git revision, so a later release cannot change an older notice.
 The revision comparison in an update notice shows the exact committed changes
 between the previous successful startup and the current one, including rollbacks.
 
+## Unfinished human messages
+
+- After restart, bots list previously attempted messages in the original chat or
+  thread. Use `!recover` to see the list and `!recover ID` to retry one.
+  Messages received offline still arrive automatically.
+- Temporary backend startup failures get one immediate retry before submission.
+  An uncertain delivery can be retried from the chat without restarting Riftjack.
+
 ## Astra bug search timers
 
 - A one-second review timer can work through a pass one file or line range at
