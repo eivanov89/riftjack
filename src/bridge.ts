@@ -147,7 +147,8 @@ export class Bridge {
           ? `https://matrix.to/#/${encodeURIComponent(room)}/${encodeURIComponent(e.event_id!)}`
           : (e.content?.body || e.content?.msgtype || '').replace(/\s+/g, ' ').trim().slice(0, 100);
         return `!recover ${this.recoveryCode(e)} — ${new Date(e.origin_server_ts!).toISOString().slice(0, 16).replace('T', ' ')} UTC — ${preview}`;
-      })].join('\n');
+      }),
+      '', 'To dismiss all listed messages, send the command below.', '!recover cleanup'].join('\n');
   }
   private restartNotice?: { room: string; event: MatrixEvent; key: string; session: string };
   private admission = Promise.resolve();
@@ -323,6 +324,13 @@ export class Bridge {
     if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
       const held = this.pausedMessages(key);
       if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, held.map(m => m.event)));
+      if (prompt === '!recover cleanup') {
+        if (!held.length) return this.reply(room, event, this.recoveryList(room, []));
+        const ids = held.map(m => m.event.event_id!);
+        o.state.completeMessages(o.botId, ids);
+        for (const id of ids) this.retained.delete(id);
+        return this.reply(room, event, `Dismissed ${ids.length} unfinished message${ids.length === 1 ? '' : 's'} in this conversation.`);
+      }
       const code = /^!recover ([0-9a-f]{12})$/.exec(prompt)?.[1];
       const matches = held.filter(m => this.recoveryCode(m.event) === code);
       if (matches.length !== 1) return this.reply(room, event, 'No matching unfinished message. Send !recover in the original conversation.');

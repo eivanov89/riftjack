@@ -255,7 +255,9 @@ messages are not imported.
 Messages remain recoverable until their turn and final reply delivery succeed.
 A deliberate `NO_REPLY` in a shared room also completes a message. After a failed or interrupted attempt, the original sender can send
 `!recover` in the same room and thread to see the saved messages and
-`!recover ID` to retry one while the bot is idle. Restart lists the choices
+`!recover ID` to retry one while the bot is idle. To dismiss all messages on your
+list, send `!recover cleanup` in that conversation. It also works during a task
+and preserves the active turn and queued inputs. Restart lists the choices
 without submitting them to the agent. Known transient backend startup failures
 get one immediate retry before the prompt is submitted.
 `!cancel` discards unfinished messages in that conversation, including messages
