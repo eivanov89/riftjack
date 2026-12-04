@@ -950,7 +950,11 @@ test('a transient error after plugin approval never starts another consent or in
     return Promise.reject(Object.assign(Error('lost plugin install response'), { code: 'EPIPE' }));
   });
   await assert.rejects(f.backend('codex', '!plugin install github', 'dm', signal(), '@owner:test', [],
-    async approval => { decisions++; return approval.approve; }), /installation was not confirmed/);
+    async approval => {
+      assert.ok(approval.approve);
+      decisions++;
+      return approval.approve;
+    }), /installation was not confirmed/);
   assert.equal(decisions, 1);
   assert.equal(installs, 1);
   assert.equal(f.calls().filter(call => call.method === 'plugin/read').length, 1);
