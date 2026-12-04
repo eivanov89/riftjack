@@ -1,3 +1,5 @@
+import { ExecutorJobs } from './executor-jobs.js';
+import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, transportConfiguration } from './diagnostics.js';
 import { linkedToolConversation } from './tool-conversation.js';
@@ -65,7 +67,7 @@ import { formatClaudeUsage } from './claude-usage.js';
 import { codexUsage } from './codex-usage.js';
 import { SshTunnel } from './ssh-tunnel.js';
 import { ensureDeviceIdentity } from './device-identity.js';
-import { configForWorkspace, creationWorkspace } from './workspace.js';
+import { configForWorkspace, creationWorkspace, resolveWorkspace } from './workspace.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { resolveProfileTarget, parseProfileRequest, updateBotProfile } from './bot-profile.js';
 import type { SupervisorMessage } from './supervisor.js';
@@ -90,9 +92,17 @@ async function main() {
     return;
   }
   let config: Config;
+  let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
+    const accountFile = join(config.dataDir, 'accounts.json');
+    if (config.executorClientsFile && existsSync(accountFile)) {
+      for (const account of new Accounts(accountFile).list()) {
+        if (account.workspace) executorFileOutsideWorkspace(config.executorClientsFile, resolveWorkspace(account.workspace, config.workspace));
+      }
+    }
+    executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
@@ -162,6 +172,7 @@ async function main() {
   const state = new State(join(config.dataDir, 'sessions.json'));
   const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
+  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
@@ -356,9 +367,22 @@ async function main() {
     const since = recoverMessages || account.kind === 'grok' ? state.messageSince(account.userId, Date.now()) : Date.now();
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
-    const privateRoom = async (room: string, sender: string) => linkedAgent
+    const policy = executorPolicies.get(account.userId);
+    const executorFile = join(dir, 'executor-jobs.json');
+    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
+      ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
+        authorized: sender => !stopping && !restart.pending && botConfig.sandbox !== 'read-only' && authorized(sender),
+        dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
+        roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
+        encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
+        send: async (room, txn, ciphertext) => (await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
+          + '/send/m.room.encrypted/' + encodeURIComponent(txn), null, ciphertext)).event_id,
+        notify: (id, target, text) => background.notify(id, target, text, { group: id, progress: false }),
+      }) : undefined;
+    const executionRoom = (room: string) => executionRooms.has(room) || !!executor?.executionRoom(room);
+    const privateRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
-      : isPrivateRoom(client, room, account.userId, sender, authorized);
+      : isPrivateRoom(client, room, account.userId, sender, authorized));
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -506,7 +530,7 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
-      journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
+      executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
@@ -715,6 +739,7 @@ async function main() {
     resources.bridge = bridge;
     let incoming = Promise.resolve();
     const routeIncoming = async (room: string, event: MatrixEvent): Promise<boolean> => {
+      if (executionRoom(room)) return false;
       const shared = links.room(account.userId, room);
       if (shared) {
         if (!Number.isFinite(event.origin_server_ts) || event.origin_server_ts! < since || !(await privateRoom(room, shared.owner))) return false;
@@ -746,6 +771,7 @@ async function main() {
       void diagnosticOperation({ operation: 'message.handle', bot: account.userId }, () => bridge.handle(room, event)).catch(report);
     };
     const inbox = (room: string, event: MatrixEvent) => {
+      if (executionRoom(room)) return Promise.resolve();
       // Capture before the first await, including before room routing checks.
       if (bridge instanceof Bridge) bridge.capture(room, event);
       incoming = incoming.catch(() => {}).then(() => diagnosticOperation({ operation: 'message.admit', bot: account.userId }, () => prepareIncoming(room, event)));
@@ -755,6 +781,7 @@ async function main() {
       client.inbox = async (room, event) => { await inbox(room, event); };
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
     } else if (account.kind !== 'grok') client.on('room.message', (room, event) => { void inbox(room, event).catch(report); });
+    if (executor && client instanceof MessageMatrixClient) client.protocol = (room, event) => executor.receive(room, event);
     if (linkedAgent && client instanceof MessageMatrixClient) {
       const discovery = new PeerDiscovery(links, account.userId, {
         allowed: privateRoom, stopping: () => stopping || restart.pending || !clients.has(account.userId),
@@ -791,13 +818,14 @@ async function main() {
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         void diagnosticOperation({ operation: 'message.drain', bot: account.userId }, () => codingBridge.drainQueued()).catch(report);
+        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, () => executor.pump()).catch(report);
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);
         await background.pump({
           quotaRetryReady: () => state.quotaRetryReady(account.userId),
           quotaExhausted: () => state.quotaExhausted(account.userId),
-          valid: target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
+          valid: target => (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
           deliver: (target, event, admitted, ready, completed) => codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed),
           // A room timer is the bot's own message: no turn, mentions or human origin.
           post: async (target, text, admitted, ready) => {

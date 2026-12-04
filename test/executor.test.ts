@@ -293,3 +293,30 @@ test('failed journal write during final delivery authorization prevents sending'
   await recovered.tick(f.transport);
   assert.equal(f.posts.length, 1);
 });
+
+test('the executor terminates a foreground job at the configured 8 MiB capture boundary', async t => {
+  const f = fixture(t), queue = new ExecutorQueue(f.dir, bot, f.policy);
+  await queue.receive(room, f.event(f.run('limit', 'process.stdout.write(Buffer.alloc(9 * 1024 * 1024)); setInterval(() => {}, 1000)')), f.transport.allowed);
+  await queue.tick(f.transport);
+  const job = f.saved().jobs[0];
+  const result = join(job.dir, 'result.json');
+  for (let i = 0; i < 160; i++) {
+    await pause();
+    if (existsSync(result) && JSON.parse(readFileSync(result, 'utf8')).status === 'output_limit') break;
+  }
+  assert.equal(JSON.parse(readFileSync(result, 'utf8')).status, 'output_limit');
+  assert.equal(readFileSync(join(job.dir, 'output.log')).length, 8 * 1024 * 1024);
+});
+
+test('structured admissions, launches and output recheck the dedicated execution room', async t => {
+  const f = fixture(t), queue = new ExecutorQueue(f.dir, bot, f.policy, () => assert.fail('Membership changed before launch'));
+  const e = f.event(f.run());
+  const content = { ...e.content, 'riftjack.executor_request': { token: 'operation', action: 'run', jobId: 'one' } };
+  let dedicated = false;
+  await queue.receive(room, { ...e, content }, async (_room, _sender, strict) => { dedicated = !!strict; return dedicated; });
+  assert.equal(dedicated, true);
+  assert.equal(f.saved().jobs.length, 1);
+  await queue.tick({ ...f.transport, allowed: async (_room, _sender, strict) => !strict });
+  assert.equal(f.saved().jobs[0].state, 'cancelled');
+  assert.equal(f.posts.length, 0);
+});

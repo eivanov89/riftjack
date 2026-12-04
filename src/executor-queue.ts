@@ -5,17 +5,17 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, sta
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { saveJson, syncDirectory } from '../scripts/executor-storage.mjs';
-import { parseExecutorRequest, type ExecutorPolicy, type RunRequest } from './executor-protocol.js';
+import { executorOperation, type ExecutorObservation, type ExecutorOperation, parseExecutorRequest, type ExecutorPolicy, type RunRequest } from './executor-protocol.js';
 
 export type ExecutorEvent = { type?: string; sender?: string; event_id?: string; origin_server_ts?: number;
-  content?: { msgtype?: string; body?: string; 'm.relates_to'?: { rel_type?: string } } };
+  content?: { msgtype?: string; body?: string; 'riftjack.executor_request'?: unknown; 'm.relates_to'?: { rel_type?: string } } };
 type Result = { status: string; pid?: number; started?: number; updated?: number; finished?: number; code?: number | null; signal?: string | null; bytes?: number };
-type Job = { request: RunRequest; policy: string; room: string; sender: string; event: string; dir: string; state: string;
+type Job = { operation?: ExecutorOperation; request: RunRequest; policy: string; room: string; sender: string; event: string; dir: string; state: string;
   offset: number; progressAt: number; wakeAt?: number; wakeOffset?: number; reported?: boolean; uncertaintyReported?: boolean; result?: Result };
-export type ExecutorPost = { id: string; room: string; sender: string; event: string; body: string; file?: string; wake?: { jobId: string; reason: 'completed' | 'uncertain' | 'response' | 'progress' }; encrypted?: unknown };
+export type ExecutorPost = { observation?: ExecutorObservation; id: string; room: string; sender: string; event: string; body: string; file?: string; wake?: { jobId: string; reason: 'completed' | 'uncertain' | 'response' | 'progress' }; encrypted?: unknown };
 type Saved = { version: 1; since: number; heads: Record<string, string>; events: string[]; jobs: Job[]; outbox: ExecutorPost[]; sequence: number };
 export type ExecutorTransport = {
-  allowed(room: string, sender: string): Promise<boolean>;
+  allowed(room: string, sender: string, dedicated?: boolean): Promise<boolean>;
   prepare(post: ExecutorPost): Promise<unknown>;
   send(post: ExecutorPost): Promise<void>;
 };
@@ -60,8 +60,31 @@ export class ExecutorQueue {
       throw this.persistenceError;
     }
   }
-  private post(room: string, sender: string, event: string, body: string, file?: string, wake?: ExecutorPost['wake']) {
-    this.data.outbox.push({ id: hash(this.bot + ':' + this.data.since + ':' + ++this.data.sequence), room, sender, event, body, ...(file && { file }), ...(wake && { wake }) });
+  private post(room: string, sender: string, event: string, body: string, file?: string, wake?: ExecutorPost['wake'],
+    correlation?: { operation: ExecutorOperation; job?: Job }) {
+    const sequence = ++this.data.sequence;
+    const observation = correlation && this.observation(correlation.operation, correlation.job, event, sequence, body);
+    this.data.outbox.push({ id: hash(this.bot + ':' + this.data.since + ':' + sequence), room, sender, event, body,
+      ...(observation ? { observation } : { ...(file && { file }), ...(wake && { wake }) }) });
+  }
+  private postJob(job: Job, body: string, file?: string, wake?: ExecutorPost['wake']) {
+    this.post(job.room, job.sender, job.event, body, file, wake, job.operation && { operation: job.operation, job });
+  }
+  private observation(operation: ExecutorOperation, job: Job | undefined, request: string, sequence: number, body: string): ExecutorObservation {
+    const { action, jobId, token } = operation;
+    const meta = { action, jobId, token, sequence, request };
+    if (!job) return { ...meta, state: 'rejected', detail: body.slice(0, 500) };
+    const result: ExecutorObservation = { ...meta, state: job.state, code: job.result?.code, signal: job.result?.signal };
+    const path = join(job.dir, 'output.log');
+    if (existsSync(path)) {
+      const size = statSync(path).size, buffer = Buffer.alloc(Math.min(size, 2000));
+      const fd = openSync(path, 'r');
+      try {
+        const bytes = readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+        result.tail = buffer.toString('utf8', 0, bytes);
+      } finally { closeSync(fd); }
+    }
+    return result;
   }
   private describe(job: Job) {
     const r = job.result;
@@ -75,43 +98,57 @@ export class ExecutorQueue {
       event.content['m.relates_to']?.rel_type === 'm.replace' || !event.content.body?.startsWith(`!exec ${this.bot} `) ||
       !Number.isFinite(event.origin_server_ts) || event.origin_server_ts! < this.data.since) return;
     if (this.data.events.includes(event.event_id)) return;
-    if (!await allowed(room, event.sender)) return;
+    const operation = event.content['riftjack.executor_request'];
+    if (operation !== undefined && !executorOperation(operation)) return;
+    if (!await allowed(room, event.sender, !!operation)) return;
     this.healthy();
     // Recheck after the asynchronous room check; sync and delivery can overlap.
     if (this.data.events.includes(event.event_id)) return;
     if (this.data.events.length >= 10000 || this.data.outbox.length >= 1000) throw new Error('Executor journal is full; archive it locally before accepting more work.');
     let response: ExecutorPost['wake'];
-    const reply = (text: string, file?: string) => this.post(room, event.sender!, event.event_id!, text, file, response);
+    let observed: Job | undefined;
+    const reply = (text: string, file?: string) => this.post(room, event.sender!, event.event_id!, text, file, response,
+      operation && { operation, job: observed });
     try {
       const request = parseExecutorRequest(event.content.body, this.bot, this.policy)!;
+      if (operation && (request.id !== operation.jobId || request.action !== operation.action)) return;
       if (request.action !== 'run') response = { jobId: request.id, reason: 'response' };
       const job = this.data.jobs.find(j => j.request.id === request.id);
       if (request.action === 'run') {
         if (job) {
           if (job.room !== room || job.sender !== event.sender || JSON.stringify(job.request) !== JSON.stringify(request)) reply('Job ID already exists with a different request or owner. Use a new ID for new work.');
-          else reply(this.describe(job) + ' Existing job retained; nothing was restarted.');
+          else { observed = job; reply(this.describe(job) + ' Existing job retained; nothing was restarted.'); }
         } else if (this.data.jobs.length >= 1000) reply('Executor job journal is full; ask the owner to archive it.');
         else {
           const directory = join(this.dir, 'jobs', hash(request.id)); mkdirSync(directory, { recursive: true, mode: 0o700 }); syncDirectory(join(this.dir, 'jobs')); syncDirectory(this.dir);
-          this.data.jobs.push({ request, policy: hash(JSON.stringify(this.policy)), room, sender: event.sender!, event: event.event_id!, dir: directory, state: 'queued', offset: 0, progressAt: 0 });
+          observed = { operation, request, policy: hash(JSON.stringify(this.policy)), room, sender: event.sender!, event: event.event_id!, dir: directory, state: 'queued', offset: 0, progressAt: 0 };
+          this.data.jobs.push(observed);
           reply(`${request.id}: queued; mode ${this.policy.mode}; timeout ${request.timeoutSeconds}s.`);
         }
       } else if (!job || job.room !== room) reply('No such job in this room.');
-      else if (request.action === 'cancel') {
-        if (job.state === 'queued') job.state = 'cancelled';
-        else if (!terminal.has(job.state)) writeFileSync(join(job.dir, 'cancel'), 'cancel', { mode: 0o600 });
-        reply(this.describe(job) + ' Cancellation requested; completed effects are not undone.');
-      } else if (request.action === 'log') {
-        const file = join(job.dir, 'output.log');
-        if (!existsSync(file)) reply(this.describe(job) + ' No output yet.');
-        else {
-          // A stable snapshot can be encrypted and retried while the live log grows.
-          const snapshot = join(job.dir, `snapshot-${hash(event.event_id!)}.log`);
-          writeFileSync(snapshot, readFileSync(file), { mode: 0o600 });
-          reply(this.describe(job), snapshot);
-        }
-      } else reply(this.describe(job));
-    } catch (error) { reply(error instanceof Error ? error.message : 'Invalid executor request.'); }
+      else {
+        observed = job;
+        if (request.action === 'cancel') {
+          if (job.state === 'queued') job.state = 'cancelled';
+          else if (!terminal.has(job.state)) writeFileSync(join(job.dir, 'cancel'), 'cancel', { mode: 0o600 });
+          reply(this.describe(job) + ' Cancellation requested; completed effects are not undone.');
+        } else if (request.action === 'log' && !operation) {
+          const file = join(job.dir, 'output.log');
+          if (!existsSync(file)) reply(this.describe(job) + ' No output yet.');
+          else {
+            // A stable snapshot can be encrypted and retried while the live log grows.
+            const snapshot = join(job.dir, `snapshot-${hash(event.event_id!)}.log`);
+            writeFileSync(snapshot, readFileSync(file), { mode: 0o600 });
+            reply(this.describe(job), snapshot);
+          }
+        } else reply(this.describe(job));
+      }
+    } catch (error) {
+      // Storage failures after locating a job can have side effects. Leave the sync
+      // checkpoint for replay instead of reporting a definitive control outcome.
+      if (operation && observed) throw error;
+      reply(error instanceof Error ? error.message : 'Invalid executor request.');
+    }
     this.data.events.push(event.event_id); this.save();
   }
   private refresh(job: Job) {
@@ -129,19 +166,27 @@ export class ExecutorQueue {
     this.pumping = true;
     try {
       for (const job of this.data.jobs) {
+        const previous = job.state;
         if (['starting', 'running', 'uncertain'].includes(job.state)) this.refresh(job);
+        if (job.operation && job.state === 'running' && previous !== 'running') this.postJob(job, this.describe(job));
         if (this.data.outbox.length >= 50) continue;
         if (job.state === 'uncertain' && !job.uncertaintyReported) {
-          this.post(job.room, job.sender, job.event, this.describe(job) + ' Queue paused. Inspect the supervisor and existing effects; the command will not be restarted automatically.', undefined, { jobId: job.request.id, reason: 'uncertain' });
+          this.postJob(job, this.describe(job) + ' Queue paused. Inspect the supervisor and existing effects; the command will not be restarted automatically.', undefined, { jobId: job.request.id, reason: 'uncertain' });
           job.uncertaintyReported = true;
         }
         const log = join(job.dir, 'output.log');
         const size = existsSync(log) ? statSync(log).size : 0;
         if (job.state === 'running' && size > job.offset && Date.now() - job.progressAt >= 10000) {
-          const fd = openSync(log, 'r'), buffer = Buffer.alloc(Math.min(4000, size - job.offset));
-          try { readSync(fd, buffer, 0, buffer.length, job.offset); } finally { closeSync(fd); }
-          this.post(job.room, job.sender, job.event, `${this.describe(job)}\nOutput bytes ${job.offset}–${job.offset + buffer.length}:\n${buffer.toString('utf8')}`);
-          job.offset += buffer.length; job.progressAt = Date.now();
+          if (job.operation) {
+            this.postJob(job, this.describe(job));
+            job.offset = size; // The structured observation carries the current tail.
+          } else {
+            const fd = openSync(log, 'r'), buffer = Buffer.alloc(Math.min(4000, size - job.offset));
+            try { readSync(fd, buffer, 0, buffer.length, job.offset); } finally { closeSync(fd); }
+            this.postJob(job, `${this.describe(job)}\nOutput bytes ${job.offset}–${job.offset + buffer.length}:\n${buffer.toString('utf8')}`);
+            job.offset += buffer.length;
+          }
+          job.progressAt = Date.now();
         }
         const interval = job.request.wakeIntervalSeconds;
         if (job.state === 'running' && interval && size > (job.wakeOffset ?? 0) && Date.now() - (job.wakeAt ?? 0) >= interval * 1000) {
@@ -151,13 +196,13 @@ export class ExecutorQueue {
           const start = Math.max(job.wakeOffset ?? 0, size - 2000);
           const fd = openSync(log, 'r'), buffer = Buffer.alloc(size - start);
           try { readSync(fd, buffer, 0, buffer.length, start); } finally { closeSync(fd); }
-          this.post(job.room, job.sender, job.event, `${this.describe(job)}\nLatest output bytes ${start}–${size}:\n${buffer.toString('utf8')}`,
+          this.postJob(job, `${this.describe(job)}\nLatest output bytes ${start}–${size}:\n${buffer.toString('utf8')}`,
             undefined, { jobId: job.request.id, reason: 'progress' });
           job.wakeAt = Date.now(); job.wakeOffset = size;
         }
         if (terminal.has(job.state) && !job.reported) {
           this.data.outbox = this.data.outbox.filter(p => !(p.event === job.event && p.wake?.reason === 'progress' && !p.encrypted));
-          this.post(job.room, job.sender, job.event, this.describe(job) + (size ? '\nComplete captured stdout/stderr log attached.' : ''), size ? log : undefined, { jobId: job.request.id, reason: 'completed' });
+          this.postJob(job, this.describe(job) + (size && !job.operation ? '\nComplete captured stdout/stderr log attached.' : ''), size ? log : undefined, { jobId: job.request.id, reason: 'completed' });
           job.reported = true;
         }
       }
@@ -165,7 +210,7 @@ export class ExecutorQueue {
       if (!this.data.jobs.some(j => ['starting', 'running', 'uncertain'].includes(j.state))) {
         const job = this.data.jobs.find(j => j.state === 'queued');
         if (job) {
-          const permitted = job.policy === hash(JSON.stringify(this.policy)) && await transport.allowed(job.room, job.sender);
+          const permitted = job.policy === hash(JSON.stringify(this.policy)) && await transport.allowed(job.room, job.sender, !!job.operation);
           this.healthy();
           if (job.state === 'queued') {
             if (!permitted) job.state = 'cancelled';
@@ -174,7 +219,7 @@ export class ExecutorQueue {
                 env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: this.policy.workspace, LANG: 'C.UTF-8' } });
               // Persist BEFORE spawn. An uncertain spawn can block the queue, never execute twice.
               job.state = 'starting'; job.wakeAt = Date.now(); this.save(); this.launch(job.dir);
-              this.post(job.room, job.sender, job.event, `${job.request.id}: starting; mode ${this.policy.mode}.`);
+              this.postJob(job, `${job.request.id}: starting; mode ${this.policy.mode}.`);
             }
             this.save();
           }
@@ -182,10 +227,10 @@ export class ExecutorQueue {
       }
       const post = this.data.outbox[0];
       if (post) {
-        if (!await transport.allowed(post.room, post.sender)) { this.data.outbox.shift(); this.save(); return; }
+        if (!await transport.allowed(post.room, post.sender, !!post.observation)) { this.data.outbox.shift(); this.save(); return; }
         this.healthy();
         if (!post.encrypted) { post.encrypted = await transport.prepare(post); this.save(); }
-        if (!await transport.allowed(post.room, post.sender)) return;
+        if (!await transport.allowed(post.room, post.sender, !!post.observation)) return;
         this.healthy();
         await transport.send(post);
         this.data.outbox.shift(); this.save();
