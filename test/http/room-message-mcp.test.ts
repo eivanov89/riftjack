@@ -110,7 +110,12 @@ async function work(){
   if(value.isError) throw Error(value.content[0].text);
   return JSON.parse(value.content[0].text);
  }
- const listed=(await call(1,{action:'list'})).rooms;
+ const list = {action:'list'};
+ if (args.includes('--print')) send({type:'assistant', session_id:'child-session', parent_tool_use_id:'agent-call',
+   message:{content:[{type:'text',text:'Internal room lookup'}, {type:'tool_use',id:'list-rooms',name:'mcp__riftjack_rooms__room_messages',input:list}]}});
+ const listed=(await call(1,list)).rooms;
+ if (args.includes('--print')) send({type:'user', session_id:'child-session', parent_tool_use_id:'agent-call',
+   message:{role:'user',content:[{type:'tool_result',tool_use_id:'list-rooms',content:JSON.stringify(listed)}]}});
  if(listed[0].room!=='!shared:test'||listed[0].type!=='shared'||listed[1].type!=='private') throw Error('Missing room');
  for(const id of [2,3]) if((await call(id,${JSON.stringify(request)})).event_id!=='$sent') throw Error('Missing receipt');
  const received=await call(4,{action:'receive_attachment',room:'!shared:test',event_id:'$file'});
