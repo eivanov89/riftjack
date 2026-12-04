@@ -239,6 +239,9 @@ export async function checkClaude(config: Config, signal = new AbortController()
   for (const flag of ['--input-format', '--output-format', '--permission-mode', '--permission-prompt-tool', '--append-system-prompt', '--tools', '--settings', '--resume']) {
     if (!help.includes(flag)) throw new PublicError('This Claude Code version lacks required headless options. Update Claude Code on the host.');
   }
+  if (!claudeSkillsEnabled(config) && !help.includes('--disable-slash-commands')) {
+    throw new PublicError('This Claude Code version lacks --disable-slash-commands, which Riftjack needs to disable skills. Update Claude Code on the host.');
+  }
   if (claudeAutoReview(config) && !/--permission-mode[\s\S]{0,250}["']auto["']/.test(help)) {
     throw new PublicError('This Claude Code version does not advertise auto permission mode. Update Claude Code or select CLAUDE_PERMISSION_MODE=acceptEdits.');
   }
@@ -289,11 +292,15 @@ export function claudeAutoReview(config: Config, interactive = true): boolean {
   return interactive && claudeApprovals(config) && config.claudePermissionMode === 'auto';
 }
 
+function claudeSkillsEnabled(config: Config): boolean {
+  return config.sandbox !== 'read-only' && config.claudeSkillsEnabled;
+}
+
 export function claudeArguments(config: Config, session?: string, interactive = false, instructions?: string, publication?: PublishConnection, background?: PublishConnection, media?: PublishConnection, rooms?: PublishConnection,
   replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection, quotaCheck = false, executor?: PublishConnection): string[] {
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
-  const skillsEnabled = !quotaCheck && !readOnly && config.claudeSkillsEnabled;
+  const skillsEnabled = !quotaCheck && claudeSkillsEnabled(config);
   const tools = quotaCheck ? [] : readOnly ? ['Read', 'Glob', 'Grep'] : ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'Agent'];
   if (skillsEnabled) tools.push('Skill');
   const settings = {
@@ -443,18 +450,18 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     let web: Awaited<ReturnType<typeof startFetchMcp>> | undefined;
     let diagram: Awaited<ReturnType<typeof startDrawioMcp>> | undefined;
     let delivery: ReturnType<typeof attachmentDelivery> | undefined;
-    const mediaLifetime = new AbortController();
+    const turnLifetime = new AbortController();
     const confirmationFailure = new AbortController();
     let tools: Awaited<ReturnType<typeof startBackendTools>> | undefined;
     // Ends the turn's input: no further updates, unconfirmed ones are reported.
     const finish = () => {
       accepting = false; clearTimeout(grace);
-      unconfirmed(); mediaLifetime.abort(); close(); stdinRef?.end();
+      unconfirmed(); turnLifetime.abort(); close(); stdinRef?.end();
     };
     try {
       stage('tool server startup');
       tools = await startBackendTools({ kind: 'claude', config, outbox, hooks, publish,
-        allowPublication: !!interact, signal: AbortSignal.any([signal, mediaLifetime.signal]), beforeAttachments: () => progress });
+        allowPublication: !!interact, signal: AbortSignal.any([signal, turnLifetime.signal]), beforeAttachments: () => progress });
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
       await runClaude(config, claudeArguments(config, savedSession, interactive,
@@ -522,6 +529,8 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'control_request') {
+        // After the final result there is no open stdin to carry a decision.
+        if (turnLifetime.signal.aborted) return;
         sendProgress(pendingProgress);
         pendingProgress = '';
         if (!interactive) throw new PublicError('Claude requested interactive permission. Configure its permissions on the host; the connector does not bypass approval checks.');
@@ -605,7 +614,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       await compactions.close();
       if (live.get(key) === steerHere) live.delete(key);
       accepting = false; clearTimeout(grace); unconfirmed();
-      close(); mediaLifetime.abort(); await tools?.close(); await progress.catch(() => {});
+      close(); turnLifetime.abort(); await tools?.close(); await progress.catch(() => {});
       await checkpointSender?.settled();
     }
     signal.throwIfAborted();

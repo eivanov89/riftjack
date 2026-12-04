@@ -63,7 +63,7 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind} sends files throu
   writeFileSync(cli, `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');
 const args=process.argv.slice(2),send=v=>console.log(JSON.stringify(v));
-if(args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume'); process.exit(); }
+if(args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --disable-slash-commands'); process.exit(); }
 if(args[0]==='auth') {send({loggedIn:true,authMethod:'claude.ai'});process.exit();}
 let connection,instructions;
 async function work(){
