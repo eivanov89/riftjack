@@ -33,12 +33,18 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     this.failures = failures;
   }
 
-  private async rememberFailedDecryption(room: string, event: any) {
+  private async rememberFailedDecryption(room: string, event: any, retry: () => Promise<void>) {
     if (!room.startsWith('!') || typeof event?.event_id !== 'string' || !event.event_id.startsWith('$')) return;
-    const failures = await this.failedDecryptions();
+    let failures = await this.failedDecryptions();
     if (failures.some(item => item.room === room && item.event === event.event_id)) return;
     if (failures.length === MAX_FAILED_DECRYPTIONS) {
-      throw new Error('Failed-decryption journal is full; restore room keys before resuming sync.');
+      // The SDK has imported this sync's keys. Give older entries a chance
+      // to reach the inbox before a new failure stops the sync at capacity.
+      await retry();
+      failures = await this.failedDecryptions();
+      if (failures.length === MAX_FAILED_DECRYPTIONS) {
+        throw new Error('Failed-decryption journal is full; restore room keys before resuming sync.');
+      }
     }
     await this.saveFailedDecryptions([...failures, { room, event: event.event_id }]);
   }
@@ -84,13 +90,19 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     const emit = emitFn ?? (async (type: string, ...args: any[]) => { this.emit(type, ...args); });
     try {
       const pendingBefore = (await this.failedDecryptions()).length;
+      let retried = false;
+      const retry = async () => {
+        if (retried) return;
+        retried = true;
+        await this.retryFailedDecryptions(emit);
+      };
       await super.processSync(raw, async (type, ...args) => {
-        if (type === 'room.failed_decryption') await this.rememberFailedDecryption(args[0], args[1]);
+        if (type === 'room.failed_decryption') await this.rememberFailedDecryption(args[0], args[1], retry);
         await emit(type, ...args);
       });
       // The SDK processes to-device room keys before room timelines. Also retry
       // on the first sync after restart, when the key may already be stored.
-      if (pendingBefore || raw?.to_device?.events?.length) await this.retryFailedDecryptions(emit);
+      if (pendingBefore || raw?.to_device?.events?.length) await retry();
     } catch (error) { this.stopForInboxFailure(error); throw error; }
   }
 

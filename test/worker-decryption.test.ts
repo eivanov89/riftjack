@@ -165,12 +165,51 @@ for (const type of ['m.reaction', 'org.example.protocol']) {
   });
 }
 
-test('an unavailable key never evicts an older event to make room in a full journal', async t => {
+test('a full journal admits an old message before recording a new decryption failure', async t => {
   const store = storage(t), references = Array.from({ length: 1000 }, (_, i) => reference('$event' + i));
+  store.setSyncToken('previous');
   store.storeValue(JOURNAL, JSON.stringify(references));
   const client = new Client(store);
-  await assert.rejects(client.batch(timeline([encrypted()])), /journal is full/);
-  assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!), references);
+  // The SDK imports to-device keys in this sync before it visits the timeline.
+  client.crypto!.updateSyncData = async () => { client.events.set('$event0', message('$event0')); };
+  client.raw = { next_batch: 'next', ...timeline([encrypted()]) };
+  const admitted: string[] = [];
+  client.inbox = async (_room, event) => {
+    assert.equal(store.getSyncToken(), 'previous');
+    admitted.push(event.event_id);
+  };
+  await client.run();
+  assert.deepEqual(admitted, ['$event0']);
+  assert.equal(client.fetched.length, 50);
+  assert.equal(store.getSyncToken(), 'next');
+  const pending = JSON.parse(new SimpleFsStorageProvider(store.filePath).readValue(JOURNAL)!);
+  assert.deepEqual(pending, [...references.slice(50), ...references.slice(1, 50), reference()]);
+});
+
+test('a full journal preserves the checkpoint and rotates missing keys across restart', async t => {
+  const store = storage(t), references = Array.from({ length: 1000 }, (_, i) => reference('$event' + i));
+  store.setSyncToken('previous');
+  store.storeValue(JOURNAL, JSON.stringify(references));
+  const client = new Client(store);
+  client.raw = { next_batch: 'next', ...timeline([encrypted()]) };
+  const failures: Error[] = [];
+  client.on('worker.inbox_failure', error => failures.push(error));
+  await client.run();
+  assert.equal(failures.length, 1);
+  assert.match(failures[0].message, /journal is full/);
+  const reopened = new SimpleFsStorageProvider(store.filePath);
+  assert.equal(reopened.getSyncToken(), 'previous');
+  assert.deepEqual(JSON.parse(reopened.readValue(JOURNAL)!), [...references.slice(50), ...references.slice(0, 50)]);
+
+  const resumed = new Client(reopened);
+  resumed.raw = client.raw;
+  resumed.events.set('$event50', message('$event50'));
+  const admitted: string[] = [];
+  resumed.inbox = async (_room, event) => { admitted.push(event.event_id); };
+  await resumed.run();
+  assert.deepEqual(admitted, ['$event50']);
+  assert.equal(reopened.getSyncToken(), 'next');
+  assert.equal(JSON.parse(reopened.readValue(JOURNAL)!).length, 1000);
 });
 
 test('a corrupt decryption journal fails closed instead of silently resetting pending events', async t => {
