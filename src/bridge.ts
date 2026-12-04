@@ -140,7 +140,10 @@ export class Bridge {
     return this.options.state.recoverable(this.options.botId).filter(m => m.attempted &&
       sessionKey(m.room, m.event) === key && !this.active?.inputIds.includes(m.event.event_id!));
   }
-  private recoveryList(room: string, events: MatrixEvent[]): string {
+  private recoveryCleanupCode(key: string, ids: string[]): string {
+    return createHash('sha256').update(JSON.stringify([this.options.botId, key, [...ids].sort()])).digest('hex').slice(0, 12);
+  }
+  private recoveryList(room: string, key: string, events: MatrixEvent[]): string {
     if (!events.length) return 'No unfinished messages awaiting your choice in this conversation.';
     return ['These messages may already have produced replies or taken action. To retry one, send its command:',
       ...events.map(e => {
@@ -149,7 +152,8 @@ export class Bridge {
           : (e.content?.body || e.content?.msgtype || '').replace(/\s+/g, ' ').trim().slice(0, 100);
         return `!recover ${this.recoveryCode(e)} — ${new Date(e.origin_server_ts!).toISOString().slice(0, 16).replace('T', ' ')} UTC — ${preview}`;
       }),
-      '', 'To dismiss all listed messages, send the command below.', '!recover cleanup'].join('\n');
+      '', 'To dismiss all listed messages, send the command below.',
+      '!recover cleanup ' + this.recoveryCleanupCode(key, events.map(e => e.event_id!))].join('\n');
   }
   private restartNotice?: { room: string; event: MatrixEvent; key: string; session: string };
   private admission = Promise.resolve();
@@ -211,12 +215,13 @@ export class Bridge {
         if (this.stopped || o.isStopping?.()) return;
         const { room, event } = message, key = sessionKey(room, event);
         o.state.removePending(o.botId, [event.event_id!]);
-        if (this.restartNotice?.key === (o.linkedSession?.(room, event) ?? key)) this.restartNotice = undefined;
         if (notified.has(key) || !event.sender || !o.isAuthorized(event.sender)) continue;
         try {
           if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
+          const linkedKey = o.linkedSession?.(room, event) ?? key;
+          if (this.restartNotice?.key === linkedKey) this.restartNotice = undefined;
           const events = this.pausedMessages(key).map(m => m.event);
-          if (events.length) await this.reply(room, event, this.recoveryList(room, events));
+          if (events.length) await this.reply(room, event, this.recoveryList(room, key, events));
           notified.add(key);
         } catch (error) { o.report(error); notified.add(key); }
       }
@@ -324,10 +329,13 @@ export class Bridge {
     const backendKey = o.linkedSession?.(room, event) ?? key;
     if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
       const held = this.pausedMessages(key);
-      if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, held.map(m => m.event)));
-      if (prompt === '!recover cleanup') {
-        if (!held.length) return this.reply(room, event, this.recoveryList(room, []));
+      if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, key, held.map(m => m.event)));
+      const cleanup = /^!recover cleanup(?: ([0-9a-f]{12}))?$/.exec(prompt);
+      if (cleanup) {
         const ids = held.map(m => m.event.event_id!);
+        if (!ids.length || cleanup[1] !== this.recoveryCleanupCode(key, ids)) {
+          return this.reply(room, event, this.recoveryList(room, key, held.map(m => m.event)));
+        }
         o.state.completeMessages(o.botId, ids);
         for (const id of ids) this.retained.delete(id);
         return this.reply(room, event, `Dismissed ${ids.length} unfinished message${ids.length === 1 ? '' : 's'} in this conversation.`);

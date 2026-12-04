@@ -149,7 +149,10 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         const match = /^!plugin install ([a-z0-9][a-z0-9-]*)(?:@openai-curated-remote)?$/.exec(prompt);
         if (!match || !interact) throw new PublicError('Use !plugin install NAME in an encrypted DM with a Codex bot.');
         current.ready.resolve();
-        return await installPlugin(server, match[1], signal, interact);
+        return await installPlugin(server, match[1], signal, (request, requestSignal) => {
+          hooks?.submittingInput?.();
+          return interact(request, requestSignal);
+        });
       }
       const session = state.session(key);
       const saved = session.codex;

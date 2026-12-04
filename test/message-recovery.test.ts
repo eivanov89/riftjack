@@ -16,6 +16,11 @@ function retry(id: string, commandId = '$retry') {
   const code = createHash('sha256').update(JSON.stringify([bot, id])).digest('hex').slice(0, 12);
   return event(commandId, '!recover ' + code);
 }
+function cleanupCommand(text: string): string {
+  const command = text.split('\n').at(-1)!;
+  assert.match(command, /^!recover cleanup [0-9a-f]{12}$/);
+  return command;
+}
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'message-recovery-'));
@@ -46,7 +51,7 @@ test('failed turn survives a fresh State and Bridge, waits for explicit retry in
   await second.bridge.recoverMessages();
   assert.deepEqual(second.prompts, [] as string[]);
   assert.match(second.replies[0], /!recover [a-f0-9]{12}.*Continue the change/);
-  assert.equal(second.replies[0].split('\n').at(-1), '!recover cleanup');
+  cleanupCommand(second.replies[0]);
   await second.bridge.handle(room, original); // A Matrix redelivery must leave the choice intact.
   await second.bridge.handle(room, retry('$1', '$wrongThread'));
   assert.equal(second.prompts.length, 0);
@@ -319,8 +324,8 @@ test('cleanup dismisses only listed messages and preserves active and offline in
   await current.bridge.handle(room, event('$queued'));
   current.bridge.capture(room, event('$offline'));
   await current.bridge.handle(room, event('$list', '!recover'));
-  assert.equal(current.replies.at(-1)!.split('\n').at(-1), '!recover cleanup');
-  await current.bridge.handle(room, event('$cleanup', '!recover cleanup'));
+  const cleanup = cleanupCommand(current.replies.at(-1)!);
+  await current.bridge.handle(room, event('$cleanup', cleanup));
   assert.match(current.replies.at(-1)!, /Dismissed 2/);
   assert.ok(current.bridge.busy);
   assert.deepEqual(current.state.recoverable(bot).map(m => m.event.event_id).sort(),
@@ -337,6 +342,45 @@ test('cleanup dismisses only listed messages and preserves active and offline in
     ['$otherRoom', '$otherSender', '$threadInput']);
   await restarted.bridge.handle(room, retry('$held1'));
   assert.match(restarted.replies.at(-1)!, /No matching unfinished message/);
+});
+
+test('a detached conversation does not prevent other rooms from recovering', async t => {
+  const { create } = fixture(t), offline = '!offline:example.com', removed = '!removed:example.com';
+  const first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(removed, event('$removed'));
+  await first.bridge.handle(room, event('$held'));
+  first.bridge.capture(offline, event('$offline'));
+  const reports: unknown[] = [];
+  const second = create({
+    linkedSession: candidate => {
+      if (candidate === removed) throw Error('This conversation is not linked');
+      return candidate;
+    },
+    report: error => reports.push(error),
+  });
+  await second.bridge.recoverMessages();
+  assert.equal(reports.length, 1);
+  assert.deepEqual(second.prompts, ['$offline']);
+  assert.match(second.replies[0], /\$held/);
+  assert.doesNotMatch(second.replies.join(''), /\$removed/);
+  assert.deepEqual(second.state.recoverable(bot).map(m => m.event.event_id), ['$removed', '$held']);
+});
+
+test('a stale cleanup command preserves inputs that failed after the list was shown', async t => {
+  const { create } = fixture(t);
+  const first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(room, event('$first'));
+  const current = create({ run: async () => { throw Error('interrupted'); } });
+  await current.bridge.handle(room, event('$list', '!recover'));
+  const original = cleanupCommand(current.replies.at(-1)!);
+  await current.bridge.handle(room, event('$later'));
+  await current.bridge.handle(room, event('$staleCleanup', original));
+  const latest = cleanupCommand(current.replies.at(-1)!);
+  assert.notEqual(latest, original);
+  assert.deepEqual(current.state.recoverable(bot).map(m => m.event.event_id), ['$first', '$later']);
+  await current.bridge.handle(room, event('$confirmedCleanup', latest));
+  assert.match(current.replies.at(-1)!, /Dismissed 2/);
+  assert.equal(current.state.recoverable(bot).length, 0);
 });
 
 test('a pending restart notice cannot start the agent on its paused conversation', async t => {
