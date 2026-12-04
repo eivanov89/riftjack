@@ -127,6 +127,14 @@ export function sessionKey(room: string, event: MatrixEvent) {
   return JSON.stringify([room, event.sender, relation?.rel_type === 'm.thread' ? relation.event_id : null]);
 }
 
+const RECOVERY_PAGE_SIZE = 25;
+
+function recoveryPage(events: MatrixEvent[], requestedPage: number) {
+  const pages = Math.max(1, Math.ceil(events.length / RECOVERY_PAGE_SIZE));
+  const page = Math.min(requestedPage, pages);
+  return { page, pages, events: events.slice((page - 1) * RECOVERY_PAGE_SIZE, page * RECOVERY_PAGE_SIZE) };
+}
+
 export class Bridge {
   private active?: Active;
   private stopped = false;
@@ -140,20 +148,26 @@ export class Bridge {
     return this.options.state.recoverable(this.options.botId).filter(m => m.attempted &&
       sessionKey(m.room, m.event) === key && !this.active?.inputIds.includes(m.event.event_id!));
   }
-  private recoveryCleanupCode(key: string, ids: string[]): string {
-    return createHash('sha256').update(JSON.stringify([this.options.botId, key, [...ids].sort()])).digest('hex').slice(0, 12);
+  private recoveryCleanupCode(key: string, page: number, ids: string[]): string {
+    return createHash('sha256').update(JSON.stringify([this.options.botId, key, page, [...ids].sort()])).digest('hex').slice(0, 12);
   }
-  private recoveryList(room: string, key: string, events: MatrixEvent[]): string {
+  private recoveryList(room: string, key: string, events: MatrixEvent[], requestedPage = 1): string {
     if (!events.length) return 'No unfinished messages awaiting your choice in this conversation.';
+    const page = recoveryPage(events, requestedPage);
+    const navigation = [
+      ...(page.page > 1 ? ['!recover page ' + (page.page - 1)] : []),
+      ...(page.page < page.pages ? ['!recover page ' + (page.page + 1)] : []),
+    ];
     return ['These messages may already have produced replies or taken action. To retry one, send its command:',
-      ...events.map(e => {
+      ...(page.pages > 1 ? [`Page ${page.page} of ${page.pages}`] : []),
+      ...page.events.map(e => {
         const preview = this.options.shared?.(room)
           ? `https://matrix.to/#/${encodeURIComponent(room)}/${encodeURIComponent(e.event_id!)}`
           : (e.content?.body || e.content?.msgtype || '').replace(/\s+/g, ' ').trim().slice(0, 100);
         return `!recover ${this.recoveryCode(e)} — ${new Date(e.origin_server_ts!).toISOString().slice(0, 16).replace('T', ' ')} UTC — ${preview}`;
       }),
-      '', 'To dismiss all listed messages, send the command below.',
-      '!recover cleanup ' + this.recoveryCleanupCode(key, events.map(e => e.event_id!))].join('\n');
+      ...navigation, '', 'To dismiss the messages on this page, send the command below.',
+      `!recover cleanup ${page.page} ${this.recoveryCleanupCode(key, page.page, page.events.map(e => e.event_id!))}`].join('\n');
   }
   private restartNotice?: { room: string; event: MatrixEvent; key: string; session: string };
   private admission = Promise.resolve();
@@ -217,9 +231,9 @@ export class Bridge {
         o.state.removePending(o.botId, [event.event_id!]);
         if (notified.has(key) || !event.sender || !o.isAuthorized(event.sender)) continue;
         try {
-          if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
           const linkedKey = o.linkedSession?.(room, event) ?? key;
           if (this.restartNotice?.key === linkedKey) this.restartNotice = undefined;
+          if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
           const events = this.pausedMessages(key).map(m => m.event);
           if (events.length) await this.reply(room, event, this.recoveryList(room, key, events));
           notified.add(key);
@@ -251,8 +265,10 @@ export class Bridge {
     if (this.replaying.has(event.event_id!) ||
         (o.recoverMessages && o.state.recoverable(o.botId).some(m => m.attempted && m.event.event_id === event.event_id))) return;
     this.capture(room, event);
-    await this.handleMessage(room, event);
-    if (o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) o.state.completeMessages(o.botId, [event.event_id]);
+    const result = await this.handleMessage(room, event);
+    if (result !== 'duplicate' && o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) {
+      o.state.completeMessages(o.botId, [event.event_id]);
+    }
   }
 
   // A budgeted peer mention prepared by the conversation links. It runs in the
@@ -284,7 +300,7 @@ export class Bridge {
     } finally { this.draining = false; }
   }
 
-  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, fromQueue = false, batch: MatrixEvent[] = []): Promise<void> {
+  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, fromQueue = false, batch: MatrixEvent[] = []): Promise<void | 'duplicate'> {
     // A watch is lower priority than a human message arriving during its
     // privacy check. It must not reserve the human admission queue.
     if (background) return this.acceptMessage(room, event, feedback, background, fromQueue, batch, () => {});
@@ -292,12 +308,12 @@ export class Bridge {
     let admitted!: () => void;
     this.admission = new Promise<void>(resolve => { admitted = resolve; });
     await previous;
-    try { await this.acceptMessage(room, event, feedback, background, fromQueue, batch, admitted); }
+    try { return await this.acceptMessage(room, event, feedback, background, fromQueue, batch, admitted); }
     finally { admitted(); }
   }
 
   private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
-    fromQueue: boolean, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void> {
+    fromQueue: boolean, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void | 'duplicate'> {
     const o = this.options;
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) return;
     const media = isMedia(event.content?.msgtype);
@@ -312,7 +328,7 @@ export class Bridge {
       if (this.active || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
     } else if (!fromQueue) {
-      if (!o.state.claim(JSON.stringify([o.botId, event.event_id]))) return;
+      if (!o.state.claim(JSON.stringify([o.botId, event.event_id]))) return 'duplicate';
       if (!feedback && !event.content?.[AGENT_TRIGGER] && !prompt.startsWith('!')) o.accepted?.(room, event);
     }
     // Attachments never execute conversation controls. Manager avatar captions are allowed explicitly below.
@@ -328,24 +344,28 @@ export class Bridge {
     const key = sessionKey(room, event);
     const backendKey = o.linkedSession?.(room, event) ?? key;
     if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
-      const held = this.pausedMessages(key);
-      if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, key, held.map(m => m.event)));
-      const cleanup = /^!recover cleanup(?: ([0-9a-f]{12}))?$/.exec(prompt);
+      const held = this.pausedMessages(key).map(m => m.event);
+      const navigation = /^!recover page ([1-9][0-9]{0,8})$/.exec(prompt);
+      if (prompt === '!recover' || navigation) {
+        return this.reply(room, event, this.recoveryList(room, key, held, navigation ? Number(navigation[1]) : 1));
+      }
+      const cleanup = /^!recover cleanup(?: ([1-9][0-9]{0,8}) ([0-9a-f]{12}))?$/.exec(prompt);
       if (cleanup) {
-        const ids = held.map(m => m.event.event_id!);
-        if (!ids.length || cleanup[1] !== this.recoveryCleanupCode(key, ids)) {
-          return this.reply(room, event, this.recoveryList(room, key, held.map(m => m.event)));
+        const page = recoveryPage(held, cleanup[1] ? Number(cleanup[1]) : 1);
+        const ids = page.events.map(event => event.event_id!);
+        if (!ids.length || cleanup[2] !== this.recoveryCleanupCode(key, page.page, ids)) {
+          return this.reply(room, event, this.recoveryList(room, key, held, page.page));
         }
         o.state.completeMessages(o.botId, ids);
         for (const id of ids) this.retained.delete(id);
         return this.reply(room, event, `Dismissed ${ids.length} unfinished message${ids.length === 1 ? '' : 's'} in this conversation.`);
       }
       const code = /^!recover ([0-9a-f]{12})$/.exec(prompt)?.[1];
-      const matches = held.filter(m => this.recoveryCode(m.event) === code);
+      const matches = held.filter(event => this.recoveryCode(event) === code);
       if (matches.length !== 1) return this.reply(room, event, 'No matching unfinished message. Send !recover in the original conversation.');
       // Keep the admission slot until the original input has reserved the bot.
       // Its own event carries the attachment, reply target and thread.
-      return this.acceptMessage(room, matches[0].event, false, undefined, true, [], admitted, true);
+      return this.acceptMessage(room, matches[0], false, undefined, true, [], admitted, true);
     }
     if (manualRetry && (this.busy || this.stopped || o.isStopping?.())) {
       return this.reply(room, event, 'Wait until the bot is idle, then retry this command.');
@@ -827,10 +847,10 @@ export class Bridge {
       current.failed = true;
       current.markReady();
       while (current.buffered) await current.steering;
-      // The backend explicitly declined these updates. Deliver them as fresh
-      // turns even if their predecessor failed, without rerunning that input.
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
-        o.state.requeueUnsent(o.botId, current.followups.map(f => f.event.event_id!));
+        const followups = current.followups.map(f => f.event.event_id!);
+        if (timedOut) o.state.setAttempted(o.botId, followups, true);
+        else o.state.requeueUnsent(o.botId, followups);
       }
       if (current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);

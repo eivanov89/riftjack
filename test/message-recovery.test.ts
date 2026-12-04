@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { retryUnsentInput } from '../src/input-delivery.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, type MatrixEvent } from '../src/bridge.js';
@@ -18,7 +18,7 @@ function retry(id: string, commandId = '$retry') {
 }
 function cleanupCommand(text: string): string {
   const command = text.split('\n').at(-1)!;
-  assert.match(command, /^!recover cleanup [0-9a-f]{12}$/);
+  assert.match(command, /^!recover cleanup [1-9][0-9]* [0-9a-f]{12}$/);
   return command;
 }
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
@@ -383,6 +383,73 @@ test('a stale cleanup command preserves inputs that failed after the list was sh
   assert.equal(current.state.recoverable(bot).length, 0);
 });
 
+test('a redelivered claimed follow-up stays available during recovery notices', async t => {
+  const { create } = fixture(t), first = create();
+  first.bridge.capture(room, event('$held'));
+  first.state.setAttempted(bot, ['$held'], true);
+  const queued = event('$queued');
+  first.bridge.capture(room, queued);
+  assert.ok(first.state.claim(JSON.stringify([bot, '$queued'])));
+  const awaitingNotice = gate(), noticeSent = gate();
+  const second = create({ reply: async (_room, _event, text) => {
+    if (/^These messages/.test(text)) {
+      awaitingNotice.resolve();
+      await noticeSent.promise;
+    }
+  } });
+  const recovering = second.bridge.recoverMessages();
+  await awaitingNotice.promise;
+  await second.bridge.handle(room, queued);
+  assert.ok(second.state.recoverable(bot).some(m => m.event.event_id === '$queued'));
+  noticeSent.resolve();
+  await recovering;
+  assert.deepEqual(second.prompts, ['$queued']);
+});
+
+test('a timed out turn keeps its declined updates for manual recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { create } = fixture(t), ready = gate();
+  const calls: string[] = [];
+  const f = create({ timeoutMs: 1000, steer: async () => false, run: async (_kind, prompt, _key, signal) => {
+    calls.push(prompt);
+    ready.resolve();
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    signal.throwIfAborted();
+    return '';
+  } });
+  const running = f.bridge.handle(room, event('$original'));
+  await ready.promise;
+  await f.bridge.handle(room, event('$deferred'));
+  t.mock.timers.tick(1000);
+  await running;
+  assert.deepEqual(calls, ['$original']);
+  assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]),
+    [['$original', true], ['$deferred', true]]);
+  assert.equal(f.state.queued(bot), 0);
+});
+
+test('paged recovery keeps its cleanup command below the response limit and dismisses only that page', async t => {
+  const { create, file } = fixture(t);
+  create();
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.messages = { [bot]: Array.from({ length: 675 }, (_, i) => ({
+    room, event: event('$saved' + i, 'x'.repeat(100)), attempted: true, feedback: false,
+  })) };
+  writeFileSync(file, JSON.stringify(state));
+  const f = create();
+  await f.bridge.handle(room, event('$list', '!recover'));
+  assert.match(f.replies.at(-1)!, /Page 1 of 27/);
+  assert.ok(f.replies.at(-1)!.length < 10_000);
+  assert.match(f.replies.at(-1)!, /!recover page 2/);
+  await f.bridge.handle(room, event('$list2', '!recover page 2'));
+  assert.match(f.replies.at(-1)!, /Page 2 of 27/);
+  await f.bridge.handle(room, event('$cleanup2', cleanupCommand(f.replies.at(-1)!)));
+  assert.match(f.replies.at(-1)!, /Dismissed 25/);
+  const remaining = f.state.recoverable(bot);
+  assert.equal(remaining.length, 650);
+  assert.equal(remaining[25].event.event_id, '$saved50');
+});
+
 test('a pending restart notice cannot start the agent on its paused conversation', async t => {
   const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
   await first.bridge.handle(room, event('$held'));
@@ -407,4 +474,21 @@ test('a definitely unsent follow-up runs immediately when its predecessor fails'
   while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(prompts, ['first', 'second']);
   assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$first', true]]);
+});
+
+test('a failed Matrix room-state check still suppresses restart work for a paused session', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(room, event('$held'));
+  first.state.update(JSON.stringify([room, owner, null]), { codex: 'session' });
+  let lookups = 0;
+  const second = create({ isPrivateRoom: async () => {
+    if (++lookups === 1) throw Error('temporary Matrix outage');
+    return true;
+  } });
+  second.bridge.scheduleRestart('boot', room, owner, 'session');
+  await second.bridge.recoverMessages();
+  await second.bridge.resumeRestart();
+  assert.equal(lookups, 1);
+  assert.deepEqual(second.prompts, []);
+  assert.equal(second.state.recoverable(bot).length, 1);
 });
