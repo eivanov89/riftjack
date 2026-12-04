@@ -293,7 +293,9 @@ export function claudeArguments(config: Config, session?: string, interactive = 
   replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection, quotaCheck = false, executor?: PublishConnection): string[] {
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
-  const tools = quotaCheck ? '' : readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
+  const skillsEnabled = !quotaCheck && !readOnly && config.claudeSkillsEnabled;
+  const tools = quotaCheck ? [] : readOnly ? ['Read', 'Glob', 'Grep'] : ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'Agent'];
+  if (skillsEnabled) tools.push('Skill');
   const settings = {
     ...(config.claudeServiceTier !== undefined && { fastMode: config.claudeServiceTier === 'fast' }),
     hooks: claudeCheckpointHooks(config.workspace, session, config.compactionFiles?.['claude:' + session]),
@@ -305,8 +307,9 @@ export function claudeArguments(config: Config, session?: string, interactive = 
     sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: interactive && claudeApprovals(config) },
   };
   const args = ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', tools,
+    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', tools.join(','),
     '--settings', JSON.stringify(settings)];
+  if (!skillsEnabled) args.push('--disable-slash-commands');
   const allowed = readOnly ? ['Read', 'Glob', 'Grep'] : [];
   const servers: Record<string, object> = {};
   for (const [name, connection, tool] of [[PUBLISH_SERVER, !readOnly && publication, PUBLISH_TOOL],
@@ -324,7 +327,8 @@ export function claudeArguments(config: Config, session?: string, interactive = 
   if (config.claudeReasoningEffort) args.push('--effort', config.claudeReasoningEffort);
   // Connector instructions belong in the system prompt, not in every user message of the history.
   if (instructions) {
-    args.push('--append-system-prompt', instructions);
+    const delegation = readOnly ? '' : '\nKeep delegated work in the foreground. Wait for each subagent to return its result before you give the final answer in this conversation. Give it a self-contained assignment and have it return its findings to you for delivery. For an independent review, start a fresh general-purpose subagent with only the review brief, without forking the conversation history.\n';
+    args.push('--append-system-prompt', instructions + delegation);
     // Newer CLI versions otherwise reuse the first system prompt even on resume.
     if (systemPromptSnapshot) args.push('--system-prompt-snapshot', 'off');
   }
@@ -457,17 +461,16 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck, tools.executor), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
       let message: any;
       try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
+      // Only permission requests and withdrawals cross the subagent boundary.
+      // Both are correlated by request_id, even if they carry a child session_id.
+      const child = !!message.parent_tool_use_id;
+      if (child && message.type !== 'control_request' && message.type !== 'control_cancel_request') return;
       if (message.type === 'rate_limit_event') {
-        if (!message.parent_tool_use_id) rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
+        rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
         return;
       }
-      // Child assistant events share this stream, but the parent decides what
-      // to expose and how to recover from a child failure. Keep them out of the
-      // parent session, progress, fallback answer and terminal error state.
-      // Control requests still follow the normal permission handling below.
-      if ((message.type === 'assistant' || message.type === 'result') && message.parent_tool_use_id) return;
       if (diagnostic.stage === 'CLI startup (before first protocol message)') stage('model execution and tool handling');
-      if (typeof message.session_id === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(message.session_id)) {
+      if (!child && typeof message.session_id === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(message.session_id)) {
         if (savedSession && message.session_id !== savedSession) throw new PublicError('Claude resumed a different session. The saved history was not replaced.');
         if (sessionId !== message.session_id) {
           sessionId = message.session_id;
@@ -494,7 +497,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         currentReport = report;
         state.update(key, { claudeReport: report });
       }
-      if (message.type === 'system' && !message.parent_tool_use_id) {
+      if (message.type === 'system') {
         if (message.subtype === 'status' && message.status === 'compacting') {
           if (!compacting) { compacting = true; compactions.start(String(++compactId)); checkpoint?.start(); }
         }
@@ -560,11 +563,9 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'assistant' && Array.isArray(message.message?.content)) {
-        if (!message.parent_tool_use_id) {
-          if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
-          checkpoint?.claudeUsage(message.message?.model, message.message?.usage);
-          checkpointSender?.flush();
-        }
+        if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
+        checkpoint?.claudeUsage(message.message?.model, message.message?.usage);
+        checkpointSender?.flush();
         lastAssistantWasSynthetic = false;
         sendProgress(pendingProgress);
         pendingProgress = '';

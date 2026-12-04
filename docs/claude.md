@@ -25,6 +25,28 @@ To add more Claude bots to an existing installation, send `create a Claude bot c
 
 The owner can inspect account limits with `!usage`; see [account usage](chat.md#account-usage).
 
+## Skills and subagents
+
+Writable Claude bots can delegate through the native `Agent` tool. For an independent check, ask for a fresh `general-purpose` subagent and give it the files and question it needs. A fresh subagent receives that assignment without the parent conversation history. Riftjack instructs the parent to wait for the result and answer in the originating chat or thread. Delegated work shares the current request’s timeout and cancellation. A follow-up there resumes the parent session. Riftjack filters the child's stream output. The child can still use MCP tools it inherits from the parent, including Matrix tools available to that conversation. [Claude Code subagents](https://code.claude.com/docs/en/sub-agents)
+
+Skills are off by default. To enable them for all writable Claude bots, set `CLAUDE_SKILLS_ENABLED=true` in the instance's `.env` and restart the connector. Claude Code discovers skills installed for the host account and its enabled plugins, as well as project skills in the bot's workspace. Ask for the skill by name in Matrix, for example, “Use the read-marker skill and tell me what it finds.” Read-only bots always have skills disabled.
+
+Riftjack adds `Agent` and, when enabled, `Skill` to the available tools. Calling either remains subject to Claude Code's permission rules. A local skill's `allowed-tools` frontmatter can pre-approve matching calls for the turn that invokes it. Other available tools still use the normal permission settings. A child permission request that reaches Riftjack uses the same Matrix approval and withdrawal flow as a parent's. With approval policy `never`, calls that require confirmation can be denied. The installed CLI must support the tools you request. [Claude Code skill permissions](https://code.claude.com/docs/en/skills#pre-approve-tools-for-a-skill)
+
+To check the full path in a dedicated bot workspace, put a fresh value in `marker.txt` and save this test skill as `.claude/skills/read-marker/SKILL.md` before starting a conversation.
+
+```markdown
+---
+name: read-marker
+description: Independently read the workspace marker for a connector test.
+---
+Delegate to a fresh general-purpose subagent. Ask it to read marker.txt in
+the current workspace and return the value. Wait for its result and report
+the value to the user.
+```
+
+Send the example request in a Matrix thread, keeping the value out of the message. Check the CLI transcript for the skill and subagent calls, compare the thread reply with the file, then ask “What value did you just report?” in the same thread. Remove the test skill and marker after the check.
+
 ## Files and follow-up messages
 
 Claude supports the existing encrypted images, files and audio transport, `!reset`, `!cancel`, and owner-only `!restart`. PNG/JPEG/GIF/WebP images are sent as base64 image inputs, capped at 5 MiB per image for this backend; other attachments retain the Matrix size limit and are exposed as local files. Optional [local audio transcription](audio-transcription.md) adds transcript metadata and is disabled by default. Results use the same outbox manifest as Codex.
@@ -54,7 +76,7 @@ mode or change its login, Keychain access, or permissions.
 
 ## Permissions
 
-By default, Claude runs with `acceptEdits`, its own Bash sandbox enabled, and unsandboxed retries available with `CLAUDE_APPROVAL_POLICY=on-request`. Ordinary commands stay sandboxed. If a required command fails because of the sandbox, Claude can request `dangerouslyDisableSandbox: true`; every unsandboxed Bash command requires one-time confirmation, even if an existing rule allows the command. Riftjack supplies a blanket Bash ask rule, which sandboxed auto-allow skips but unsandboxed execution must obey. This also covers commands excluded from the sandbox. Available built-in tools are Read, Glob, Grep, Edit, Write and Bash.
+By default, Claude runs with `acceptEdits`, its own Bash sandbox enabled, and unsandboxed retries available with `CLAUDE_APPROVAL_POLICY=on-request`. Ordinary commands stay sandboxed. If a required command fails because of the sandbox, Claude can request `dangerouslyDisableSandbox: true`; every unsandboxed Bash command requires one-time confirmation, even if an existing rule allows the command. Riftjack supplies a blanket Bash ask rule, which sandboxed auto-allow skips but unsandboxed execution must obey. This also covers commands excluded from the sandbox. Writable bots have Read, Glob, Grep, Edit, Write, Bash and Agent. Enabling skills also makes Skill available.
 
 Set `CLAUDE_PERMISSION_MODE=auto` with `CLAUDE_APPROVAL_POLICY=on-request` to delegate eligible actions to Claude Code's classifier. In writable sessions with a confirmation channel, Riftjack omits its own blanket Bash ask rule while preserving sandboxing and existing user/managed rules. Remaining prompts still require a human response. `!status` shows both the requested and last CLI-reported mode; CLI/account/model restrictions may prevent auto mode. See [automatic review setup](setup.md#claude-automatic-review).
 
