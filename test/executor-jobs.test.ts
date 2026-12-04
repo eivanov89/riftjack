@@ -13,6 +13,8 @@ import { BackgroundTasks } from '../src/background-tasks.js';
 import { State } from '../src/state.js';
 import { ExecutorJobs, type ExecutorClientTransport } from '../src/executor-jobs.js';
 import { loadExecutorClients } from '../src/executor-clients.js';
+import { executorCrypto } from './fixtures/executor-crypto.js';
+import { executorObservation } from '../src/executor-protocol.js';
 import { ExecutorQueue, type ExecutorPost } from '../src/executor-queue.js';
 
 const human = '@alice:example.com', host = '@executor:example.com';
@@ -71,6 +73,13 @@ test('uncertain send retries identical ciphertext and transaction after restart'
   f.io.encrypt = async () => assert.fail('must reuse ciphertext'); f.io.send = send;
   await resumed.pump(); assert.deepEqual(f.sent[0], f.sent[1]);
 });
+test('only run observations can identify the original request thread', () => {
+  const meta = { action: 'run', token: 'token', jobId: 'job', state: 'running', request: '$retry', sequence: 2 };
+  assert.ok(executorObservation({ ...meta, originalRequest: '$initial' }));
+  for (const originalRequest of ['', null, 1]) assert.equal(executorObservation({ ...meta, originalRequest }), false);
+  for (const action of ['status', 'log', 'cancel']) assert.equal(executorObservation({ ...meta, action, originalRequest: '$initial' }), false);
+});
+
 for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplicate before acknowledgement', 'before duplicate receipt'] as const) {
   test('a retried Matrix transaction delivers one completion (' + timing + ')', async t => {
     const f = setup(t), launches: string[] = [], posts: ExecutorPost[] = [];
@@ -81,13 +90,16 @@ for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplic
       event_id: '$' + post.id, content: { msgtype: 'm.text', 'riftjack.executor_observation': post.observation,
         'm.relates_to': { rel_type: 'm.thread', event_id: post.event } } });
     const tick = () => queue.tick({ allowed: async () => true, prepare: async () => ({}), send: async post => { posts.push(post); } });
+    const crypto = await executorCrypto(t, bot, host, room);
+    f.io.encrypt = (_room, content) => crypto.encrypt(content);
     const submissions: { txn: string; ciphertext: unknown }[] = [];
-    f.io.send = async (target, txn, ciphertext: any) => {
-      const isRun = ciphertext.fixture['riftjack.executor_request'].action === 'run';
+    let attempt = 0;
+    f.io.send = async (target, txn, ciphertext) => {
+      const event = '$attempt' + ++attempt;
+      const decrypted = await crypto.decrypt(event, ciphertext);
+      const isRun = decrypted.content['riftjack.executor_request'].action === 'run';
       if (isRun) submissions.push({ txn, ciphertext });
-      const event = isRun ? '$attempt' + submissions.length : '$refresh';
-      await queue.receive(target, { type: 'm.room.message', sender: bot, event_id: event, origin_server_ts: Date.now(),
-        content: ciphertext.fixture }, async () => true);
+      await queue.receive(target, decrypted, async () => true);
       if (isRun && submissions.length === 1) throw Error('acknowledgement lost');
       if (isRun && timing === 'before acknowledgement') await deliver(posts[0]);
       if (isRun && timing === 'duplicate before acknowledgement') {
@@ -99,6 +111,7 @@ for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplic
     jobs.call(run, origin);
     await assert.rejects(jobs.pump(), /acknowledgement lost/);
     await tick(); // The first event reached the executor and started the command.
+    writeFileSync(join(launches[0], 'result.json'), JSON.stringify({ status: 'running', updated: Date.now() }));
     jobs = f.open();
     await jobs.pump();
     assert.equal(submissions.length, 2); assert.deepEqual(submissions[1], submissions[0]);
