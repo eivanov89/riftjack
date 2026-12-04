@@ -99,7 +99,14 @@ async function main() {
     const accountFile = join(config.dataDir, 'accounts.json');
     if (config.executorClientsFile && existsSync(accountFile)) {
       for (const account of new Accounts(accountFile).list()) {
-        if (account.workspace) executorFileOutsideWorkspace(config.executorClientsFile, resolveWorkspace(account.workspace, config.workspace));
+        if (!account.workspace) continue;
+        let workspace: string;
+        try { workspace = resolveWorkspace(account.workspace, config.workspace); }
+        catch (error) {
+          if (!(error instanceof PublicError)) throw error;
+          continue; // An unavailable workspace is reported when this account starts.
+        }
+        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -371,7 +378,8 @@ async function main() {
     const executorFile = join(dir, 'executor-jobs.json');
     const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
-        authorized: sender => !stopping && !restart.pending && botConfig.sandbox !== 'read-only' && authorized(sender),
+        authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
+        stopping: () => stopping || restart.pending,
         dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
         roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
         encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),

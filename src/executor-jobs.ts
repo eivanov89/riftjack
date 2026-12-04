@@ -14,6 +14,7 @@ type Job = { id: string; bot: string; backend: 'claude' | 'codex'; origin: Origi
   ops: Op[]; observation?: ExecutorObservation; cancelRequested?: boolean; controlError?: string; notice?: { id: string; text: string } };
 export type ExecutorClientTransport = {
   authorized(sender: string): boolean;
+  stopping(): boolean;
   dmAllowed(target: BackgroundTarget): Promise<boolean>;
   roomAllowed(route: ExecutorRoute): Promise<boolean>;
   encrypt(room: string, content: object): Promise<unknown>;
@@ -78,6 +79,7 @@ export class ExecutorJobs {
   }
   call(input: unknown, origin: Origin): string {
     this.healthy();
+    if (this.io.stopping()) throw new PublicError('The connector is stopping.');
     if (!this.permitted(origin.sender)) throw new PublicError('Executor access denied.');
     if (!origin.session || !origin.event) throw new PublicError('The originating event and native session are required.');
     if (!record(input)) throw new PublicError('Supply an executor_jobs action.');
@@ -124,7 +126,7 @@ export class ExecutorJobs {
   }
   async pump() {
     this.healthy();
-    if (this.pumping) return;
+    if (this.pumping || this.io.stopping()) return;
     this.pumping = true;
     try {
       const count = this.jobs.length;
@@ -137,6 +139,7 @@ export class ExecutorJobs {
         if (!op) continue;
         const allowed = async () => await this.io.dmAllowed(job.origin) && await this.io.roomAllowed(job.route) && this.granted(job.origin.sender, job.route);
         if (!await allowed()) continue;
+        if (this.io.stopping()) return;
         this.healthy();
         if (!op.ciphertext) {
           const { action, jobId, token } = op;
@@ -145,6 +148,7 @@ export class ExecutorJobs {
           this.save();
         }
         if (!await allowed() || op.request || !job.ops.includes(op)) continue;
+        if (this.io.stopping()) return;
         this.healthy();
         // A crash from here through acknowledgement may follow a successful remote PUT.
         if (!op.uncertain) { op.uncertain = true; this.save(); }

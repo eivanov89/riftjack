@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { realpathSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,7 +27,7 @@ function setup(t: TestContext) {
   const sent: { txn: string; content: any }[] = [], notices: { id: string; target: typeof origin; text: string }[] = [];
   let allowed = true, failNotify = false;
   const io: ExecutorClientTransport = {
-    authorized: sender => allowed && sender === human, roomAllowed: async () => allowed, dmAllowed: async () => allowed,
+    stopping: () => false, authorized: sender => allowed && sender === human, roomAllowed: async () => allowed, dmAllowed: async () => allowed,
     encrypt: async (_, content) => ({ fixture: content }),
     send: async (_, txn, ciphertext: any) => { sent.push({ txn, content: ciphertext.fixture }); return '$submission'; },
     notify: (id, target, text) => { if (failNotify) throw Error('disk full'); notices.push({ id, target: target as typeof origin, text }); },
@@ -316,4 +317,44 @@ test('explicit log inspection can refresh after a missing executor reply without
   jobs.call(log, origin); await jobs.pump();
   assert.deepEqual(f.sent.map(m => m.content['riftjack.executor_request'].action), ['run', 'log', 'log']);
   assert.notEqual(f.sent[1].txn, f.sent[2].txn);
+});
+
+test('a pending restart blocks outgoing jobs and retains incoming completions across restart', async t => {
+  const f = setup(t), jobs = f.open(), { job_id } = JSON.parse(jobs.call(run, origin));
+  await jobs.pump();
+  jobs.call({ ...run, request_id: 'later' }, origin);
+  f.io.stopping = () => true;
+  await jobs.pump();
+  assert.equal(f.sent.length, 1);
+  assert.throws(() => jobs.call(run, origin), /stopping/);
+  const backgroundFile = join(f.dir, 'background.json');
+  const tasks = new BackgroundTasks(backgroundFile, f.workspace);
+  f.io.notify = (id, target, text) => tasks.notify(id, target, text, { group: id, progress: false });
+  await jobs.receive(room, { type: 'm.room.message', sender: host, event_id: '$complete', content: { msgtype: 'm.text',
+    'riftjack.executor_observation': { ...f.sent[0].content['riftjack.executor_request'], request: '$submission', sequence: 3, state: 'succeeded' },
+    'm.relates_to': { rel_type: 'm.thread', event_id: '$submission' } } });
+  f.io.stopping = () => false;
+  assert.equal(JSON.parse(f.open().call({ action: 'status', job_id }, origin)).state, 'succeeded');
+  let resumed = false;
+  await new BackgroundTasks(backgroundFile, f.workspace).pump({ valid: () => true, report: err => { throw err; },
+    deliver: async (target, _event, admitted, ready) => {
+      assert.equal(target.session, origin.session); assert.ok(ready()); admitted(); resumed = true; return true;
+    } });
+  assert.equal(resumed, true);
+});
+
+test('offline executor config tolerates a missing bot workspace and rejects policy inside an available one', t => {
+  const f = setup(t);
+  const data = join(f.dir, 'data'); mkdirSync(data);
+  const account = { userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture' };
+  const check = (workspace: string) => {
+    writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ ...account, workspace }]));
+    return spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], { encoding: 'utf8',
+      env: { PATH: process.env.PATH, MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human,
+        DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace } });
+  };
+  const missing = check(join(f.dir, 'missing'));
+  assert.equal(missing.status, 0, missing.stderr);
+  const exposed = check(f.dir);
+  assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
 });
