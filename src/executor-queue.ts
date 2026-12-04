@@ -75,6 +75,8 @@ export class ExecutorQueue {
     const meta = { action, jobId, token, sequence, request };
     if (!job) return { ...meta, state: 'rejected', detail: body.slice(0, 500) };
     const result: ExecutorObservation = { ...meta, state: job.state, code: job.result?.code, signal: job.result?.signal };
+    // A retry can acquire a new Matrix event ID after transaction deduplication expires.
+    if (action === 'run' && job.operation?.token === token && job.event !== request) result.originalRequest = job.event;
     const path = join(job.dir, 'output.log');
     if (existsSync(path)) {
       const size = statSync(path).size, buffer = Buffer.alloc(Math.min(size, 2000));

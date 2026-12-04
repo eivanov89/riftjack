@@ -151,11 +151,13 @@ export class ExecutorJobs {
         if (this.io.stopping()) return;
         this.healthy();
         // A crash from here through acknowledgement may follow a successful remote PUT.
-        if (!op.uncertain) { op.uncertain = true; this.save(); }
+        const retry = op.uncertain;
+        if (!retry) { op.uncertain = true; this.save(); }
         const event = await this.io.send(job.route.room, op.txn, op.ciphertext);
         if (!event || typeof event !== 'string') throw Error('Missing Matrix event ID.');
-        if (op.request && op.request !== event) throw Error('Conflicting Matrix request references.');
-        op.request = event; op.sentAt = Date.now(); delete op.uncertain; delete op.ciphertext; this.save();
+        if (op.request && op.request !== event && !retry) throw Error('Conflicting Matrix request references.');
+        // An authenticated early reply may already identify the original executor thread.
+        op.request ??= event; op.sentAt = Date.now(); delete op.uncertain; delete op.ciphertext; this.save();
         return;
       }
     } finally { this.pumping = false; }
@@ -176,7 +178,8 @@ export class ExecutorJobs {
     const newer = !previous || meta.sequence > previous.sequence;
     const rejectedControl = control(op) && meta.state === 'rejected';
     if (op.answered && !newer) return;
-    op.request = meta.request; op.answered = true; delete op.uncertain; delete op.ciphertext;
+    // The duplicate receipt is threaded on the retried PUT. Future observations use the original thread.
+    op.request = meta.originalRequest ?? meta.request; op.answered = true; delete op.uncertain; delete op.ciphertext;
     if (control(op)) job.ops = job.ops.filter(o => o !== op);
     if (rejectedControl) {
       job.controlError = meta.detail?.slice(0, 500) ?? 'Executor rejected the control request.';
@@ -194,6 +197,10 @@ export class ExecutorJobs {
       if (state !== previous?.state && (executorTerminal.has(state) || state === 'uncertain')) {
         job.notice = resultNotice(job.observation);
       }
+    }
+    if (meta.originalRequest && meta.originalRequest !== meta.request && !executorTerminal.has(job.observation?.state ?? '')) {
+      // A completion on the original thread could have arrived before we learned its ID.
+      job.ops.push(operation(job.id, 'status'));
     }
     this.save(); this.notify(job);
   }

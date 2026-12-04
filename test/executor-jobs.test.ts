@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { realpathSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { Bridge, sessionKey } from '../src/bridge.js';
@@ -69,6 +71,64 @@ test('uncertain send retries identical ciphertext and transaction after restart'
   f.io.encrypt = async () => assert.fail('must reuse ciphertext'); f.io.send = send;
   await resumed.pump(); assert.deepEqual(f.sent[0], f.sent[1]);
 });
+for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplicate before acknowledgement', 'before duplicate receipt'] as const) {
+  test('a retried Matrix transaction delivers one completion (' + timing + ')', async t => {
+    const f = setup(t), launches: string[] = [], posts: ExecutorPost[] = [];
+    const queue = new ExecutorQueue(join(f.dir, 'host'), host, { workspace: f.workspace, rooms: [room],
+      senders: [bot], mode: 'limited', sudoActions: {} }, dir => { launches.push(dir); });
+    let jobs = f.open();
+    const deliver = (post: ExecutorPost) => jobs.receive(room, { type: 'm.room.message', sender: host,
+      event_id: '$' + post.id, content: { msgtype: 'm.text', 'riftjack.executor_observation': post.observation,
+        'm.relates_to': { rel_type: 'm.thread', event_id: post.event } } });
+    const tick = () => queue.tick({ allowed: async () => true, prepare: async () => ({}), send: async post => { posts.push(post); } });
+    const submissions: { txn: string; ciphertext: unknown }[] = [];
+    f.io.send = async (target, txn, ciphertext: any) => {
+      const isRun = ciphertext.fixture['riftjack.executor_request'].action === 'run';
+      if (isRun) submissions.push({ txn, ciphertext });
+      const event = isRun ? '$attempt' + submissions.length : '$refresh';
+      await queue.receive(target, { type: 'm.room.message', sender: bot, event_id: event, origin_server_ts: Date.now(),
+        content: ciphertext.fixture }, async () => true);
+      if (isRun && submissions.length === 1) throw Error('acknowledgement lost');
+      if (isRun && timing === 'before acknowledgement') await deliver(posts[0]);
+      if (isRun && timing === 'duplicate before acknowledgement') {
+        await tick(); await tick();
+        await deliver(posts.find(post => post.event === event)!);
+      }
+      return event;
+    };
+    jobs.call(run, origin);
+    await assert.rejects(jobs.pump(), /acknowledgement lost/);
+    await tick(); // The first event reached the executor and started the command.
+    jobs = f.open();
+    await jobs.pump();
+    assert.equal(submissions.length, 2); assert.deepEqual(submissions[1], submissions[0]);
+    writeFileSync(join(launches[0], 'result.json'), JSON.stringify({ status: 'succeeded', updated: Date.now(), code: 0 }));
+    for (let i = 0; i < 3; i++) await tick();
+    const duplicate = posts.find(post => post.event === '$attempt2')!;
+    const completed = posts.find(post => post.observation?.state === 'succeeded')!;
+    if (timing === 'after acknowledgement') {
+      // The claimed original ID cannot authenticate a response on an unrelated thread.
+      const unrelated = '$other';
+      await deliver({ ...duplicate, event: unrelated, observation: { ...duplicate.observation!, request: unrelated,
+        state: 'failed', sequence: completed.observation!.sequence + 1 } });
+      assert.equal(JSON.parse(jobs.call(run, origin)).state, 'sent');
+    }
+    if (timing === 'before duplicate receipt') await deliver(completed);
+    await deliver(duplicate);
+    jobs = f.open();
+    if (timing !== 'before duplicate receipt') {
+      await deliver(completed);
+      assert.equal(JSON.parse(jobs.call(run, origin)).state, 'succeeded');
+    }
+    const delivered = posts.length;
+    await jobs.pump(); await tick(); // Allow a reconciliation read after reordered delivery.
+    for (const post of posts.slice(delivered)) await deliver(post);
+    assert.equal(JSON.parse(jobs.call(run, origin)).state, 'succeeded');
+    assert.equal(submissions.length, 2); assert.equal(launches.length, 1);
+    assert.deepEqual(f.notices.map(n => n.target.session), [origin.session]);
+  });
+}
+
 test('a correlated completion before send acknowledgement survives failed handoff and delayed observations', async t => {
   const f = setup(t), jobs = f.open(), { job_id } = JSON.parse(jobs.call(run, origin));
   let acknowledge!: (event: string) => void;
@@ -319,6 +379,30 @@ test('explicit log inspection can refresh after a missing executor reply without
   assert.notEqual(f.sent[1].txn, f.sent[2].txn);
 });
 
+for (const phase of ['before encryption', 'before send'] as const) {
+  test('shutdown during room authorization ' + phase + ' preserves the submission for restart', async t => {
+    const f = setup(t), jobs = f.open();
+    let stopping = false, encrypted = 0;
+    const encrypt = f.io.encrypt;
+    f.io.encrypt = async (...args) => { encrypted++; return encrypt(...args); };
+    f.io.stopping = () => stopping;
+    f.io.roomAllowed = async () => {
+      if (phase === 'before encryption' || encrypted > 0) stopping = true;
+      return true;
+    };
+    const { job_id } = JSON.parse(jobs.call(run, origin));
+    await jobs.pump();
+    assert.equal(stopping, true);
+    assert.equal(encrypted, phase === 'before encryption' ? 0 : 1);
+    assert.equal(f.sent.length, 0);
+    stopping = false;
+    f.io.roomAllowed = async () => true;
+    await f.open().pump();
+    assert.equal(encrypted, 1);
+    assert.deepEqual(f.sent.map(m => m.content['riftjack.executor_request'].jobId), [job_id]);
+  });
+}
+
 test('a pending restart blocks outgoing jobs and retains incoming completions across restart', async t => {
   const f = setup(t), jobs = f.open(), { job_id } = JSON.parse(jobs.call(run, origin));
   await jobs.pump();
@@ -343,13 +427,30 @@ test('a pending restart blocks outgoing jobs and retains incoming completions ac
   assert.equal(resumed, true);
 });
 
+test('connector startup isolates execution rooms and persists decrypted completions during a pending restart', t => {
+  const f = setup(t), data = join(f.dir, 'data');
+  mkdirSync(data);
+  writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture', roomId: origin.room }]));
+  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', new URL('./fixtures/executor-job-routing.ts', import.meta.url).href,
+    fileURLToPath(new URL('../src/main.ts', import.meta.url))], { cwd: f.dir, encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL',
+    env: { PATH: process.env.PATH, HOME: f.dir, DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace,
+      MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human, MATRIX_CONNECTOR_SUPERVISED: '1', WORKER_PORT: '8788' } });
+  assert.ifError(result.error);
+  assert.equal(result.status, 75, result.stderr);
+  const dir = join(data, 'bots', createHash('sha256').update(bot).digest('hex'));
+  const jobs = JSON.parse(readFileSync(join(dir, 'executor-jobs.json'), 'utf8')).jobs;
+  assert.deepEqual(jobs.map((job: { observation?: { state: string } }) => job.observation?.state), ['succeeded']);
+  const background = JSON.parse(readFileSync(join(dir, 'background-tasks.json'), 'utf8'));
+  assert.deepEqual(background.watches.map((w: typeof origin) => [w.room, w.thread, w.session]), [[origin.room, origin.thread, origin.session]]);
+});
+
 test('offline executor config tolerates a missing bot workspace and rejects policy inside an available one', t => {
   const f = setup(t);
   const data = join(f.dir, 'data'); mkdirSync(data);
   const account = { userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture' };
   const check = (workspace: string) => {
     writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ ...account, workspace }]));
-    return spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], { encoding: 'utf8',
+    return spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], { encoding: 'utf8', timeout: 10000,
       env: { PATH: process.env.PATH, MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human,
         DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace } });
   };
