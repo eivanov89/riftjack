@@ -230,3 +230,79 @@ room delivery and Linux ARM64 operation need a deployment smoke test.
 ## Device verification
 
 The executor signs its Matrix device with its account’s cross-signing identity at startup, using the same identity recovery as other bots. It saves recovery material in `EXECUTOR_DATA_DIR/device-recovery.json`; include this private file when backing up the executor state and never send it in chat. Existing identities are preserved. If verification cannot finish, encrypted messaging remains available and startup logs report the incomplete verification. Trusting the account in your own client is separate; see [device identity and verification](security.md#device-identity-and-verification).
+
+## Build from independent bot DMs
+
+Give the Codex bot a fixed workspace such as `/srv/projects/demo-codex` and the Claude bot a second workspace such as `/srv/projects/demo-claude`. Keep each bot's usual encrypted human DM. Create two additional encrypted, invite-only rooms with joined history. In the first, the only joined members are Codex and the executor. In the second, they are Claude and the same executor. Clear outstanding invitations. If the owner creates these rooms, invite both accounts, wait for both to join, transfer room administration as appropriate and leave. The executor policy must allow the inviter during setup.
+
+On the build host, configure **one executor instance**, with both room IDs in `rooms` and both bot IDs in `senders`. One executor journal serializes jobs across both rooms. Once provisioning is complete, remove any temporary inviter grant and restart the executor before submitting work.
+
+On the agent host, point `EXECUTOR_CLIENTS_FILE` at an owner-managed JSON file outside every agent workspace. For example, with `MATRIX_OWNER_ID=@alice:example.com`, the following grants Alice access through both bots and grants Bob access through Claude if he also has ordinary access to that bot.
+
+```json
+{
+  "executors": { "build": "@executor:example.com" },
+  "bots": {
+    "@codex:example.com": { "grants": { "build": "!codex-build:example.com" } },
+    "@claude:example.com": {
+      "grants": { "build": "!claude-build:example.com" },
+      "users": ["@bob:example.com"]
+    }
+  }
+}
+```
+
+Run `npm --prefix ../riftjack run check:config` from the agent instance directory, adjusting the repository path as needed. Run matching connector and executor versions and restart the connector to apply grant changes. Keep these execution rooms separate from conversation links. The tool is available to authorized users on writable, independent Claude and Codex turns. A bot with one grant selects it automatically. With several grants, set `"default": "build"` on the bot or pass `executor` explicitly. Each alias maps to a fixed recipient and each grant has its own room. The host policy controls available commands and sudo. Commands retain the executor OS user's filesystem access. Matrix credentials stay inside the connectors.
+
+### Submit a committed revision
+
+1. In the Codex DM or a thread there, ask the agent to commit and push the source revision you want built. Uncommitted edits and untracked files in either bot's workspace are unavailable to a remote checkout. Review what the commit contains.
+2. Ask it to call `executor_jobs` with the following inputs, replacing the sample SHA with the full pushed commit ID. The connector fills in the room, recipient, reply destination and session.
+
+   ```json
+   {"action":"run","request_id":"demo-build-1","argv":["/usr/local/bin/build-demo-revision","0123456789abcdef0123456789abcdef01234567"],"timeout_seconds":7200}
+   ```
+3. Save the returned `job_id`. `pending_submission` means the request is durable locally. `sent` identifies a Matrix acknowledgement. `queued`, `starting` and `running` are observations from the executor. If the connection drops, repeat the original call with the same `request_id`. The client reuses its saved ciphertext and transaction for an ambiguous send (`send_uncertain`). Changing the original command requires a new request ID.
+4. Ask for `{"action":"status","job_id":"<returned ID>"}` or change the action to `log` for the latest saved output tail. `refresh_pending` means an updated observation has been requested. If an acknowledged inspection gets no reply for 30 seconds, asking again requests a fresh read of the same job. A completed job can be inspected from the journal immediately. `cancel` records a cancellation request until the host reports what happened. Use `sudo_action` alone for a named host operation, or `sudo: true` with `argv` if the host permits arbitrary sudo.
+5. Completion, rejection and executor uncertainty resume the original native session in its DM and thread once the bot is free. The notice includes the job ID, observed state, exit information when available and a bounded output excerpt. For `uncertain`, have the executor owner inspect the host before submitting more work.
+6. Send `!reset` in the originating thread. Remote work continues. The replacement session receives no automatic wake for the previous session, including a completion already waiting for admission. The authorized human can ask for its status or log by job ID in the same DM and thread.
+7. For a second task, ask Claude in its own DM to push its revision and submit it with its own request ID. Its build uses the same host queue and its completion returns to Claude's original conversation.
+
+### Foreground build wrapper on Linux
+
+Install the following example on the build host as `/usr/local/bin/build-demo-revision`. Replace the repository URL and build-wrapper path with the project's values. Pre-create `/srv/demo-builds` writable by the executor user. The example assumes an existing foreground build wrapper that runs in the current checkout, writes artifacts to `BUILD_ARTIFACTS` and acquires its own shared `flock` for the duration of the build. Keep that wrapper as the sole lock owner. Each invocation gets a separate checkout, log and artifact directory, even for the same SHA.
+
+```bash
+#!/usr/bin/env bash
+set -eu
+umask 077
+[[ $# == 1 && $1 =~ ^[0-9a-f]{40}$ ]] || exit 2
+revision=$1
+build_dir=$(mktemp -d /srv/demo-builds/job.XXXXXXXX)
+log=$build_dir/build.log
+checkout=$build_dir/source
+export BUILD_ARTIFACTS=$build_dir/artifacts
+mkdir "$BUILD_ARTIFACTS"
+printf 'revision=%s\nlog=%s\nartifacts=%s\n' "$revision" "$log" "$BUILD_ARTIFACTS"
+
+# Run setup and the build in a foreground subshell. The parent records its status.
+set +e
+(
+  set -e
+  git init -q "$checkout"
+  cd "$checkout"
+  git fetch --no-tags https://git.example.com/projects/demo.git "$revision"
+  fetched=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+  [[ $fetched == "$revision" ]]
+  git checkout --quiet --detach "$fetched"
+  [[ $(git rev-parse --verify HEAD) == "$revision" ]]
+  exec /usr/local/bin/demo-build
+) >"$log" 2>&1
+status=$?
+set -e
+if (( status != 0 )); then tail -c 1500 "$log" >&2 || true; fi
+printf 'revision=%s exit=%d log=%s artifacts=%s\n' "$revision" "$status" "$log" "$BUILD_ARTIFACTS"
+exit "$status"
+```
+
+The Git server must allow fetching the supplied pushed commit. Full logs and artifacts stay on the build host. The wrapper prints their locations and up to 1500 bytes of error output. The executor runner terminates a job when captured stdout/stderr (including stream labels) reaches **8 MiB**. Redirection in the wrapper keeps verbose build output out of that capture. Timeout and cancellation signal the ordinary process group; detached daemons and privileged children may survive. Keep the build in the foreground and inspect host-side effects after interruption.

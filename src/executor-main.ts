@@ -5,6 +5,7 @@ import { LogLevel, LogService, RustSdkCryptoStorageProvider, SimpleFsStorageProv
 import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import { MessageMatrixClient } from './message-matrix-client.js';
 import { ExecutorQueue, type ExecutorTransport } from './executor-queue.js';
+import { isPrivateRoomState } from './private-room.js';
 import { executorPolicy, executorRoomAllowed } from './executor-protocol.js';
 import { lockInstance } from './instance-lock.js';
 import { MatrixMedia } from './media.js';
@@ -52,19 +53,23 @@ export async function executorMain() {
   const queue = new ExecutorQueue(dir, bot, policy);
   client.history = { since: queue.since, heads: () => queue.heads, save: heads => queue.saveHeads(heads) };
   let stopped = false;
-  const allowed = async (room: string, sender: string) => !stopped && policy.rooms.includes(room) && policy.senders.includes(sender) &&
-    executorRoomAllowed(await client.getRoomState(room), bot, sender, policy);
+  const allowed: ExecutorTransport['allowed'] = async (room, sender, dedicated) => {
+    if (stopped || !policy.rooms.includes(room) || !policy.senders.includes(sender)) return false;
+    const state = await client.getRoomState(room);
+    return !stopped && (dedicated ? isPrivateRoomState(state, bot, sender) : executorRoomAllowed(state, bot, sender, policy));
+  };
   const media = new MatrixMedia(client, { workspace: policy.workspace, homeserver: env.MATRIX_HOMESERVER,
     accessToken: env.MATRIX_ACCESS_TOKEN, maxBytes: 8 * 1024 * 1024, scope: bot });
   const transport: ExecutorTransport = {
     allowed,
     prepare: async post => {
-      const authorize = async () => { if (!await allowed(post.room, post.sender)) throw new Error('Executor room access changed.'); };
+      const authorize = async () => { if (!await allowed(post.room, post.sender, !!post.observation)) throw new Error('Executor room access changed.'); };
       const content = post.file ? await media.prepareAttachment({ path: post.file, root: dir, name: 'executor-output.log' }, AbortSignal.timeout(60000), authorize)
         : { msgtype: 'm.text', body: post.body };
       // Attachment captions retain the final status as well as the file name.
       if (post.file) content.body = post.body;
       return client.crypto.encryptRoomEvent(post.room, 'm.room.message', { ...content, 'm.mentions': post.wake ? { user_ids: [post.sender] } : {},
+        ...(post.observation && { 'riftjack.executor_observation': post.observation }),
         ...(post.wake && { 'riftjack.executor_result': { ...post.wake, request: post.event } }),
         'm.relates_to': { rel_type: 'm.thread', event_id: post.event, is_falling_back: true, 'm.in_reply_to': { event_id: post.event } } });
     },

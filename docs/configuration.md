@@ -166,6 +166,7 @@ a verified host key. Tunnel sub-options are unused when target is blank.
 | `FETCH_AUTH` | Whitespace-separated `prefix\|token-file` entries; prefix must be inside an allowed prefix and cannot use a wildcard; file contains a nonempty bearer token without whitespace | No attached bearer tokens |
 | `FETCH_PYTHON` | Python 3 executable path, outside the workspace, with `dir_fd` support; use an absolute path | Find `python3` on PATH |
 | `FETCH_MAX_BYTES` | Integer 65536–268435456 bytes | `20971520` (20 MiB) |
+| `EXECUTOR_CLIENTS_FILE` | Owner-managed JSON file outside every agent workspace. [Fixed execution rooms and human grants](executor.md#build-from-independent-bot-dms) | Executor jobs disabled |
 | `GITHUB_SUBSCRIPTIONS_CONFIG` | Owner-managed policy JSON path, outside all agent workspaces | GitHub subscription tools disabled |
 | `DRAWIO_PATH` | Absolute draw.io Desktop 32.5.5+ executable path outside all agent workspaces; macOS/Linux | Diagram tool disabled |
 

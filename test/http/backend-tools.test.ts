@@ -74,3 +74,16 @@ test('partial setup failure closes already opened endpoints', async t => {
     allowPublication: false, hooks: { github: action, get background(): typeof action { throw new Error('fixture setup failure'); } } }), /fixture setup failure/);
   assert.equal(closed, 1);
 });
+
+for (const kind of ['codex', 'claude', 'pi'] as const) test(`${kind} registers executor_jobs only on writable supported turns with an authorized hook`, async t => {
+  for (const sandbox of ['read-only', 'workspace-write'] as const) {
+    for (const enabled of [false, true]) {
+      const tools = await startBackendTools({ kind, config: { ...config, sandbox }, outbox: process.cwd(), allowPublication: false,
+        hooks: enabled ? { executorJobs: action } : {}, signal: new AbortController().signal });
+      t.after(() => tools.close());
+      const expected = enabled && kind !== 'pi' && sandbox === 'workspace-write';
+      assert.equal(!!tools.executor, expected);
+      assert.equal(tools.instructions.includes('executor_jobs'), expected);
+    }
+  }
+});

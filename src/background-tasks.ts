@@ -1,3 +1,4 @@
+import type { ExecutorRoute } from './executor-clients.js';
 import { describeConditions, prepareConditions, validWatchConditions, observeConditions, watchInterval, conditionKey, probeProcess, type WatchConditions, type ProcessProbe, type Observation } from './watch-conditions.js';
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +9,7 @@ import { NOTICE, type MatrixEvent, type BackgroundCompletion } from './bridge.js
 import { nextReminder, validSchedule, validStart, intervalMilliseconds, occurrenceInWindow, remainingOccurrences, scheduleDescription, type ReminderSchedule } from './reminder-schedule.js';
 
 export type BackgroundAction = (input: unknown, signal: AbortSignal) => Promise<string>;
-export type BackgroundTarget = { room: string; sender: string; thread?: string; key: string; session: string };
+export type BackgroundTarget = { executorRoute?: ExecutorRoute; room: string; sender: string; thread?: string; key: string; session: string };
 // A file watch waits for a terminal status; a timer is due at `expires` and
 // either resumes the agent with its message or posts the message to the room.
 type Watch = BackgroundTarget & { id: string; label: string; file: string; field: string; terminal: string[];

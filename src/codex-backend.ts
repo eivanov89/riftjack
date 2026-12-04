@@ -1,3 +1,4 @@
+import { EXECUTOR_SERVER } from './executor-mcp.js';
 import { retryUnsentInput } from './input-delivery.js';
 import { startReleaseNotesMcp, RELEASE_NOTES_SERVER } from './release-notes-mcp.js';
 import { startBackendTools } from './backend-tools.js';
@@ -194,6 +195,9 @@ export function createCodexBackend(configuration: Config | (() => Config), state
             tools: { send_attachments: { approval_mode: 'approve' } },
           } : disabledMcp,
           ...(config.codexReasoningEffort ? { model_reasoning_effort: config.codexReasoningEffort } : {}),
+          [`mcp_servers.${EXECUTOR_SERVER}`]: tools.executor ? { url: tools.executor.url, http_headers: tools.executor.headers,
+            required: true, enabled: true, enabled_tools: ['executor_jobs'], tools: { executor_jobs: { approval_mode: 'approve' } },
+          } : disabledMcp,
           [`mcp_servers.${ROOM_MESSAGE_SERVER}`]: rooms ? { url: rooms.url, http_headers: rooms.headers,
             required: true, enabled: true, tool_timeout_sec: Math.ceil(config.timeoutMs / 1000), enabled_tools: ['room_messages'],
             tools: { room_messages: { approval_mode: 'approve' } },
