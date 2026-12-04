@@ -99,7 +99,7 @@ These are host settings, not per-bot model commands.
 | `CODEX_APPROVALS_REVIEWER` | `user` (Matrix review), `auto_review` (Codex automatic review / “Approve for me”) | `user` |
 | `CLAUDE_PERMISSION_MODE` | `acceptEdits` (default edits + Matrix permissions), `auto` (Claude classifier) | `acceptEdits` |
 | `CLAUDE_APPROVAL_POLICY` | `on-request` (Matrix permissions in writable mode), `never` (deny requests beyond existing sandbox/edit permissions) | `on-request` |
-| `CLAUDE_SKILLS_ENABLED` | `true` enables installed Claude Code skills for writable bots, including workspace skills. Read-only bots always have skills disabled. | `false` |
+| `CLAUDE_SKILLS_ENABLED` | `true` enables installed Claude Code skills and custom slash commands for writable bots, including those from the workspace. Read-only bots always have skills disabled. | `false` |
 | `PI_APPROVAL_POLICY` | `on-request` (Matrix confirmation for shell/file writes), `never` (disable those tools) | `on-request` |
 | `CODEX_NETWORK_ALLOW` | Up to 32 exact public DNS hostnames, separated by whitespace; no URLs, IPs, wildcards or ports; normalized to lowercase | Sandbox command network disabled |
 

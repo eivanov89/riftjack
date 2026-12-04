@@ -1,3 +1,4 @@
+import { claudeHelp } from '../fixtures/claude-help.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
@@ -98,7 +99,7 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind} sends room messag
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(cli, `#!/usr/bin/env node
 const fs=require('node:fs'),args=process.argv.slice(2),send=v=>console.log(JSON.stringify(v));
-if(args.includes('--help')) {console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --disable-slash-commands');process.exit();}
+if(args.includes('--help')) {console.log(${JSON.stringify(claudeHelp)});process.exit();}
 if(args[0]==='auth') {send({loggedIn:true,authMethod:'claude.ai'});process.exit();}
 let connection,instructions;
 async function work(){
