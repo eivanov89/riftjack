@@ -62,7 +62,7 @@ export function executorRoomAllowed(state: any[], bot: string, sender: string, p
 }
 
 export type ExecutorOperation = { jobId: string; token: string; action: Request['action'] };
-export type ExecutorObservation = ExecutorOperation & { request: string; sequence: number; state: string; code?: number | null; signal?: string | null; tail?: string; detail?: string };
+export type ExecutorObservation = ExecutorOperation & { request: string; originalRequest?: string; sequence: number; state: string; code?: number | null; signal?: string | null; tail?: string; detail?: string };
 export function executorOperation(v: unknown): v is ExecutorOperation {
   return record(v) && validId(v.jobId) && validId(v.token) && typeof v.action === 'string' && ['run', 'status', 'log', 'cancel'].includes(v.action);
 }
@@ -70,7 +70,9 @@ export const executorTerminal = new Set(['succeeded', 'failed', 'cancelled', 'ti
 
 export function executorObservation(v: unknown): v is ExecutorObservation {
   if (!record(v)) return false;
-  return typeof v.request === 'string' && v.request.length > 0 && typeof v.sequence === 'number' && Number.isSafeInteger(v.sequence) && v.sequence > 0 &&
+  return typeof v.request === 'string' && v.request.length > 0 &&
+    (v.originalRequest === undefined || (v.action === 'run' && typeof v.originalRequest === 'string' && v.originalRequest.length > 0)) &&
+    typeof v.sequence === 'number' && Number.isSafeInteger(v.sequence) && v.sequence > 0 &&
     typeof v.state === 'string' && (executorTerminal.has(v.state) || ['queued', 'starting', 'running', 'uncertain'].includes(v.state)) &&
     (v.tail === undefined || typeof v.tail === 'string') && (v.detail === undefined || typeof v.detail === 'string') &&
     (v.code == null || Number.isSafeInteger(v.code)) && (v.signal == null || typeof v.signal === 'string') && executorOperation(v);
