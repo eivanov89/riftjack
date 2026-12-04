@@ -69,3 +69,4 @@ WorkerServer.prototype.start = async () => {
   }, { botId: bot, roomId: dm, sender: owner, eventId: '$restart' }, 'connector');
   return 8788;
 };
+globalThis.fetch = async () => { throw new Error('Unexpected network request'); };
