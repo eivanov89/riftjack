@@ -89,6 +89,9 @@ test('optional leading aliases select owner recipients with explicit mention pre
     assert.deepEqual(addressed(body), [bots[1]]);
   }
   assert.deepEqual(addressed('Builder and Tester, check this'), [bots[0], bots[2]]);
+  for (const separator of ['&', '& ', ' &', ' & ']) {
+    assert.deepEqual(addressed(`Builder${separator}Tester: check this`), [bots[0], bots[2]]);
+  }
   assert.deepEqual(addressed('Builder, Reviewer & Tester: check this'), bots);
   assert.deepEqual(addressed('Builder и Reviewer, check this'), bots.slice(0, 2));
   assert.deepEqual(addressed('Build Bot, review this'), [bots[0]]);

@@ -120,7 +120,7 @@ export class ConversationLinks {
             throw new PublicError('Shared-room text addresses must give every configured bot distinct non-empty aliases.');
           }
           const literal = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          aliases.push({ bot, value, pattern: new RegExp('^' + literal + '(?=$|[\\s,:;.!?—-])', 'iu') });
+          aliases.push({ bot, value, pattern: new RegExp('^' + literal + '(?=$|[\\s,&:;.!?—-])', 'iu') });
         }
         this.addresses.set(room.room, aliases.sort((a, b) => b.value.length - a.value.length));
       }
