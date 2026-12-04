@@ -40,3 +40,80 @@ test('proposal confirmation is scoped to its human and room and expires with its
   assert.ok(replies.includes(result!));
   await assert.rejects(savedHook!({ question: 'Reuse completed turn?' }, new AbortController().signal));
 });
+
+test('a busy agent and the human can find and remind about the same outstanding request', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pending-bridge-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const gate = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const shown = gate();
+  const finish = gate();
+  const delivering = gate();
+  const resume = gate();
+  const replies: string[] = [], reminders: string[] = [];
+  let cards = 0, delay = false;
+  let call!: (input: unknown) => Promise<string>;
+  const bridge = new Bridge({ botId: '@bot:test', kind: 'codex', since: 0, timeoutMs: 10_000,
+    state: new State(join(root, 'state.json')), isAuthorized: () => true, isPrivateRoom: async () => true,
+    requestConfirmation, status: () => 'Bot status', report: error => { throw error; },
+    confirmation: async (_room, _event, _body, controls) => {
+      controls.bind('$card' + ++cards);
+      if (cards === 2) shown.resolve();
+    },
+    confirmationReminder: async (room, event, body, stillPending) => {
+      assert.equal(room, '!room:test');
+      assert.equal(event.content?.['m.relates_to']?.event_id, '$thread');
+      if (delay) { delivering.resolve(); await resume.promise; }
+      if (!stillPending()) return false;
+      reminders.push(body); return true;
+    },
+    reply: async (_room, _event, text) => { replies.push(text); },
+    run: async (_mode, _prompt, _key, signal, _sender, _attachments, interact, _publish, hooks) => {
+      call = input => hooks!.confirmation!(input, signal);
+      await Promise.all(['First proposal', 'Second proposal'].map(text => interact!({ text, approve: {}, deny: {} }, signal)));
+      await finish.promise;
+      return 'Done';
+    },
+  });
+  let seq = 0;
+  const send = (body: string, room = '!room:test', thread = '$thread', sender = '@owner:test') =>
+    bridge.handle(room, { type: 'm.room.message', event_id: '$event' + ++seq, sender, origin_server_ts: Date.now(),
+      content: { body, msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: thread } } });
+  const task = send('Start');
+  await shown.promise;
+  const [first, second] = JSON.parse(await call({ action: 'pending' }));
+  assert.equal(first.link, 'https://matrix.to/#/!room%3Atest/%24card1');
+  assert.equal(second.label, 'Second proposal');
+  for (const command of ['!pending', '!status']) {
+    await send(command);
+    for (const item of [first, second]) {
+      assert.ok(replies.at(-1)?.includes(item.id));
+      assert.ok(replies.at(-1)?.includes(item.link));
+    }
+  }
+  for (const scope of [['!other:test'], ['!room:test', '$other'], ['!room:test', '$thread', '@other:test']]) {
+    await send('!pending', ...scope);
+    assert.match(replies.at(-1)!, /No pending/);
+  }
+  const remind = () => call({ action: 'remind', id: first.id }).then(JSON.parse);
+  assert.equal((await remind()).reminded, true);
+  assert.equal(reminders.length, 1);
+  assert.ok(reminders[0].includes(first.link));
+  delay = true;
+  const race = remind();
+  await delivering.promise;
+  await send('!approve ' + first.id);
+  resume.resolve();
+  assert.deepEqual(await race, { id: first.id, reminded: false, status: 'approved' });
+  assert.equal(reminders.length, 1);
+  assert.deepEqual(JSON.parse(await call({ action: 'pending' })), [second]);
+  await send('!deny ' + second.id);
+  await send('!pending');
+  assert.match(replies.at(-1)!, /No pending/);
+  assert.equal(cards, 2);
+  finish.resolve();
+  await task;
+});

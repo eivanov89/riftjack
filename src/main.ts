@@ -617,6 +617,13 @@ async function main() {
       sendAttachments: (room, event, files, signal, sent) => media.send(room, files, threadRelation(event), signal, async () => {
         if (!(await privateRoom(room, event.sender!))) throw new PublicError('Attachment withheld because this is no longer an encrypted DM with an allowed account.');
       }, eventId => { turnReaction.rememberReply(room, eventId); sent?.(eventId); }),
+      async confirmationReminder(room, event, markdown, stillPending) {
+        if (!event.sender || !(await privateRoom(room, event.sender)) || !authorized(event.sender)) throw new PublicError('Confirmation reminder is no longer authorized.');
+        if (!stillPending()) return false;
+        const [content] = replyContent(markdown, true, false, 'm.text');
+        await client.sendMessage(room, { ...content, [SERVICE]: 'confirmation-reminder', 'm.relates_to': threadRelation(event) });
+        return true;
+      },
       async confirmation(room, event, text, controls, markdown) {
         await sendConfirmation(text, controls, {
           authorize: async () => {

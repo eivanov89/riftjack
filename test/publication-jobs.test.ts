@@ -72,6 +72,8 @@ test('approval is isolated by room, sender, thread, conversation and session; du
   const f = fixture(t);
   await f.jobs.start(input, target, new AbortController().signal); await f.delivered.promise;
   for (const field of ['room', 'sender', 'thread', 'key', 'session'] as const) {
+    assert.deepEqual(f.jobs.pending({ ...target, [field]: 'other' }), []);
+    assert.equal(f.jobs.confirmationState({ ...target, [field]: 'other' }, f.confirmationId), undefined);
     assert.equal(await f.jobs.answer({ ...target, [field]: 'other' }, '!approve ' + f.confirmationId), undefined);
   }
   assert.equal(await f.jobs.react('!else:test', target.sender, f.confirmationEvent, '✅', () => true), undefined);
@@ -102,6 +104,8 @@ test('restart interrupts pending work without restoring approval or replaying pu
   f.jobs.cancel(target); await until(() => f.records()[0].state === 'cancelled');
   writeFileSync(f.path, snapshot);
   const recovered = new PublicationJobs(f.path, f.options);
+  assert.deepEqual(recovered.pending(target), []);
+  assert.equal(recovered.confirmationState(target, f.confirmationId), 'interrupted');
   assert.equal(await recovered.answer(target, '!approve ' + f.confirmationId), undefined);
   recovered.pump(); assert.equal(f.records()[0].state, 'interrupted');
   assert.match(f.notifications[0], /restarted/); assert.equal(f.pushes, 0);
@@ -155,6 +159,9 @@ test('bridge routes approvals after the model turn ends, while preserving other 
     origin_server_ts: Date.now(), content: { body, msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: thread } } });
   await bridge.handle(target.room, event('Publish it', '$request')); await f.delivered.promise;
   assert.equal(bridge.busy, false);
+  await bridge.handle(target.room, event('!pending', '$list'));
+  assert.ok(replies.at(-1)?.includes(f.confirmationId));
+  assert.ok(replies.at(-1)?.includes('https://matrix.to/#/!room%3Atest/%24confirmation'));
   await bridge.handle(target.room, event('!approve', '$wrong-thread', '$else'));
   assert.equal(f.pushes, 0);
   await bridge.handle(target.room, event('!approve', '$approve'));

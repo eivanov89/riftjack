@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { Interactions, type Interaction, type Interact, type ReactionControls } from './interactions.js';
+import { Interactions, type Interaction, type Interact, type ReactionControls, type PendingConfirmation } from './interactions.js';
 import { markdownText } from './manager-format.js';
 import { PublicError, errorMessage } from './errors.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
 export type ApprovalState = 'preparing' | 'awaiting_approval' | 'publishing' | 'executing' | 'succeeded' | 'declined' | 'failed' | 'cancelled' | 'expired' | 'interrupted' | 'approved' | 'prepared' | 'closed';
 type Job = { id: string; target: BackgroundTarget; input: unknown; state: ApprovalState;
-  created: number; expires: number; result?: string; notified?: boolean };
+  created: number; expires: number; result?: string; notified?: boolean; confirmationId?: string };
 type Live = { job: Job; controller: AbortController; interactions: Interactions; timer: ReturnType<typeof setTimeout> };
 export type ApprovalJobOptions = {
   kind: 'publication' | 'confirmation' | 'detached';
@@ -45,6 +45,7 @@ export class ApprovalJobs {
     if (data.version !== 1 || !Array.isArray(data.jobs) || data.jobs.length > 100) throw new Error('Invalid approval job store.');
     this.jobs = data.jobs.map((j: Job) => {
       if (!j || !text(j.id) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(j.id) || !j.target || ![j.target.room, j.target.sender, j.target.key, j.target.session].every(text) ||
+        (j.confirmationId !== undefined && (typeof j.confirmationId !== 'string' || !/^[a-f0-9]{12}$/.test(j.confirmationId))) ||
         (j.target.thread !== undefined && !text(j.target.thread)) || !Number.isFinite(j.created) || !Number.isFinite(j.expires) ||
         !['preparing', 'awaiting_approval', 'publishing', 'executing', 'succeeded', 'declined', 'failed', 'cancelled', 'expired', 'interrupted', 'approved', 'prepared', 'closed'].includes(j.state) ||
         (j.notified !== undefined && typeof j.notified !== 'boolean') || (j.result !== undefined && typeof j.result !== 'string')) throw new Error('Invalid approval job.');
@@ -101,8 +102,8 @@ export class ApprovalJobs {
       await this.authorize(live);
       const interact: Interact = async (request, requestSignal) => {
         await this.authorize(live);
-        job.state = 'awaiting_approval'; this.save();
-        const decision = await interactions.ask(request, AbortSignal.any([controller.signal, requestSignal]), async (body, controls, markdown) => {
+        const decision = await interactions.ask(request, AbortSignal.any([controller.signal, requestSignal]), async (body, controls, markdown, id) => {
+          job.state = 'awaiting_approval'; job.confirmationId = id; this.save();
           await this.authorize(live);
           await this.options.send(job.target, request, body, controls, markdown, controller.signal);
         });
@@ -145,6 +146,18 @@ export class ApprovalJobs {
   revoke(sender: string) { for (const live of this.live.values()) if (live.job.target.sender === sender) this.cancelOne(live.job.id, 'cancelled', true); }
   stop() { this.stopped = true; for (const id of this.live.keys()) this.cancelOne(id, 'interrupted', false); }
   count(target: BackgroundTarget): number { return [...this.live.values()].filter(l => !l.controller.signal.aborted && same(l.job.target, target)).reduce((n, l) => n + l.interactions.size, 0); }
+  pending(target: BackgroundTarget): PendingConfirmation[] {
+    return [...this.live.values()].filter(l => same(l.job.target, target) && !l.controller.signal.aborted &&
+      Date.now() < l.job.expires && this.options.valid(target))
+      .flatMap(l => l.interactions.list().map(item => ({ ...item, operationId: l.job.id })));
+  }
+  confirmationState(target: BackgroundTarget, id: string): string | undefined {
+    const job = this.jobs.find(j => same(j.target, target) && (j.id === id || j.confirmationId === id));
+    if (!job) return;
+    const decision = this.live.get(job.id)?.interactions.outcome(job.confirmationId ?? '');
+    if (decision) return decision;
+    return job.state === 'awaiting_approval' && Date.now() >= job.expires ? 'expired' : job.state;
+  }
   async answer(target: BackgroundTarget, prompt: string): Promise<string | undefined> {
     const id = /^!(?:approve|deny|answer)\s+([a-f0-9]{12})(?:\s|$)/.exec(prompt)?.[1];
     const matches = [...this.live.values()].filter(l => same(l.job.target, target) && !l.controller.signal.aborted &&

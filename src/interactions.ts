@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { PublicError } from './accounts.js';
+import { markdownText } from './manager-format.js';
 import { confirmationPrompt } from './confirmation-format.js';
 import type { OutgoingAttachment } from './media.js';
 
@@ -18,13 +19,36 @@ export type Interact = (request: Interaction, signal: AbortSignal) => Promise<ob
 // bind certifies full text delivery and binds controls to its final message.
 export type ReactionControls = { keys: string[]; bind: (eventId: string) => void; isPending: () => boolean };
 
+export type PendingConfirmation = {
+  id: string; created: number; label: string; eventId?: string; operationId?: string;
+};
+
+export function confirmationLink(room: string, eventId: string): string {
+  return `https://matrix.to/#/${encodeURIComponent(room)}/${encodeURIComponent(eventId)}`;
+}
+
+export function pendingLine(room: string, item: PendingConfirmation): string {
+  const link = item.eventId ? `[Open original request](<${confirmationLink(room, item.eventId)}>)` : 'Original message not available yet';
+  return `${item.id} · ${new Date(item.created).toISOString().slice(0, 19).replace('T', ' ')} UTC · ${markdownText(item.label)} · ${link}`;
+}
+
 // One instance per Matrix task: IDs cannot cross bots, users, rooms, threads or restarts.
 export class Interactions {
-  private pending = new Map<string, { request: Interaction; delivered: boolean; eventId?: string; finish: (result: object) => void; cancel: () => void }>();
+  private outcomes = new Map<string, string>();
+  private pending = new Map<string, { created: number; request: Interaction; delivered: boolean; eventId?: string; finish: (result: object) => void; cancel: () => void }>();
   get size(): number { return this.pending.size; }
   hasRequest(id: string): boolean { return this.pending.has(id); }
 
-  async ask(request: Interaction, signal: AbortSignal, send: (text: string, controls: ReactionControls, markdown: string) => Promise<void>): Promise<object> {
+  list(): PendingConfirmation[] {
+    return [...this.pending.entries()].map(([id, p]) => ({
+      id, created: p.created, eventId: p.eventId,
+      label: p.delivered ? p.request.text.replace(/\s+/g, ' ').trim().slice(0, 160) : 'Delivering confirmation',
+    }));
+  }
+
+  outcome(id: string): string | undefined { return this.outcomes.get(id); }
+
+  async ask(request: Interaction, signal: AbortSignal, send: (text: string, controls: ReactionControls, markdown: string, id: string) => Promise<void>): Promise<object> {
     signal.throwIfAborted();
     if (this.pending.size >= 10) throw new PublicError('Too many pending confirmation requests.');
     // Never approve a truncated description or schema.
@@ -35,7 +59,7 @@ export class Interactions {
     void result.catch(() => {});
     const cleanup = () => { this.pending.delete(id); signal.removeEventListener('abort', abort); };
     const abort = () => { cleanup(); reject(signal.reason || new Error('Confirmation expired.')); };
-    this.pending.set(id, { request, delivered: false, finish: value => { cleanup(); resolve(value); }, cancel: abort });
+    this.pending.set(id, { created: Date.now(), request, delivered: false, finish: value => { cleanup(); resolve(value); }, cancel: abort });
     signal.addEventListener('abort', abort, { once: true });
     const prompt = confirmationPrompt(id, request);
     // Full text delivery still gates answers via bind/delivered. Once an
@@ -48,7 +72,7 @@ export class Interactions {
         keys,
         bind: eventId => { const pending = this.pending.get(id); if (pending) { pending.eventId = eventId; pending.delivered = true; } },
         isPending: () => this.pending.has(id),
-      }, prompt.markdown);
+      }, prompt.markdown, id);
       const pending = this.pending.get(id);
       if (pending) pending.delivered = true;
     })().catch(error => { cleanup(); reject(error); });
@@ -101,6 +125,8 @@ export class Interactions {
       if (verb === 'approve' && pending.request.approve === undefined) return 'This request needs !answer with the requested fields; a bare approval is not sufficient.';
       result = verb === 'approve' ? pending.request.approve! : pending.request.deny;
     }
+    if (this.outcomes.size >= 40) this.outcomes.delete(this.outcomes.keys().next().value!);
+    this.outcomes.set(id, verb === 'deny' ? 'declined' : verb === 'approve' ? 'approved' : 'answered');
     pending.finish(result);
     return verb === 'deny' ? `Declined ${id}.` : `Answer sent for ${id}. This does not yet mean the action succeeded.`;
   }

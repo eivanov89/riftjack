@@ -66,7 +66,7 @@ test('fast-mode result snapshots clear stale reasons, retain session metadata an
   assert.equal(resumed.model, undefined);
   assert.equal(resumed.fastModeDisabledReason, undefined);
   const text = botStatus('claude', config, { claudeReport: final });
-  assert.doesNotMatch(text, /pending|reason code|does not confirm/);
+  assert.doesNotMatch(text.split('**Last CLI session report**')[1], /pending|reason code|does not confirm/);
 });
 
 test('unknown or omitted reasons are not guessed, and untrusted reason strings stay literal and bounded', () => {
@@ -90,7 +90,10 @@ test('status explicitly separates backend tool support from configured availabil
     assert.match(text, /Supported connector tools/);
     assert.match(text, /Availability depends on configuration and permissions/);
     assert.match(text, /background_tasks/);
-    if (kind === 'pi') assert.doesNotMatch(text, /run_detached|request_confirmation|drawio/);
+    if (kind === 'pi') {
+      assert.match(text, /pending_confirmations/);
+      assert.doesNotMatch(text, /run_detached|request_confirmation|drawio/);
+    }
     else assert.match(text, /run_detached/);
   }
 });

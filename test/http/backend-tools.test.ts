@@ -55,13 +55,23 @@ for (const kind of ['codex', 'claude', 'pi'] as const) test(`${kind} uses the co
   assert.equal(tools.detached, undefined); assert.equal(tools.publication, undefined);
   assert.ok(tools.github && tools.background && tools.releaseNotes);
   assert.match(tools.instructions, /release_notes/);
-  assert.equal(!!tools.confirmation, kind !== 'pi');
+  assert.ok(tools.confirmation);
   assert.equal(/run_detached/.test(tools.instructions), false);
   try {
     for (const endpoint of endpoints) {
       const response = await fetch(endpoint.url, { method: 'POST', headers: { ...endpoint.headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
       assert.equal(response.status, 200);
+      if (endpoint.url === tools.confirmation.url) {
+        const [tool] = (await response.json()).result.tools;
+        assert.equal(tool.name, kind === 'pi' ? 'pending_confirmations' : 'request_confirmation');
+        assert.ok(tool.inputSchema.properties.action.enum.includes('remind'));
+        if (kind === 'pi') {
+          const ask: Response = await fetch(endpoint.url, { method: 'POST', headers: { ...endpoint.headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool.name, arguments: { question: 'Proceed?' } } }) });
+          assert.equal((await ask.json()).result.isError, true);
+        }
+      }
     }
   } finally { await tools.close(); }
   for (const endpoint of endpoints) await assert.rejects(fetch(endpoint.url));

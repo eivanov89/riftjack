@@ -19,7 +19,7 @@ import type { RestartScope } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { botHelp } from './bot-help.js';
 import { isMedia, type MediaContent, type IncomingAttachment, type OutgoingAttachment, type BackendReply } from './media.js';
-import { Interactions, type Interact, type ReactionControls } from './interactions.js';
+import { Interactions, confirmationLink, pendingLine, type PendingConfirmation, type Interact, type ReactionControls } from './interactions.js';
 import type { PublishAction } from './publish-mcp.js';
 import { feedbackMeaning, reactionFeedback, type ReactionReader } from './reaction-feedback.js';
 import { splitToolConversation, type ToolConversation, type ToolContext } from './tool-conversation.js';
@@ -67,6 +67,7 @@ type Options = {
   typing?: (room: string, typing: boolean, timeout: number, signal: AbortSignal) => Promise<unknown>;
   typingMeasurement?: (room: string, measurement: TypingMeasurement) => void;
   confirmation?: (room: string, event: MatrixEvent, text: string, controls: ReactionControls, markdown: string) => Promise<void>;
+  confirmationReminder?: (room: string, event: MatrixEvent, markdown: string, stillPending: () => boolean) => Promise<boolean>;
   receive?: (event: MatrixEvent, key: string, signal: AbortSignal, authorize: () => Promise<void>) => Promise<IncomingAttachment>;
   transcribe?: (file: IncomingAttachment, signal: AbortSignal) => Promise<IncomingAttachment>;
   reactionTarget?: ReactionReader;
@@ -313,7 +314,7 @@ export class Bridge {
     const publishCommand = !media && /^!publish(?:\s|$)/.test(prompt);
     const restartSupervisor = !media && /^!restart\s+supervisor$/.test(prompt);
     const tasksCommand = !media && /^!tasks(?:\s|$)/.test(prompt);
-    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartSupervisor ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks)$/.exec(prompt)?.[1]) || o.kind;
+    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartSupervisor ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks|pending)$/.exec(prompt)?.[1]) || o.kind;
     // All local bots share State. Claim this connector-wide command once,
     // after authorization but before even the stopping/busy reply. Persisting
     // the claim also silences delayed copies received after the restart.
@@ -350,6 +351,12 @@ export class Bridge {
       if (saved) this.retained.add(event.event_id);
       await reply(saved ? 'The connector is restarting or stopping. Your message will be recovered after restart.'
         : 'The connector is restarting or stopping. Please retry in a few seconds.');
+      return;
+    }
+    if (verb === 'pending') {
+      const items = this.pendingConfirmations({ room, event, key: backendKey });
+      await this.reply(room, event, items.length ? items.map(item => pendingLine(room, item)).join('\n\n')
+        : 'No pending confirmation in this conversation.', true);
       return;
     }
     if (o.kind === 'manager') {
@@ -456,8 +463,10 @@ export class Bridge {
         : current.controller.signal.aborted ? 'Cancelling' : current.running ? 'Running' : 'Preparing or delivering';
       const publicationTarget = this.publicationTarget(room, event, backendKey);
       const publicationStatus = publicationTarget ? this.approvalJobs().map(jobs => jobs.summary(publicationTarget)).join('') : '';
+      const pending = this.pendingConfirmations({ room, event, key: backendKey });
+      const pendingStatus = pending.length ? '\n\n**Pending confirmations**\n\n' + pending.map(item => pendingLine(room, item)).join('\n\n') : '';
       const queued = current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '';
-      await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}`
+      await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}${pendingStatus}`
         + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
       return;
     }
@@ -652,10 +661,14 @@ export class Bridge {
             const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
             const selected = await selectConversation(input, signal);
             input = selected.input;
+            const request = input as { action?: string; id?: string } | undefined;
+            if (request?.action === 'pending' || request?.action === 'remind') {
+              if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Unexpected confirmation parameter.');
+              return this.showPending(selected.context, request.action, request.id, signal);
+            }
             if (o.confirmationJobs) {
               const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
               if (!target) throw new PublicError('The agent session is not ready.');
-              const request = input as { action?: string; id?: string } | undefined;
               if (request?.action === 'status') {
                 if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Use only action and optional id.');
                 return o.confirmationJobs.status(target, request.id);
@@ -881,6 +894,48 @@ export class Bridge {
     if (this.active !== current || !o.state.claim(JSON.stringify([o.botId, event.event_id]))) return;
     const answer = current.interactions.react(relation.event_id, relation.key!);
     if (answer) await this.reply(room, current.event, answer);
+  }
+
+  private localInteractions({ room, event }: ToolContext): Interactions | undefined {
+    const current = this.active;
+    return current && !current.controller.signal.aborted && current.key === sessionKey(room, event) &&
+      current.sender === event.sender ? current.interactions : undefined;
+  }
+
+  private pendingConfirmations(context: ToolContext): PendingConfirmation[] {
+    const target = this.publicationTarget(context.room, context.event, context.key);
+    return [...(this.localInteractions(context)?.list() ?? []),
+      ...(target ? this.approvalJobs().flatMap(jobs => jobs.pending(target)) : [])];
+  }
+
+  private async showPending(context: ToolContext, action: 'pending' | 'remind', id: string | undefined, signal: AbortSignal): Promise<string> {
+    const { room, event, key } = context;
+    const pending = this.pendingConfirmations(context);
+    if (action === 'pending') {
+      if (id !== undefined) throw new PublicError('Use action=pending without an id.');
+      return JSON.stringify(pending.map(({ id, created, label, eventId, operationId }) => ({
+        id, created, label, operation_id: operationId, link: eventId && confirmationLink(room, eventId),
+      })));
+    }
+    if (typeof id !== 'string' || !/^(?:[a-f0-9]{12}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(id)) {
+      throw new PublicError('Use action=remind with a confirmation or operation id. Use action=pending to list requests.');
+    }
+    const item = pending.find(p => p.id === id || p.operationId === id);
+    if (item && !item.eventId) return JSON.stringify({ id, status: 'original_message_unavailable', reminded: false });
+    if (item && this.options.confirmationReminder) {
+      const sent = await this.deliver(room, () => this.options.confirmationReminder!(room, event,
+        'Still awaiting your response.\n\n' + pendingLine(room, item), () => {
+          signal.throwIfAborted();
+          return this.pendingConfirmations(context).some(p => p.id === item.id && p.eventId === item.eventId);
+        }));
+      if (sent) return JSON.stringify({ id: item.id, reminded: true, link: confirmationLink(room, item.eventId!) });
+    } else if (item) {
+      throw new PublicError('Confirmation reminder delivery is not configured.');
+    }
+    const target = this.publicationTarget(room, event, key);
+    const state = this.localInteractions(context)?.outcome(id) ?? (target && this.approvalJobs()
+      .map(jobs => jobs.confirmationState(target, id)).find(Boolean));
+    return JSON.stringify({ id, reminded: false, status: state ?? 'not_pending' });
   }
 
   private approvalJobs(): ApprovalJobs[] { return [this.options.publications, this.options.confirmationJobs, this.options.detachedJobs].filter((j): j is ApprovalJobs => !!j); }

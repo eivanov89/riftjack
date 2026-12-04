@@ -52,12 +52,27 @@ export async function requestConfirmation(input: unknown, signal: AbortSignal, i
   } finally { clearTimeout(timer); }
 }
 
+export const pendingInstructions = 'List outstanding approvals with action=pending. To show a request again, use action=remind with its id. The reminder links to the original Matrix message and keeps the same deadline.';
+
+export function startPendingMcp(action: ToolAction, signal: AbortSignal) {
+  return startToolMcp({ name: 'pending_confirmations', description: pendingInstructions,
+    inputSchema: { type: 'object', additionalProperties: false, required: ['action'], properties: {
+      conversation: conversationSchema, action: { type: 'string', enum: ['pending', 'remind'] }, id: { type: 'string' },
+    } }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, (input, callSignal) => {
+    const operation = (input as { action?: unknown } | null)?.action;
+    if (operation !== 'pending' && operation !== 'remind') throw new PublicError('Use action=pending or action=remind.');
+    return action(input, callSignal);
+  }, signal, { server: CONFIRMATION_SERVER, cancelled: 'Pending confirmation lookup or reminder interrupted.',
+    failed: 'Could not list or remind about this confirmation.' });
+}
+
 export function startConfirmationMcp(action: ToolAction, signal: AbortSignal) {
   return startToolMcp({ name: 'request_confirmation',
     description: 'Ask the human to approve or decline a concrete proposal using Matrix reactions. Returns a request_id immediately; the saved decision arrives in a background turn. action=status retrieves the full proposal and result. Executes nothing and does not replace sandbox or publication approvals. Cancellation and delivery failure are errors, never human refusals. Pending questions survive the model turn but expire on connector restart.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       conversation: conversationSchema,
-      action: { type: 'string', enum: ['status'], description: 'Retrieve a saved decision by id, or list recent requests when id is omitted.' },
+      action: { type: 'string', enum: ['status', 'pending', 'remind'], description: 'status retrieves saved explicit questions. pending lists live confirmations of all kinds in the selected conversation. remind takes a listed confirmation id or connector operation id and sends a link to the original request there.' },
       id: { type: 'string' },
       question: { type: 'string', minLength: 1, maxLength: 4000, description: 'Concrete proposal to approve.' },
       details: { type: 'string', maxLength: 12000, description: 'Exact scope and consequences, shown as literal text.' },

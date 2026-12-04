@@ -321,7 +321,19 @@ reset or revocation stops the question; connector restart expires unanswered
 questions without replaying an action. Completed decisions remain inspectable.
 An expired or interrupted question is neither consent nor a human refusal.
 
-`!status` shows recent approval operations even when the bot is idle. When more
+If you missed an approval, send `!pending` in the same room and thread. Riftjack
+lists your outstanding requests with their ID, time, description and a link to
+the original Matrix message. The command works while the agent is busy. Open the
+link to review the details and respond on that message. For a publication, the
+link takes you back to the approval accompanying the HTML review.
+
+You can also ask the agent to show a request again. Its confirmation tool lists
+requests with `{"action":"pending"}`; `{"action":"remind","id":"<id>"}` posts a
+reminder with the original link in that conversation. It keeps the same request
+and deadline. If it has already been answered, the tool returns the recorded
+state when available. Reactions on the reminder do not decide the request.
+
+`!status` includes the pending links and shows recent approval operations even when the bot is idle. When more
 than one confirmation is pending, specify the confirmation ID from its message;
 an operation ID identifies saved results and is not a confirmation ID.
 

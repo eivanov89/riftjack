@@ -93,6 +93,7 @@ room messages, attachment delivery and reviewed publication are exposed through
 turn-local tool connections. Existing permission checks and owner confirmations
 remain in their handlers. Tools from user/project MCP configuration are not automatically imported.
 Knowledge and room notes are not part of upstream main and are not included here.
+Pi can use `pending_confirmations` to find outstanding requests or send a reminder linking to the original message.
 Web-fetch and draw.io tools are not connected by this adapter yet.
 
 ## Verification scope

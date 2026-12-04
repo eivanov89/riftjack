@@ -9,7 +9,7 @@ export const MANAGER_HELP = [
   '### Workspace · owner only',
   '- `create a Codex bot called Website in projects/demo`\n- `create a Claude bot called Reviewer in ~/Projects/My Project`',
   'The folder is **on the connector host**. The manager shows the full path and asks to create a missing folder or use an existing one. The shared default folder also requires confirmation.',
-  '- `!approve` or ✅ — proceed.\n- `!deny` or ❌ — cancel creation.\n- Reply in the same chat or thread. A plain “yes” does not approve an action; removing a reaction does not undo your answer.',
+  '- `!pending` — show outstanding requests with links to their original messages.\n- `!approve` or ✅ — proceed.\n- `!deny` or ❌ — cancel creation.\n- Reply in the same chat or thread. A plain “yes” does not approve an action; removing a reaction does not undo your answer.',
   'Quotes are optional, even for paths with spaces. The last ` in ` separates the path from the name. `in projects/demo` is relative to `RIFTJACK_WORKSPACE`; `~` is the connector user’s home directory. Quote paths containing “ in ”: `in "Projects in progress"`. The selected folder survives restarts.',
   '### List bots',
   '- `list bots` — names, types, Matrix IDs and workspaces. Use a Matrix ID to open a DM.',

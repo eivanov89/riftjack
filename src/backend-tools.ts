@@ -4,7 +4,7 @@ import type { BackendHooks } from './bridge.js';
 import type { Config } from './config.js';
 import { backendCapabilities, type CodingBackend } from './backend-capabilities.js';
 import { startDetachedMcp, DETACHED_SERVER, detachedInstructions } from './detached-mcp.js';
-import { startConfirmationMcp, CONFIRMATION_SERVER, confirmationInstructions } from './confirmation-mcp.js';
+import { startConfirmationMcp, startPendingMcp, pendingInstructions, CONFIRMATION_SERVER, confirmationInstructions } from './confirmation-mcp.js';
 import { startGitHubMcp, GITHUB_SERVER, githubInstructions } from './github-mcp.js';
 import { startBackgroundMcp, BACKGROUND_SERVER, backgroundInstructions } from './background-mcp.js';
 import { startPublishMcp, PUBLISH_SERVER, publicationInstructions, type PublishAction } from './publish-mcp.js';
@@ -34,8 +34,9 @@ export async function startBackendTools(options: {
     signal.throwIfAborted();
     const detached = supports('run_detached') && hooks?.detached && config.sandbox !== 'read-only'
       ? await add(DETACHED_SERVER, startDetachedMcp(hooks.detached, signal)) : undefined;
-    const confirmation = supports('request_confirmation') && hooks?.confirmation
-      ? await add(CONFIRMATION_SERVER, startConfirmationMcp(hooks.confirmation, signal)) : undefined;
+    const proposals = supports('request_confirmation');
+    const startConfirmation = proposals ? startConfirmationMcp : startPendingMcp;
+    const confirmation = hooks?.confirmation ? await add(CONFIRMATION_SERVER, startConfirmation(hooks.confirmation, signal)) : undefined;
     const github = hooks?.github ? await add(GITHUB_SERVER, startGitHubMcp(hooks.github, signal)) : undefined;
     const background = hooks?.background ? await add(BACKGROUND_SERVER, startBackgroundMcp(hooks.background, signal)) : undefined;
     const releaseNotes = hooks?.releaseNotes ? await add(RELEASE_NOTES_SERVER, startReleaseNotesMcp(hooks.releaseNotes, signal)) : undefined;
@@ -50,7 +51,7 @@ export async function startBackendTools(options: {
       await options.beforeAttachments?.(); s.throwIfAborted(); return hooks.sendAttachments!(files, s);
     }, hooks.deliveryReceipts) : undefined;
     const media = delivery ? await add(ATTACHMENT_SERVER, startAttachmentMcp(delivery.action, signal)) : undefined;
-    const instructions = (rooms ? conversationInstructions : '') + (detached ? detachedInstructions : '') + (confirmation ? confirmationInstructions : '') +
+    const instructions = (rooms ? conversationInstructions : '') + (detached ? detachedInstructions : '') + (confirmation ? (proposals ? confirmationInstructions + ' ' : '\nUse pending_confirmations. ') + pendingInstructions : '') +
       (publication ? publicationInstructions : '') + (github ? githubInstructions : '') + (background ? backgroundInstructions : '') +
       (rooms ? roomMessageInstructions : '') + (web && config.fetch ? fetchInstructions(config.fetch.allow.map(p => p.text)) : '') +
       (diagram ? drawioInstructions(diagramDirectory(config.workspace)) : '') + (releaseNotes ? releaseNotesInstructions : '');
