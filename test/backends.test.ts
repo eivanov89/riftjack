@@ -14,7 +14,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError } from '../src/errors.js';
+import { CodexCyberPolicyError, PublicTimeoutError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -958,6 +958,19 @@ test('a transient error after plugin approval never starts another consent or in
   assert.equal(decisions, 1);
   assert.equal(installs, 1);
   assert.equal(f.calls().filter(call => call.method === 'plugin/read').length, 1);
+});
+
+test('a Codex initialization timeout retries before sending input once', async t => {
+  const f = setup(t);
+  const initialize = AppServer.prototype.initialize;
+  let starts = 0;
+  t.mock.method(AppServer.prototype, 'initialize', async function (this: AppServer) {
+    if (++starts === 1) throw new PublicTimeoutError('Codex initialization timed out');
+    await initialize.call(this);
+  });
+  await f.backend('codex', 'hello', 'dm', signal(), '@owner:test');
+  assert.equal(starts, 2);
+  assert.equal(f.calls().filter(call => call.method === 'turn/start').length, 1);
 });
 
 test('busy Codex conversations explain the conflict without resetting history or starting a turn', async t => {

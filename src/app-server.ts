@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Config } from './config.js';
 import { deniedRequest } from './codex-interactions.js';
-import { PublicError, OwnerDiagnosticError, errorMessage } from './errors.js';
+import { PublicError, PublicTimeoutError, OwnerDiagnosticError, errorMessage } from './errors.js';
 import { codexAccountFailure } from './auth-diagnostics.js';
 import { codexNetworkArgs, verifyCodexNetwork } from './codex-network.js';
 
@@ -137,7 +137,8 @@ export class AppServer {
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id); reject(new PublicError(`Codex App Server timed out waiting for ${operationName(method)} after ${Math.ceil(timeoutMs / 1000)} seconds. No automatic retry was made; check the task state before retrying.`));
+        this.pending.delete(id);
+        reject(new PublicTimeoutError(`Codex App Server timed out waiting for ${operationName(method)} after ${Math.ceil(timeoutMs / 1000)} seconds. Check the task state before retrying an uncertain operation.`));
       }, timeoutMs);
       this.pending.set(id, { method: operationName(method), resolve, reject, timer });
       this.write({ id, method, params });

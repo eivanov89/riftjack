@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
-import { PublicError } from './errors.js';
+import { PublicError, PublicTimeoutError } from './errors.js';
 import { engineReport } from './bot-status.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply } from './media.js';
 import { routingInstructions } from './routing-instructions.js';
@@ -104,7 +104,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
         const abort = () => fail(signal.reason || new PublicError('Pi task cancelled.'));
         signal.addEventListener('abort', abort, { once: true });
         const write = (record: object) => { if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(record) + '\n'); };
-        const startup = setTimeout(() => fail(new PublicError('Pi RPC initialization timed out. Install a compatible Pi version.')), 30000);
+        const startup = setTimeout(() => fail(new PublicTimeoutError('Pi RPC initialization timed out. Install a compatible Pi version.')), 30000);
         child.once('error', cause => fail(new PublicError('Could not start Pi. Install Pi and set PI_PATH if needed; run /login on the host.', { cause })));
         child.stdin.on('error', cause => { if (!completed) fail(new PublicError('Pi closed its input unexpectedly.', { cause })); });
         child.stderr.resume(); // Do not forward credentials or prompts from CLI diagnostics.

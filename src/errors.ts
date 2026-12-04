@@ -2,6 +2,10 @@
 // Owner diagnostics separately retain original exceptions and provider details.
 export class PublicError extends Error {}
 
+export class PublicTimeoutError extends PublicError {
+  override readonly name = 'TimeoutError';
+}
+
 // Only the typing indicator's own deadline uses this reason.
 export class TypingUpdateTimeout extends DOMException {
   constructor(readonly repeated: boolean) {
