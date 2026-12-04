@@ -15,7 +15,7 @@ import type { BackendReply } from '../src/media.js';
 import { configForWorkspace } from '../src/workspace.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 
-function setup(t: { after(fn: () => void): void }, options: { auth?: string; authExit?: number; malformed?: boolean; legacy?: boolean; replay?: boolean; snapshot?: boolean; hangCheck?: string; auto?: boolean; stderr?: string } = {}) {
+function setup(t: { after(fn: () => void): void }, options: { auth?: string; authExit?: number; malformed?: boolean; legacy?: boolean; replay?: boolean; snapshot?: boolean; hangCheck?: string; auto?: boolean; stderr?: string; missingSkillSwitch?: boolean } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'matrix-claude-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const executable = join(dir, 'claude.cjs');
@@ -35,7 +35,7 @@ if (args[0] === ${JSON.stringify(options.hangCheck)}) {
   setInterval(() => {}, 1000); return;
 }
 if (args.includes('--help')) {
-  console.log(${JSON.stringify(options.legacy ? '--help' : '--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume' + (options.auto ? ' choices: "acceptEdits", "auto"' : '') + (options.replay ? ' --replay-user-messages' : '') + (options.snapshot ? ' --system-prompt-snapshot' : ''))}); process.exit(0);
+  console.log(${JSON.stringify(options.legacy ? '--help' : '--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume' + (options.missingSkillSwitch ? '' : ' --disable-slash-commands') + (options.auto ? ' choices: "acceptEdits", "auto"' : '') + (options.replay ? ' --replay-user-messages' : '') + (options.snapshot ? ' --system-prompt-snapshot' : ''))}); process.exit(0);
 }
 if (args[0] === 'auth') {
   console.log(${JSON.stringify(options.malformed ? 'not json' : JSON.stringify({ loggedIn: options.auth !== 'none', authMethod: options.auth || 'claude.ai', apiProvider: 'firstParty' }))}); process.exit(${options.authExit ?? (options.auth === 'none' ? 1 : 0)});
@@ -60,6 +60,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   const child = { parent_tool_use_id: 'child-task', session_id: 'child-session' };
   output({ type: 'system', subtype: 'init', session_id: 'claude-session-1', ...(prompt.includes('[missing-status]') ? {} : { model: 'resolved-claude', cwd: process.cwd(), permissionMode: args[args.indexOf('--permission-mode') + 1], fast_mode_state: 'off', ...(prompt.includes('[fast-') ? { fast_mode_disabled_reason: 'preference' } : {}) }) });
   const finish = result => output({ type: 'result', subtype: 'success', is_error: false, result, session_id: 'claude-session-1' });
+  if (prompt.includes('[late-child-permission]')) {
+    finish('Parent answer');
+    output({ type: 'control_request', ...child, request_id: 'late', request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'marker.txt' } } });
+    return;
+  }
   if (prompt.includes('[child-output]')) {
     const assistant = (text, extra = {}) => output({ type: 'assistant', session_id: 'claude-session-1',
       message: { model: 'real-model', content: [{ type: 'text', text }] }, ...extra });
@@ -571,18 +576,27 @@ test('Claude skill configuration defaults off and accepts only explicit boolean 
 
 for (const enabled of [false, true]) test(`new and resumed Claude sessions expose tools by sandbox with skills enabled=${enabled}`, t => {
   const f = setup(t);
+  const publication = { url: 'http://127.0.0.1:12345/mcp', headers: { Authorization: 'Bearer fixture' } };
   for (const session of [undefined, 'parent-session']) {
     const config = { ...f.config, claudeSkillsEnabled: enabled };
-    const args = claudeArguments(config, session, true);
+    const args = claudeArguments(config, session, true, undefined, publication);
     const writableTools = args[args.indexOf('--tools') + 1].split(',');
     assert.ok(writableTools.includes('Agent'));
     assert.equal(writableTools.includes('Skill'), enabled);
     assert.equal(args.includes('--disable-slash-commands'), !enabled);
-    assert.ok(!args.includes('--allowedTools'));
+    assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(','), ['mcp__riftjack_publish__prepare_publish']);
     const readOnly = claudeArguments({ ...config, sandbox: 'read-only' }, session);
     assert.equal(readOnly[readOnly.indexOf('--tools') + 1], 'Read,Glob,Grep');
     assert.ok(readOnly.includes('--disable-slash-commands'));
   }
+});
+
+test('Claude checks the skill-disable switch before starting a task that needs it', async t => {
+  const f = setup(t, { missingSkillSwitch: true });
+  await assert.rejects(checkClaude(f.config), /--disable-slash-commands/);
+  await assert.rejects(checkClaude({ ...f.config, claudeSkillsEnabled: true, sandbox: 'read-only' }), /--disable-slash-commands/);
+  await checkClaude({ ...f.config, claudeSkillsEnabled: true });
+  assert.ok(f.calls().every(call => !call.args.includes('--print')));
 });
 
 test('Claude permission arguments enable its sandbox without bypass and limit read-only tools', async t => {
@@ -1078,6 +1092,17 @@ test('Claude child control requests still require permission', async t => {
   });
   assert.equal(requests, 1);
   assert.equal(result, 'Permission deny');
+});
+
+test('a late child request cannot open a confirmation after the parent closes input', async t => {
+  const f = setup(t);
+  const requests: string[] = [];
+  const result = await f.backend('claude', '[late-child-permission]', 'late-child', signal(), '@owner:test', [], async question => {
+    requests.push(question.text);
+    return question.deny;
+  });
+  assert.equal(result, 'Parent answer');
+  assert.deepEqual(requests, []);
 });
 
 test('Claude confirmation transport failure is not a human decline and releases the conversation', async t => {

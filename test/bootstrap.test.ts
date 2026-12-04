@@ -28,7 +28,7 @@ for (const engine of ['codex', 'claude', 'grok']) test(`${engine} bootstrap crea
   const claude = join(root, 'claude');
   writeFileSync(claude, `#!/usr/bin/env node
     if (process.argv.includes('--help')) {
-      console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume');
+      console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --disable-slash-commands');
     } else if (process.argv[2] === 'auth') {
       console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }));
     } else { process.exitCode = 1; }

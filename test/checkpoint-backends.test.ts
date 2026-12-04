@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2), claude = !args.includes('app-server');
 const log = x => fs.appendFileSync(__filename+'.calls', JSON.stringify(x)+'\\n');
 const emit = x => console.log(JSON.stringify(x));
-if (args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --replay-user-messages --include-hook-events'); process.exit(0); }
+if (args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --disable-slash-commands --replay-user-messages --include-hook-events'); process.exit(0); }
 if (args[0]==='auth') { emit({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}); process.exit(0); }
 const threadId='session', turnId='turn'; let mode, started=false;
 const usage = foreign => claude

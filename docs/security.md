@@ -60,7 +60,9 @@ Codex uses a workspace-write or read-only sandbox; command network access is dis
 
 [Confirmation handling](chat.md#confirmations-and-answers) describes sender checks, request expiry, and reaction metadata. [Attachments](chat.md#images-files-and-audio) describes encrypted file transfer and workspace storage.
 
-Enabling `CLAUDE_SKILLS_ENABLED` trusts the skills Claude Code discovers in each writable bot's workspace as well as those installed for the host user. A repository update can change a project skill for every bot sharing that checkout. Its frontmatter can pre-approve tools for the invoking turn, and its content can include commands evaluated during loading. Review these when choosing workspaces for a skills-enabled instance. Subagents can also use task-scoped MCP tools inherited from the parent, with the connector's usual access checks. [Claude skills and subagents](claude.md#skills-and-subagents)
+Writable Claude bots can run custom agent definitions from the host user's `~/.claude/agents/`, the project's `.claude/agents/`, and enabled plugins. Treat those definitions as trusted configuration even when skills are off. For example, a project agent can declare hooks and MCP servers with their own commands. Subagents can also use task-scoped MCP tools inherited from the parent, with the connector's usual access checks. [Claude Code subagents](https://code.claude.com/docs/en/sub-agents)
+
+Enabling `CLAUDE_SKILLS_ENABLED` also trusts skills installed for the host account or discovered in the bot's workspace. A repository update can change a project skill for every bot sharing that checkout. Its frontmatter can pre-approve tools for the invoking turn, and its content can include commands evaluated during loading. Review these when choosing workspaces for a skills-enabled instance. [Claude skills and subagents](claude.md#skills-and-subagents)
 
 ## External worker access
 
