@@ -13,7 +13,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError } from '../src/errors.js';
+import { CodexCyberPolicyError, UsageLimitError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -470,6 +470,15 @@ test('App Server preserves ChatGPT-only authentication, sandbox settings and con
   assert.equal(f.state.session('conversation').codex, 'thread_1');
   await assert.rejects(f.backend('codex', '[fail]', 'conversation', signal(), '@owner:test'), /task failed/);
   assert.equal(await f.backend('codex', 'retry', 'conversation', signal(), '@owner:test'), 'done');
+});
+
+test('Codex recognizes an exhausted usage limit without copying private provider text', async t => {
+  const f = setup(t);
+  writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({
+    codexErrorInfo: 'usageLimitExceeded', message: 'private detail',
+  }));
+  await assert.rejects(f.backend('codex', '[fail]', 'quota', signal(), '@owner:test'),
+    e => e instanceof UsageLimitError && /usage limit/.test(e.message) && !e.message.includes('private detail'));
 });
 
 test('Codex reports structured cyber policy failures without exposing diagnostics or retrying', async t => {

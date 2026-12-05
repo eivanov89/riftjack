@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, readFileSync, rmSy
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createBackend, routeBackends } from '../src/backends.js';
+import { UsageLimitError } from '../src/errors.js';
 import { checkClaude, claudeApprovals, claudeArguments, claudeUsage } from '../src/claude-backend.js';
 import type { Interact, Interaction } from '../src/interactions.js';
 import { loadConfig } from '../src/config.js';
@@ -163,6 +164,11 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (prompt.includes('[wait]')) { record({ waiting: true }); setInterval(() => {}, 1000); return; }
   if (prompt.includes('[approval]')) { output({ type: 'control_request', request: { subtype: 'can_use_tool' } }); setInterval(() => {}, 1000); return; }
   const synthetic = (text, extra = {}) => output({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text }] }, session_id: 'claude-session-1', ...extra });
+  if (prompt.includes('[quota-stream]')) {
+    const message = JSON.parse(fs.readFileSync(path.join(__dirname, 'quota-event.json'), 'utf8'));
+    output(message);
+    finish('Parent response'); return;
+  }
   if (prompt.includes('[steering-auth-error]')) {
     record({ waitingUpdate: true });
     onUpdate = update => {
@@ -775,6 +781,27 @@ for (const prompt of ['[auth-error]', '[synthetic-error]', '[synthetic-only]', '
     assert.equal(await f.backend('claude', 'retry', 'service', signal(), '@owner:test'), 'Claude answer');
   });
 }
+
+test('Claude distinguishes plan quota failures from model text, child errors and transient limits', async t => {
+  const f = setup(t);
+  const text = "You've hit your weekly limit · resets 10pm (America/Chicago)";
+  const event = { type: 'assistant', error: 'rate_limit', session_id: 'claude-session-1',
+    message: { model: '<synthetic>', content: [{ type: 'text', text }] } };
+  const run = (value: object) => {
+    writeFileSync(join(f.dir, 'quota-event.json'), JSON.stringify(value));
+    return f.backend('claude', '[quota-stream]', 'service', signal(), '@owner:test');
+  };
+  await assert.rejects(run(event), e => e instanceof UsageLimitError && /weekly limit.*10pm \(America\/Chicago\)/.test(e.message));
+  await assert.rejects(run({ ...event, api_error: 'usage_limit_reached',
+    api_error_params: { rate_limit_info: { resetsAt: 1924992000 } } }),
+    e => e instanceof UsageLimitError && e.message.includes('2031-01-01 00:00 UTC'));
+  await assert.rejects(run({ type: 'result', is_error: true, subtype: 'success', api_error: 'usage_limit_reached', result: 'private detail' }),
+    e => e instanceof UsageLimitError && !e.message.includes('private detail'));
+  await assert.rejects(run({ ...event, message: { ...event.message, content: [{ type: 'text', text: 'Too many requests' }] } }),
+    e => e instanceof Error && !(e instanceof UsageLimitError) && /service error/.test(e.message));
+  assert.equal(await run({ ...event, parent_tool_use_id: 'child' }), 'Parent response');
+  assert.equal(await run({ type: 'assistant', message: { ...event.message, model: 'real-model' } }), 'Parent response');
+});
 
 test('Claude discards a resume placeholder before real progress and the final reply', async t => {
   const f = setup(t), updates: string[] = [];

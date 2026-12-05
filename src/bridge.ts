@@ -13,7 +13,7 @@ import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from '
 import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, compactErrorMessage, errorMessage } from './errors.js';
+import { CodexCyberPolicyError, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
 import type { RestartScope } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
@@ -824,7 +824,8 @@ export class Bridge {
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
         o.state.requeueUnsent(o.botId, current.followups.map(f => f.event.event_id!));
       }
-      if (current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
+      const plainNotice = error instanceof UsageLimitError;
+      if (plainNotice || current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);
       const summary = o.recoverMessages && !current.cancelled && current.inputIds.some(id => o.state.recoverable(o.botId).some(m => m.event.event_id === id))
         ? compactErrorMessage(error) + ' Your unfinished messages are saved. Send !recover here to choose one to retry. Check any actions already performed.'
@@ -832,7 +833,7 @@ export class Bridge {
         ? `Task ${timedOut ? 'timed out' : 'cancelled'}. Pending follow-ups were discarded. Changes already made are retained.`
         : compactErrorMessage(error) + (current.followups.length ? ' Pending follow-ups were not run; please resend them.' : '');
       let delivered = false;
-      if (!current.cancelled && current.sender === o.owner && o.isAuthorized(current.sender)) {
+      if (!plainNotice && !current.cancelled && current.sender === o.owner && o.isAuthorized(current.sender)) {
         try { delivered = await o.ownerDiagnostic?.(error, { room, sender: current.sender, summary }) === true; }
         catch (deliveryError) { withoutOwnerDiagnostics(() => o.report(deliveryError)); }
       }

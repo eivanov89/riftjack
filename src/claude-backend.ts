@@ -24,7 +24,7 @@ import { claudeEngineReport, type EngineReport } from './bot-status.js';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
-import { PublicError } from './accounts.js';
+import { PublicError, UsageLimitError } from './errors.js';
 import { imageMime, MAX_ATTACHMENTS, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { claudeInteraction } from './claude-interactions.js';
@@ -59,6 +59,30 @@ export function claudeEnvironment(): NodeJS.ProcessEnv {
   // Local Claude login is used. API keys, cloud-provider credentials, connector secrets,
   // and nested-session flags are not inherited by this independent Claude process.
   return env;
+}
+
+// Older CLI releases identify a plan limit in a synthetic rate-limit message.
+function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsAt?: unknown; rateLimitType?: unknown }): UsageLimitError | undefined {
+  const text = Array.isArray(content) ? content.find(block => block?.type === 'text')?.text : content;
+  const line = typeof text === 'string' ? text.trim() : '';
+  const limit = /^You've (?:hit|reached) your (?:(weekly|session|daily|usage|5-hour) )?limit\b/i.exec(line);
+  if (!confirmed && !limit && !/^You're out of (?:extra usage|usage credits)\b/i.test(line)) return;
+
+  const period = limit?.[1]?.toLowerCase() ?? (info?.rateLimitType === 'seven_day' ? 'weekly' : info?.rateLimitType === 'five_hour' ? '5-hour' : 'usage');
+  const resetsAt = info?.resetsAt;
+  let retry = 'Try again when your quota is available.';
+  if (typeof resetsAt === 'number' && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e10) {
+    retry = 'Try again after ' + new Date(resetsAt * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC.';
+  } else {
+    const reset = / · resets ((?:1[0-2]|[1-9])(?::[0-5]\d)?(?:am|pm)) \(([A-Za-z_]+(?:\/[A-Za-z_-]+){0,2})\)$/i.exec(line);
+    if (reset) {
+      try {
+        const zone = new Intl.DateTimeFormat('en', { timeZone: reset[2] }).resolvedOptions().timeZone;
+        retry = 'Try again after ' + reset[1] + ' (' + zone + ').';
+      } catch { /* Unknown time zone; keep the generic retry guidance. */ }
+    }
+  }
+  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry);
 }
 
 type ClaudeInput = { write: (message: object) => boolean; end: () => void };
@@ -107,7 +131,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       if (killTimer) clearTimeout(killTimer);
       if (signal.aborted) reject(signal.reason);
       else if (failure) {
-        if (failure instanceof PublicError) failure.message += diagnostic.hint();
+        if (failure instanceof PublicError && !(failure instanceof UsageLimitError)) failure.message += diagnostic.hint();
         reject(failure);
       }
       else if (code === null || !allowedExitCodes.includes(code) || killed) reject(new PublicError('Claude Code exited unsuccessfully. Check its login, installed version and permissions on the host.' + diagnostic.hint(), { cause: { code, signal: killed } }));
@@ -455,6 +479,14 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       }
       // CLI-generated messages describe its own state; they are not model output.
       // Do not infer this from text: the model may legitimately quote that text.
+      if (!message.parent_tool_use_id && (message.type === 'assistant' || message.type === 'result')) {
+        const confirmed = message.api_error === 'usage_limit_reached';
+        if (confirmed || (message.type === 'assistant' && message.message?.model === '<synthetic>' && message.error === 'rate_limit')) {
+          const quota = claudeUsageLimit(message.type === 'result' ? message.result : message.message?.content,
+            confirmed, message.api_error_params?.rate_limit_info);
+          if (quota) throw quota;
+        }
+      }
       if (message.type === 'assistant' && message.error === 'authentication_failed') {
         const diagnostic = claudeAuthenticationFailure(message.message?.content);
         throw new PublicError(`Claude Code could not authenticate this task. Diagnostic: ${diagnostic}. Check claude auth status on the host and sign in again if needed. The task was not retried automatically.`);

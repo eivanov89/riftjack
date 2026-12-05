@@ -18,7 +18,7 @@ import type { Config } from './config.js';
 import type { Backend, Steer } from './bridge.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, OwnerDiagnosticError } from './errors.js';
+import { CodexCyberPolicyError, OwnerDiagnosticError, UsageLimitError } from './errors.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply, type IncomingAttachment } from './media.js';
 import { AppServer, RpcError, type AgentMessage, type CodexInput, type Turn } from './app-server.js';
 import { codexNetworkConfig } from './codex-network.js';
@@ -253,6 +253,9 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         // Classify only structured, known codes. Server messages/details may contain sensitive data.
         const details = [completed.error?.message, completed.error?.additionalDetails]
           .filter((value): value is string => typeof value === 'string').join('\n\n');
+        if (completed.status === 'failed' && completed.error?.codexErrorInfo === 'usageLimitExceeded') {
+          throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
+        }
         if (completed.status === 'failed' && completed.error?.codexErrorInfo === 'cyberPolicy') {
           throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
         }

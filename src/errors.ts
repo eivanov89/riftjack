@@ -2,6 +2,9 @@
 // Owner diagnostics separately retain original exceptions and provider details.
 export class PublicError extends Error {}
 
+// Expected provider refusal: keep the failed turn recoverable and deliver a plain notice.
+export class UsageLimitError extends PublicError {}
+
 // Only the typing indicator's own deadline uses this reason.
 export class TypingUpdateTimeout extends DOMException {
   constructor(readonly repeated: boolean) {
