@@ -23,7 +23,7 @@ type Watch = BackgroundTarget & { id: string; label: string; file: string; field
   pid?: number;
   stale?: { minutes: number; updated: number };
   timer?: { review?: AstraReview; message: string; deliver: 'agent' | 'room'; schedule?: ReminderSchedule; exhausted?: boolean;
-    lastRun?: { due: number; state: 'skipped' | 'dispatching' | 'delivered' | 'interrupted' | 'cancelled' } } };
+    lastRun?: { due: number; state: 'waiting' | 'skipped' | 'dispatching' | 'delivered' | 'interrupted' | 'cancelled' } } };
 // Uncertain notifications remain visible even when there is no replayable delivery.
 const current = (w: Watch) => w.state === 'waiting' || w.state === 'dispatching' || w.state === 'interrupted' || !!w.delivery;
 const hasFuture = (w: Watch) => !!w.timer?.schedule && !w.timer.exhausted;
@@ -77,7 +77,7 @@ export class BackgroundTasks {
             (w.timer.schedule.frequency === 'interval' && !validStart(w.timer.schedule.start_at)))) ||
           (w.timer.exhausted !== undefined && (typeof w.timer.exhausted !== 'boolean' || !record(w.timer.schedule) ||
             w.timer.schedule.frequency !== 'interval' || (w.timer.schedule.count === undefined && !w.timer.review))) ||
-          (w.timer.lastRun !== undefined && (!record(w.timer.lastRun) || !Number.isFinite(w.timer.lastRun.due) || !['dispatching', 'delivered', 'interrupted', 'cancelled', ...(w.timer.review ? ['skipped'] : [])].includes(w.timer.lastRun.state as string)))) ||
+          (w.timer.lastRun !== undefined && (!record(w.timer.lastRun) || !Number.isFinite(w.timer.lastRun.due) || !['waiting', 'dispatching', 'delivered', 'interrupted', 'cancelled', ...(w.timer.review ? ['skipped'] : [])].includes(w.timer.lastRun.state as string)))) ||
       (w.notification !== undefined && (!record(w.notification) || !short(w.notification.group, 4096) || typeof w.notification.progress !== 'boolean' || !record(w.timer) || w.timer.deliver !== 'agent')) ||
       (w.delivery !== undefined && (!record(w.delivery) || !short(w.delivery.id, 1024) ||
         typeof w.delivery.body !== 'string' || w.delivery.body.length > 16_384 || !['timer', 'background'].includes(w.delivery.notice as string) ||
@@ -396,6 +396,7 @@ export class BackgroundTasks {
   async pump(options: {
     valid: (target: BackgroundTarget) => boolean;
     quotaRetryReady?: () => boolean;
+    quotaExhausted?: () => boolean;
     // `ready` must be checked synchronously right before `admitted`: a watch may
     // be cancelled, reset or revoked while room access is being checked.
     deliver: (target: BackgroundTarget, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
@@ -497,15 +498,14 @@ export class BackgroundTasks {
     const previous = watch.delivery;
     const snapshot = previous ?? { id: event!.event_id!, body: event!.content!.body!,
       notice: event!.content![NOTICE] as 'timer' | 'background', time: event!.origin_server_ts!, attempts: 0 };
-    if (!previous && !watch.timer) {
-      // Freeze observations while the model is busy; later writes cannot erase them.
-      const before = { ...watch };
-      onAdmit?.();
-      watch.delivery = snapshot;
-      try { this.save(); } catch (error) {
-        delete watch.delivery; delete watch.result; delete watch.observation;
-        Object.assign(watch, before); throw error;
-      }
+    if (!previous && (!watch.timer || (!watch.notification && options.quotaExhausted?.()))) {
+      if (!eligible()) return;
+      // Freeze observations and quota-delayed occurrences before their source changes or schedule window closes.
+      this.admit(watch, () => {
+        onAdmit?.();
+        if (watch.timer?.lastRun) watch.timer.lastRun.state = 'waiting';
+        watch.delivery = snapshot;
+      });
       onAdmit = undefined;
     }
     const message: MatrixEvent = { type: 'm.room.message', event_id: snapshot.id, sender: watch.sender, origin_server_ts: snapshot.time,

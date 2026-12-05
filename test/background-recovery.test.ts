@@ -65,11 +65,11 @@ for (const probe of ['timer', 'human'] as const) test(`a ${probe} turn releases 
   if (probe === 'timer') {
     t.mock.timers.tick(15 * 60_000);
     await f.queue.pump(options);
-    assert.equal(f.saved().delivery.attempts, 2);
+    assert.equal(f.saved().delivery.attempts, 1);
     assert.equal(f.saved().delivery.id, id);
     t.mock.timers.tick(15 * 60_000 - 1);
     await f.queue.pump(options);
-    assert.equal(f.saved().delivery.attempts, 2);
+    assert.equal(f.saved().delivery.attempts, 1);
     t.mock.timers.tick(1);
   }
   f.succeed();
@@ -79,6 +79,10 @@ for (const probe of ['timer', 'human'] as const) test(`a ${probe} turn releases 
   }
   await f.queue.pump(options);
   assert.equal(f.state.quotaExhausted(bot), false);
+  if (probe === 'timer') {
+    assert.match(f.prompts.at(-1)!, /service notice/);
+    await f.queue.pump(options);
+  }
   assert.equal(f.saved().timer.lastRun.state, 'delivered');
   assert.equal(f.saved().state, 'waiting');
   assert.equal(f.saved().delivery, undefined);
@@ -86,6 +90,46 @@ for (const probe of ['timer', 'human'] as const) test(`a ${probe} turn releases 
   await f.queue.pump(options, f.saved().expires);
   assert.equal(f.prompts.length, before + 1);
   assert.doesNotMatch(f.prompts.at(-1)!, /Connector recovery/);
+});
+
+test('coincident notifications wait for one service check, even after restart', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const reset = Date.now() + 120_000, bot = '@bot:test';
+  const f = setup(t, 'claude', new UsageLimitError('Weekly limit', reset));
+  const signal = new AbortController().signal;
+  const options = { ...f.options, quotaRetryReady: () => f.state.quotaRetryReady(bot), quotaExhausted: () => f.state.quotaExhausted(bot) };
+  const notify = (id: string) => f.queue.notify(id, target, 'Notification ' + id, { group: id, progress: false });
+  notify('first');
+  await f.queue.pump(options);
+  const registered = JSON.parse(f.queue.action({ action: 'remind', label: 'Follow up', message: 'Read the answer',
+    deliver: 'agent', schedule: { frequency: 'interval', interval_seconds: 1, count: 1 } }, target, signal));
+  notify('second');
+  notify('third');
+  t.mock.timers.tick(Date.parse(registered.due) - Date.now());
+  await f.queue.pump(options);
+  assert.deepEqual(f.prompts, ['Notification first']);
+  const reopened = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(reset - Date.now() - 1);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 1);
+  t.mock.timers.tick(1);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 2);
+  assert.match(f.prompts[1], /service notice/);
+  assert.doesNotMatch(f.prompts[1], /Notification (first|second|third)|Read the answer/);
+  assert.equal(f.replies.length, 1, 'silent failed check');
+  f.succeed();
+  t.mock.timers.tick(15 * 60_000);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 3);
+  assert.equal(f.prompts[2], f.prompts[1]);
+  for (let i = 0; i < 5; i++) await reopened.pump(options);
+  const delivered = f.prompts.slice(3);
+  assert.equal(delivered.length, 4);
+  for (const text of ['Notification first', 'Notification second', 'Notification third', 'Read the answer']) {
+    assert.equal(delivered.filter(prompt => prompt.includes(text)).length, 1);
+  }
+  assert.equal(f.replies.length, 1);
 });
 
 test('a watch recovers the observed result even if its status file changes', async t => {
@@ -317,6 +361,7 @@ test('Astra skips only the stopped fragment and resumes the same pass across res
 });
 
 test('Astra retries the quota-interrupted unit on restart and finishes the remaining series', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = setup(t, 'claude', new UsageLimitError('Claude has reached its weekly limit.'));
   f.queue.action({ action: 'astra_review', label: 'Check formatting', units: [{ file: 'first.ts' }, { file: 'second.ts' }] },
     target, new AbortController().signal);
@@ -326,14 +371,17 @@ test('Astra retries the quota-interrupted unit on restart and finishes the remai
   const reopened = new BackgroundTasks(f.file, f.root);
   await reopened.pump(f.options, due + 10000);
   assert.equal(f.saved().delivery.id, original.id);
-  assert.equal(f.saved().delivery.attempts, 2);
-  assert.equal(f.saved().state, 'interrupted');
+  assert.equal(f.saved().delivery.attempts, 1);
+  assert.equal(f.saved().state, 'waiting');
   assert.equal(f.saved().timer.review.cursor, 0);
   assert.deepEqual(f.saved().timer.review.skipped, []);
   f.succeed();
   await reopened.pump(f.options, due + 20000);
-  assert.equal(f.prompts.length, 2, 'ticks alone do not retry a quota failure');
+  assert.equal(f.prompts.length, 1, 'ticks alone do not retry a quota failure');
   const resumed = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(15 * 60_000);
+  await resumed.pump(f.options, due + 20000);
+  assert.match(f.prompts[1], /service notice/);
   await resumed.pump(f.options, due + 20000);
   assert.match(f.prompts[2], /first\.ts/);
   assert.equal(f.saved().timer.review.cursor, 1);

@@ -168,7 +168,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   const synthetic = (text, extra = {}) => output({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text }] }, session_id: 'claude-session-1', ...extra });
   if (prompt.includes('[provider-event]')) {
     const message = JSON.parse(fs.readFileSync(path.join(__dirname, 'provider-event.json'), 'utf8'));
-    output(message);
+    for (const item of Array.isArray(message) ? message : [message]) output(item);
     finish('Parent response'); return;
   }
   if (prompt.includes('[steering-auth-error]')) {
@@ -786,6 +786,7 @@ for (const prompt of ['[auth-error]', '[synthetic-error]', '[synthetic-only]', '
 
 test('Claude distinguishes plan quota failures from model text, child errors and transient limits', async t => {
   const f = setup(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-06T03:59:00Z') });
   const text = "You've hit your weekly limit · resets 10pm (America/Chicago)";
   const event = { type: 'assistant', error: 'rate_limit', session_id: 'claude-session-1',
     message: { model: '<synthetic>', content: [{ type: 'text', text }] } };
@@ -793,7 +794,9 @@ test('Claude distinguishes plan quota failures from model text, child errors and
     writeFileSync(join(f.dir, 'provider-event.json'), JSON.stringify(value));
     return f.backend('claude', '[provider-event]', 'service', signal(), '@owner:test');
   };
-  await assert.rejects(run(event), e => e instanceof UsageLimitError && /weekly limit.*10pm \(America\/Chicago\)/.test(e.message));
+  await assert.rejects(run(event), e => e instanceof UsageLimitError && e.retryAt === Date.parse('2026-12-06T04:00:00Z') && /weekly limit.*10pm \(America\/Chicago\)/.test(e.message));
+  await assert.rejects(run([{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1924992000 } }, event]),
+    e => e instanceof UsageLimitError && e.retryAt === 1924992000000);
   await assert.rejects(run({ ...event, api_error: 'usage_limit_reached',
     api_error_params: { rate_limit_info: { resetsAt: 1924992000 } } }),
     e => e instanceof UsageLimitError && e.message.includes('2031-01-01 00:00 UTC'));

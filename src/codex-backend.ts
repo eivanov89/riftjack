@@ -59,6 +59,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
   const tasks = new Map<string, Active>();
   const run: Backend = async (mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks) => {
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
+    if (hooks?.quotaCheck) config.sandbox = 'read-only';
     signal.throwIfAborted();
     if (mode !== 'codex') throw new Error('Manager requests must use the manager handler.');
     if (tasks.has(key)) throw new PublicError('A task is already running in this conversation.');
@@ -105,7 +106,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         if (notification.method === 'turn/started' && p.turn) current.turnId = p.turn.id;
         if (!current.ended && p.turnId === current.turnId && notification.method === 'thread/tokenUsage/updated') {
           checkpoint?.usage(p.tokenUsage?.last?.totalTokens, p.tokenUsage?.modelContextWindow);
-          checkpointSender?.flush();
+          if (!hooks?.quotaCheck) checkpointSender?.flush();
         }
         if (!current.ended && p.turnId === current.turnId && p.item?.type === 'contextCompaction') {
           if (notification.method === 'item/started') {
@@ -116,7 +117,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
           }
           if (notification.method === 'item/completed') {
             compactions.complete(p.item.id);
-            if (compactingId === p.item.id) { compactingId = undefined; checkpoint?.complete(); checkpointSender?.flush(); }
+            if (compactingId === p.item.id) { compactingId = undefined; checkpoint?.complete(); if (!hooks?.quotaCheck) checkpointSender?.flush(); }
           }
         }
         if ((notification.method === 'item/started' || notification.method === 'item/completed') && p.turnId === current.turnId && p.item) current.items.set(p.item.id, p.item);
@@ -225,7 +226,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       signal.throwIfAborted();
       // Resume options do not replace developer messages already in model-visible history.
       // Persist a new message only when the connector instructions have changed.
-      if (saved && session.codexInstructionsHash !== instructionsHash) {
+      if (saved && !hooks?.quotaCheck && session.codexInstructionsHash !== instructionsHash) {
         await server.request('thread/inject_items', {
           threadId: current.threadId,
           items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text',
@@ -233,7 +234,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         });
         signal.throwIfAborted();
       }
-      const initialCheckpoint = checkpoint.notice();
+      const initialCheckpoint = hooks?.quotaCheck ? undefined : checkpoint.notice();
       const restoreInput = initialCheckpoint ? '\n\n' + await checkpoint.deliveryText(initialCheckpoint) : '';
       hooks?.submittingInput?.();
       const started = await server.request<{ turn: Turn }>('turn/start', {
@@ -243,7 +244,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         approvalsReviewer: reviewer,
       });
       if (initialCheckpoint) checkpoint.delivered(initialCheckpoint.id);
-      state.update(key, { codexInstructionsHash: instructionsHash });
+      if (!hooks?.quotaCheck) state.update(key, { codexInstructionsHash: instructionsHash });
       current.turnId = started.turn.id;
       if (started.turn.status !== 'inProgress') { current.ended = true; current.done.resolve(started.turn); }
       current.ready.resolve();
@@ -272,11 +273,12 @@ export function createCodexBackend(configuration: Config | (() => Config), state
           }
           switch (info) {
             case 'usageLimitExceeded': {
-              if (!hooks?.accountUsageInReply || sender !== config.owner) throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
               // Use the same authenticated CLI. A failed metadata read must not hide the turn failure.
               const limits = await server.request<CodexRateLimits>('account/rateLimits/read', {}, 2000).catch(() => undefined);
               signal.throwIfAborted();
-              throw codexQuotaError(limits);
+              const quota = codexQuotaError(limits);
+              if (hooks?.accountUsageInReply && sender === config.owner) throw quota;
+              throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.', quota.retryAt);
             }
             case 'cyberPolicy': throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
             case 'contextWindowExceeded': throw new ProviderNotice('The conversation exceeds the Codex context window. Start a shorter conversation or reduce the input.');

@@ -278,7 +278,8 @@ for (const error of [new UsageLimitError('Claude has reached its weekly limit.')
   });
 }
 
-for (const probe of ['human', 'mention'] as const) test(`a successful ${probe} resumes only quota-held inputs in their original rooms`, async t => {
+for (const probe of ['human', 'service'] as const) test(`a successful ${probe} turn resumes only quota-held inputs in their original rooms`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   let exhausted = true;
   const turns: string[] = [], deliveries: string[] = [];
   const f = fixture(t, 'claude', async (_mode, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
@@ -302,17 +303,21 @@ for (const probe of ['human', 'mention'] as const) test(`a successful ${probe} r
   await f.bridge.drainQueued();
   assert.equal(new State(f.file).quotaExhausted(bot), true);
   assert.equal(f.state.quotaExhausted('@another:test'), false);
-  assert.equal(turns.length, 3);
+  assert.equal(turns.length, 2);
   exhausted = false;
-  if (probe === 'mention') await f.bridge.handleAgentMention('!team:test', peer('$probe'));
+  if (probe === 'service') t.mock.timers.tick(15 * 60_000);
   else await f.bridge.handle('!home:test', event('Ready?', '$probe'));
   await new Promise(resolve => setImmediate(resolve));
   await f.bridge.drainQueued();
-  assert.deepEqual(deliveries, [(probe === 'mention' ? '!team:test' : '!home:test') + '/$probe', '!home:test/$human', '!team:test/$peer']);
+  assert.deepEqual(deliveries, [...(probe === 'human' ? ['!home:test/$probe'] : []), '!home:test/$human', '!team:test/$peer']);
   assert.equal(new State(f.file).quotaExhausted(bot), false);
   assert.deepEqual(f.state.recoverable(bot).map(m => m.event.event_id), ['$unknown']);
-  assert.match(turns[4], /Quota recovery.*Human question/s);
-  assert.match(turns[5], /Quota recovery.*Peer question/s);
+  if (probe === 'service') {
+    assert.match(turns[2], /service notice/);
+    assert.doesNotMatch(turns[2], /Human question|Peer question/);
+  }
+  assert.match(turns[3], /Quota recovery.*Human question/s);
+  assert.match(turns[4], /Peer question/);
 });
 
 test('one saved message can establish quota recovery at the reported reset time', async t => {
@@ -331,10 +336,26 @@ test('one saved message can establish quota recovery at the reported reset time'
   assert.equal(f.state.quotaExhausted('@bot:test'), true);
   t.mock.timers.tick(1);
   await f.bridge.drainQueued();
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(f.state.quotaExhausted('@bot:test'), false);
   await f.bridge.drainQueued();
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
+});
+
+test('a later refusal without metadata preserves the known reset time', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let inputs = 0;
+  const deadline = Date.now() + 60_000, bot = '@bot:test';
+  const f = fixture(t, 'claude', async () => {
+    throw new UsageLimitError('Quota exhausted', ++inputs === 1 ? deadline : undefined);
+  }, true, { recoverMessages: true });
+  await f.bridge.handle('!home:test', event('First', '$first'));
+  t.mock.timers.tick(30_000);
+  await f.bridge.handle('!home:test', event('Second', '$second'));
+  const restored = new State(f.file);
+  assert.equal(restored.quotaRetryReady(bot, deadline - 1), false);
+  assert.equal(restored.quotaRetryReady(bot, deadline), true);
+  assert.equal(restored.recoverable(bot).length, 2);
 });
 
 test('quota recovery honors a replaced session and a cancelled message', async t => {

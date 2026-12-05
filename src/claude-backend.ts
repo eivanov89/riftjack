@@ -1,3 +1,4 @@
+import { nextReminder } from './reminder-schedule.js';
 import { retryUnsentInput } from './input-delivery.js';
 import { startReleaseNotesMcp, RELEASE_NOTES_SERVER, RELEASE_NOTES_TOOL } from './release-notes-mcp.js';
 import { startBackendTools } from './backend-tools.js';
@@ -80,6 +81,10 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
     if (reset) {
       try {
         const zone = new Intl.DateTimeFormat('en', { timeZone: reset[2] }).resolvedOptions().timeZone;
+        const clock = /^(\d+)(?::(\d+))?(am|pm)$/i.exec(reset[1])!;
+        const hour = Number(clock[1]) % 12 + (clock[3].toLowerCase() === 'pm' ? 12 : 0);
+        const time = String(hour).padStart(2, '0') + ':' + (clock[2] ?? '00');
+        retryAt = nextReminder({ frequency: 'daily', timezone: zone, time }, Date.now());
         retry = 'Try again after ' + reset[1] + ' (' + zone + ').';
       } catch { /* Unknown time zone; keep the generic retry guidance. */ }
     }
@@ -88,13 +93,13 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
 }
 
 // Only provider metadata selects a public explanation. Never echo arbitrary CLI error text.
-function claudeFailure(message: Record<string, any>): ProviderNotice | undefined {
+function claudeFailure(message: Record<string, any>, rejectedWindow?: { resetsAt?: unknown; rateLimitType?: unknown }): ProviderNotice | undefined {
   const assistant = message.type === 'assistant';
   if (message.parent_tool_use_id || (!assistant && message.type !== 'result')) return;
   const content = assistant ? message.message?.content : message.result;
   const confirmedQuota = message.api_error === 'usage_limit_reached';
   if (confirmedQuota || (!message.api_error && assistant && message.message?.model === '<synthetic>' && message.error === 'rate_limit')) {
-    const quota = claudeUsageLimit(content, confirmedQuota, message.api_error_params?.rate_limit_info);
+    const quota = claudeUsageLimit(content, confirmedQuota, message.api_error_params?.rate_limit_info ?? rejectedWindow);
     if (quota) return quota;
   }
   switch (message.api_error) {
@@ -273,10 +278,10 @@ export function claudeAutoReview(config: Config, interactive = true): boolean {
 }
 
 export function claudeArguments(config: Config, session?: string, interactive = false, instructions?: string, publication?: PublishConnection, background?: PublishConnection, media?: PublishConnection, rooms?: PublishConnection,
-  replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection): string[] {
+  replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection, quotaCheck = false): string[] {
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
-  const tools = readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
+  const tools = quotaCheck ? '' : readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
   const settings = {
     ...(config.claudeServiceTier !== undefined && { fastMode: config.claudeServiceTier === 'fast' }),
     hooks: claudeCheckpointHooks(config.workspace, session, config.compactionFiles?.['claude:' + session]),
@@ -299,7 +304,8 @@ export function claudeArguments(config: Config, session?: string, interactive = 
     allowed.push(...(typeof tool === 'string' ? [tool] : tool));
   }
   if (Object.keys(servers).length) args.push('--mcp-config', JSON.stringify({ mcpServers: servers }));
-  if (allowed.length) args.push('--allowedTools', allowed.join(','));
+  if (quotaCheck) args.push('--strict-mcp-config');
+  if (!quotaCheck && allowed.length) args.push('--allowedTools', allowed.join(','));
   // Permission prompts arrive as stream-json control requests and are answered in Matrix.
   if (interactive) args.push('--permission-prompt-tool', 'stdio');
   if (config.claudeModel) args.push('--model', config.claudeModel);
@@ -351,6 +357,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
   const turn = async (diagnostic: { stage: string; started: number }, ...[mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks]: Parameters<Backend>) => {
     const stage = (name: string) => { diagnostic.stage = name; diagnostic.started = performance.now(); };
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
+    if (hooks?.quotaCheck) config.sandbox = 'read-only';
     if (mode !== 'claude') throw new Error('Claude backend received the wrong bot kind.');
     signal.throwIfAborted();
     if (!checked) { ({ replay, systemPromptSnapshot, hookEvents } = await checkClaude(config, signal)); checked = true; }
@@ -359,7 +366,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     const savedSession = state.session(key).claude;
     let currentReport: EngineReport | undefined;
     const sessionCheckpoint = (id: string) => contextCheckpoints(state, key, 'claude', config.workspace, id, config.compactionFiles?.['claude:' + id]);
-    let checkpoint = savedSession ? sessionCheckpoint(savedSession) : undefined;
+    let checkpoint = savedSession && !hooks?.quotaCheck ? sessionCheckpoint(savedSession) : undefined;
     let checkpointSender: ReturnType<typeof checkpointDelivery> | undefined;
     const initialCheckpoint = checkpoint?.notice();
     const restoreInput = checkpoint && initialCheckpoint ? '\n\n' + await checkpoint.deliveryText(initialCheckpoint) : '';
@@ -387,6 +394,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     };
     if (checkpoint) checkpointSender = checkpointDelivery(checkpoint, text => steerHere(text, [], signal));
     live.set(key, steerHere);
+    let rejectedWindow: { resetsAt?: unknown; rateLimitType?: unknown } | undefined;
     let assistantText = '';
     let lastAssistantWasSynthetic = false;
     let pendingProgress = '';
@@ -434,9 +442,13 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
       await runClaude(config, claudeArguments(config, savedSession, interactive,
-        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
+        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
       let message: any;
       try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
+      if (message.type === 'rate_limit_event') {
+        if (!message.parent_tool_use_id) rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
+        return;
+      }
       // Child assistant events share this stream, but the parent decides what
       // to expose and how to recover from a child failure. Keep them out of the
       // parent session, progress, fallback answer and terminal error state.
@@ -448,7 +460,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         if (sessionId !== message.session_id) {
           sessionId = message.session_id;
           state.update(key, { claude: sessionId });
-          if (!checkpoint) {
+          if (!checkpoint && !hooks?.quotaCheck) {
             checkpoint = sessionCheckpoint(message.session_id);
             checkpointSender = checkpointDelivery(checkpoint, text => steerHere(text, [], signal));
           }
@@ -525,7 +537,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       }
       // CLI-generated messages describe its own state; they are not model output.
       // Do not infer this from text: the model may legitimately quote that text.
-      const failure = claudeFailure(message);
+      const failure = claudeFailure(message, rejectedWindow);
       if (failure) throw failure;
       if (message.type === 'assistant' && message.message?.model === '<synthetic>') {
         lastAssistantWasSynthetic = true;

@@ -505,12 +505,13 @@ test('Codex recognizes an exhausted usage limit without copying private provider
     content: { msgtype: 'm.text', body: '[fail]' } });
   assert.match(replies.join(' '), /Codex has reached its usage limit/);
   assert.doesNotMatch(replies.join(' '), /UTC|diagnostic attachment/);
+  assert.equal(f.state.quotaRetryReady('@bot:test', 4102444800 * 1000 - 1), false);
   writeFileSync(join(f.dir, 'quota.json'), JSON.stringify('unavailable'));
   await assert.rejects(f.backend('codex', '[immediate-fail]', 'quota', signal(), '@owner:test', [], undefined, undefined, { accountUsageInReply: true }),
     e => e instanceof UsageLimitError && /Reset time unavailable/.test(e.message) && !e.message.includes('private'));
   await assert.rejects(f.backend('codex', '[fail]', 'guest-quota', signal(), '@guest:test'),
     e => e instanceof UsageLimitError && !/resets at|!usage/.test(e.message));
-  assert.equal(f.calls().filter(c => c.method === 'account/rateLimits/read').length, 2);
+  assert.equal(f.calls().filter(c => c.method === 'account/rateLimits/read').length, 4);
   assert.equal(f.calls().filter(c => c.method === 'turn/start').length, 4);
 });
 

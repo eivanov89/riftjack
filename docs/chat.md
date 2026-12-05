@@ -266,15 +266,16 @@ Commands, approval reactions, peer mentions and scheduled notices are not part
 of this human-message recovery mechanism. Bot Manager keeps its existing
 startup filtering; Grok uses its worker queue.
 
-When a provider reports exhausted quota, Riftjack records this for the affected
-bot across restarts. A successful model turn from a human, a paid peer mention,
-or a timer clears the flag. Saved inputs resume in their original conversations
-and pending timer and watch notifications become eligible for delivery. Local
-commands such as `!usage` can show account information while the flag is set.
-If no new input arrives, the running connector retries a saved input or
-notification at the provider’s reported reset time, or after 15 minutes when
-the reset time is unknown. A further quota refusal schedules the next attempt.
-A recurring timer retains one outstanding occurrence and skips elapsed slots.
+When a provider reports exhausted quota, Riftjack saves that bot’s unfinished
+inputs. Timer occurrences, watch results, paid peer mentions and other agent
+notifications wait in their existing queues. At the reported reset time the
+running connector sends one short service message to the agent to check quota.
+The check carries no queued event and sends no Matrix reply. If it succeeds,
+the connector resumes delivery, one turn at a time, in the original rooms and
+threads. A new human message that succeeds earlier can also release the queue.
+After another quota refusal, the connector keeps the events and waits for the
+next reported reset. With no known reset time it waits 15 minutes. A recurring
+timer retains one outstanding occurrence and skips elapsed slots.
 
 An interrupted turn may already have changed files, pushed a commit or sent a
 reply. The recovered prompt tells the agent to inspect existing results before

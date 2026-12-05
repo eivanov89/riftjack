@@ -45,7 +45,7 @@ export type MatrixEvent = {
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).
 export type Mentions = { text: string; mentions: string[]; replyTo?: string; error?: string };
 export type Mode = 'codex' | 'claude' | 'pi' | 'grok' | 'manager';
-export type BackendHooks = { accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
+export type BackendHooks = { quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
 
 export type Backend = (mode: Mode, prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[], interact?: Interact, publish?: PublishAction, hooks?: BackendHooks) => Promise<string | BackendReply>;
 export type Steer = (prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[]) => Promise<boolean>;
@@ -129,6 +129,7 @@ export function sessionKey(room: string, event: MatrixEvent) {
 
 export class Bridge {
   private active?: Active;
+  private quotaCheck?: { controller: AbortController; key: string; sender: string };
   private stopped = false;
   private draining = false;
   private retained = new Set<string>();
@@ -163,8 +164,8 @@ export class Bridge {
     return this.deliver(args[0], () => this.options.reply(...args));
   }
   get pendingTurns(): boolean { return !!this.active?.followups.length || this.options.state.queued(this.options.botId) > 0; }
-  get busy(): boolean { return !!this.active || this.draining || (!!(this.options.linkedSession || this.options.recoverMessages) && this.options.state.queued(this.options.botId) > 0); }
-  stop() { for (const jobs of this.approvalJobs()) jobs.stop(); this.avatarUploads.clear(); this.stopped = true; this.active?.controller.abort(); }
+  get busy(): boolean { return !!this.quotaCheck || !!this.active || this.draining || (!!(this.options.linkedSession || this.options.recoverMessages) && this.options.state.queued(this.options.botId) > 0); }
+  stop() { for (const jobs of this.approvalJobs()) jobs.stop(); this.avatarUploads.clear(); this.stopped = true; this.quotaCheck?.controller.abort(); this.active?.controller.abort(); }
   revoke(sender: string) {
     const { state, botId } = this.options;
     const held = state.recoverable(botId).filter(m => m.quota && m.event.sender === sender).map(m => m.event.event_id!);
@@ -175,6 +176,7 @@ export class Bridge {
     for (const jobs of this.approvalJobs()) jobs.revoke(sender);
     for (const [key, upload] of this.avatarUploads) if (upload.sender === sender) this.avatarUploads.delete(key);
     if (this.restartNotice?.event.sender === sender) this.restartNotice = undefined;
+    if (this.quotaCheck?.sender === sender) this.quotaCheck.controller.abort();
     if (this.active?.sender === sender) this.active.controller.abort();
   }
   // One notice per bot startup, only for an existing conversation. No private
@@ -226,7 +228,7 @@ export class Bridge {
           notified.add(key);
         } catch (error) { o.report(error); notified.add(key); }
       }
-      for (const message of pending.filter(m => !m.attempted)) {
+      for (const message of pending.filter(m => !m.attempted && !m.quota)) {
         if (this.stopped || o.isStopping?.()) break;
         const id = message.event.event_id!;
         if (!o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted)) continue;
@@ -250,7 +252,7 @@ export class Bridge {
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE]) return;
     if (event.type === 'm.reaction') { await this.handleReaction(room, event); return; }
     if (this.replaying.has(event.event_id!) ||
-        (o.recoverMessages && o.state.recoverable(o.botId).some(m => m.attempted && m.event.event_id === event.event_id))) return;
+        (o.recoverMessages && o.state.recoverable(o.botId).some(m => (m.attempted || m.quota) && m.event.event_id === event.event_id))) return;
     this.capture(room, event);
     await this.handleMessage(room, event);
     if (o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) o.state.completeMessages(o.botId, [event.event_id]);
@@ -265,25 +267,48 @@ export class Bridge {
 
   // `ready` is rechecked synchronously right before admission, after the privacy check.
   async resumeBackground(room: string, event: MatrixEvent, session: string, admitted: () => void, ready?: () => boolean, completed?: BackgroundCompletion): Promise<boolean> {
-    if (this.busy || this.stopped || this.options.isStopping?.()) return false;
+    if (this.busy || this.stopped || this.options.isStopping?.() || !this.options.state.quotaRetryReady(this.options.botId)) return false;
     let finished = false;
     await this.handleMessage(room, event, true, { session, ready, admitted, completed: (cancelled, failure) => { completed?.(cancelled, failure); finished = !failure; } });
     return finished;
   }
 
+  // Check using one small service turn. The original input stays with its queue
+  // until the provider has accepted a request. No progress, replies or unread
+  // Matrix observations are forwarded by this turn.
+  private async checkQuota(key: string, roomKey: string, sender: string) {
+    const o = this.options;
+    if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() ||
+        !o.state.quotaRetryReady(o.botId) || !o.isAuthorized(sender)) return;
+    const controller = new AbortController();
+    o.state.postponeQuotaCheck(o.botId);
+    this.quotaCheck = { controller, key: roomKey, sender };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(o.timeoutMs)]);
+    let submitted = false;
+    try {
+      await o.run(o.kind, 'Riftjack service notice: agent work was paused because the provider quota was exhausted. This message checks whether quota is available again. Reply only with OK. Do not use tools or resume work during this check.',
+        key, signal, sender, [], undefined, undefined, { quotaCheck: true, submittingInput: () => { submitted = true; } });
+      if (submitted && !signal.aborted && o.isAuthorized(sender)) o.state.clearQuota(o.botId);
+    } catch (error) {
+      if (error instanceof UsageLimitError && !signal.aborted) o.state.postponeQuotaCheck(o.botId, error.retryAt);
+      else if (!controller.signal.aborted) withoutOwnerDiagnostics(() => o.report(error));
+    } finally { this.quotaCheck = undefined; }
+  }
+
   async drainQueued(): Promise<void> {
-    if ((!this.options.linkedSession && !this.options.recoverMessages) || this.draining || this.active || this.stopped || this.options.isStopping?.()) return;
+    if ((!this.options.linkedSession && !this.options.recoverMessages) || this.draining || this.active || this.quotaCheck || this.stopped || this.options.isStopping?.()) return;
     this.draining = true;
     try {
-      while (!this.active && !this.stopped && !this.options.isStopping?.()) {
+      while (!this.active && !this.quotaCheck && !this.stopped && !this.options.isStopping?.()) {
         const batch = this.options.state.dequeueBatch(this.options.botId);
         const next = batch[0];
         if (!next) {
           const held = this.options.state.nextQuotaMessage(this.options.botId);
           if (!held?.quota) break;
+          const checking = this.options.state.quotaExhausted(this.options.botId);
           await this.handleMessage(held.room, held.event, held.feedback, undefined, held.quota);
           // A concurrent stop or renewed quota failure leaves the event on disk.
-          if (this.options.state.nextQuotaMessage(this.options.botId) === held) break;
+          if (this.options.state.nextQuotaMessage(this.options.botId) === held && (!checking || this.options.state.quotaExhausted(this.options.botId))) break;
           continue;
         }
         try { await this.handleMessage(next.room, next.event, next.feedback, undefined, true, batch.map(m => m.event)); }
@@ -327,19 +352,37 @@ export class Bridge {
     if (!prompt || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) {
       discardQuotaReplay(); return;
     }
+    let previouslyAttempted = false;
     if (quotaReplay) {
-      if (this.stopped || o.isStopping?.() || o.state.nextQuotaMessage(o.botId)?.event.event_id !== event.event_id) return;
+      const held = o.state.nextQuotaMessage(o.botId);
+      if (this.stopped || o.isStopping?.() || held?.event.event_id !== event.event_id) return;
       const key = o.linkedSession?.(room, event) ?? sessionKey(room, event);
+      previouslyAttempted = held.attempted;
+      // An input that reached the model remains model input on recovery.
+      if (previouslyAttempted && prompt.startsWith('!')) prompt = 'Original message:\n' + prompt;
       if (key !== quotaReplay.key || (quotaReplay.session && o.state.session(key)[o.kind as 'codex' | 'claude' | 'pi'] !== quotaReplay.session)) {
         discardQuotaReplay(); return;
       }
     }
     if (background) {
-      if (this.active || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
+      if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
     } else if (!fromQueue) {
       if (!o.state.claim(JSON.stringify([o.botId, event.event_id]))) return;
       if (!feedback && !event.content?.[AGENT_TRIGGER] && !prompt.startsWith('!')) o.accepted?.(room, event);
+    }
+    const automatic = background || fromQueue || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE] === 'reaction';
+    if (automatic && !manualRetry && o.state.quotaExhausted(o.botId)) {
+      const key = o.linkedSession?.(room, event) ?? sessionKey(room, event);
+      if (!background && !quotaReplay) {
+        const session = o.state.session(key)[o.kind as 'codex' | 'claude' | 'pi'];
+        const inputs = batch.length ? batch : [event];
+        o.state.queueForQuota(o.botId, { key, session }, inputs.map(input => ({ room, event: input, feedback })));
+        for (const input of inputs) this.retained.add(input.event_id!);
+      }
+      admitted();
+      await this.checkQuota(key, sessionKey(room, event), event.sender);
+      return;
     }
     // Attachments never execute conversation controls. Manager avatar captions are allowed explicitly below.
     const publishCommand = !media && /^!publish(?:\s|$)/.test(prompt);
@@ -498,7 +541,7 @@ export class Bridge {
       const pendingStatus = pending.length ? '\n\n**Pending confirmations**\n\n' + pending.map(item => pendingLine(room, item)).join('\n\n') : '';
       const queued = current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '';
       await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}${pendingStatus}`
-        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nProvider quota exhausted. Waiting for a successful agent turn.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
+        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nProvider quota exhausted. A service check will run before queued events resume.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
       return;
     }
     // Reads the account's limits without a model request, so it is allowed while a task runs.
@@ -521,6 +564,7 @@ export class Bridge {
       const thread = relation?.rel_type === 'm.thread' ? relation.event_id ?? null : null;
       const removed = (o.linkedSession || o.recoverMessages) ? o.state.cancelQueued(o.botId, room, event.sender, thread) : 0;
       const saved = o.recoverMessages ? o.state.cancelMessages(o.botId, room, event.sender, thread) : 0;
+      if (this.quotaCheck?.key === key) this.quotaCheck.controller.abort();
       if (this.active?.key === key) {
         this.active.cancelled = true;
         this.active.controller.abort();
@@ -533,7 +577,7 @@ export class Bridge {
       await reply('This agent continues a pinned session across linked rooms. Reset is disabled; explicitly reconfigure its session link to replace that history.'); return;
     }
     const agentTurn = !!event.content?.[AGENT_TRIGGER];
-    if (this.active || (this.draining && !fromQueue) || (!fromQueue && o.linkedSession && o.state.queued(o.botId) > 0)) {
+    if (this.active || this.quotaCheck || (this.draining && !fromQueue) || (!fromQueue && o.linkedSession && o.state.queued(o.botId) > 0)) {
       if (agentTurn) {
         // Peer mentions are delivered as their own turn after the current one.
         if (o.state.enqueue(o.botId, { room, event, feedback })) void this.drainQueued().catch(o.report);
@@ -595,7 +639,7 @@ export class Bridge {
         + JSON.stringify(batch.map(e => ({ id: e.event_id, text: e.content?.body, type: e.content?.msgtype }))) : prompt;
       let next: Followup | undefined = { prompt: manualRetry
         ? 'The sender selected this message for recovery. Its previous turn did not finish successfully. It may have performed actions or sent replies already. Inspect the existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original message follows:\n\n' + initialPrompt
-        : quotaReplay ? 'Quota recovery: this input previously reached a provider limit. Check any actions or replies already made before continuing. Original input follows:\n\n' + initialPrompt
+        : previouslyAttempted ? 'Quota recovery: this input previously reached a provider limit. Check any actions or replies already made before continuing. Original input follows:\n\n' + initialPrompt
         : initialPrompt, event, attachments };
       while (next) {
         if (next.event !== event) {
@@ -791,7 +835,8 @@ export class Bridge {
               // Watches and timers own their original occurrence in BackgroundTasks.
               // Paid mentions, reactions and restart notices need their original envelope.
               const content = next.event.content;
-              const saveEnvelope = content?.[AGENT_TRIGGER] || content?.[NOTICE] === 'reaction' || content?.[NOTICE] === 'restart';
+              const saveEnvelope = content?.[AGENT_TRIGGER] || content?.[NOTICE] === 'reaction' || content?.[NOTICE] === 'restart' ||
+                (submitted && !content?.[NOTICE] && (!background || next.event !== event));
               const origin = o.recoverMessages && saveEnvelope ? { room, event: next.event, feedback } : undefined;
               quotaFailure = { scope: { key: backendKey, session }, origin, retryAt: error.retryAt };
               if (next.event === event) background?.completed?.(false, 'usageLimit');
@@ -884,7 +929,7 @@ export class Bridge {
       if (plainNotice || current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);
       const recovery = quotaFailure
-        ? ' Your saved input will resume after a successful agent request. Send !recover to inspect unfinished messages.'
+        ? ' Your input is saved. Riftjack will check quota automatically before resuming the queue. Send !recover to inspect unfinished messages.'
         : ' Your unfinished messages are saved. Send !recover here to choose one to retry. Check any actions already performed.';
       const summary = o.recoverMessages && !current.cancelled && current.inputIds.some(id => o.state.recoverable(o.botId).some(m => m.event.event_id === id))
         ? compactErrorMessage(error) + recovery

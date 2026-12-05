@@ -45,6 +45,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
     if (mode !== 'pi') throw new Error('Pi backend received the wrong bot kind.');
     signal.throwIfAborted();
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
+    if (hooks?.quotaCheck) config.sandbox = 'read-only';
     await checkPi(config, signal);
     const saved = state.session(key).pi;
     if (saved && !/^[a-zA-Z0-9._-]{1,128}$/.test(saved)) throw new PublicError('Invalid saved Pi session.');

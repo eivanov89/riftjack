@@ -56,11 +56,26 @@ export class State {
   recoverable(bot: string): Recoverable[] { return [...this.data.messages?.[bot] ?? []]; }
   quotaExhausted(bot: string): boolean { return this.data.quotaRetryAt?.[bot] !== undefined; }
   quotaRetryReady(bot: string, now = Date.now()): boolean { return (this.data.quotaRetryAt?.[bot] ?? 0) <= now; }
-  holdForQuota(bot: string, scope: QuotaScope, ids: string[], origin?: Pending, retryAt?: number) {
-    // A timestamp permits one outstanding input to try again. Only success clears the flag.
-    const now = Date.now();
-    const fallback = Math.max(this.data.quotaRetryAt?.[bot] ?? 0, now + 15 * 60_000);
+  private scheduleQuotaCheck(bot: string, retryAt?: number) {
+    const now = Date.now(), previous = this.data.quotaRetryAt?.[bot];
+    const fallback = previous && previous > now ? previous : now + 15 * 60_000;
     (this.data.quotaRetryAt ??= {})[bot] = retryAt && retryAt > now ? retryAt : fallback;
+  }
+  postponeQuotaCheck(bot: string, retryAt?: number) {
+    this.scheduleQuotaCheck(bot, retryAt);
+    this.save();
+  }
+  queueForQuota(bot: string, scope: QuotaScope, inputs: Pending[]) {
+    const messages = (this.data.messages ??= {})[bot] ??= [];
+    for (const input of inputs) {
+      const saved = messages.find(m => m.event.event_id === input.event.event_id);
+      if (saved) saved.quota = scope;
+      else messages.push({ ...input, attempted: false, quota: scope });
+    }
+    this.save();
+  }
+  holdForQuota(bot: string, scope: QuotaScope, ids: string[], origin?: Pending, retryAt?: number) {
+    this.scheduleQuotaCheck(bot, retryAt);
     const messages = (this.data.messages ??= {})[bot] ??= [];
     if (origin && !messages.some(m => m.event.event_id === origin.event.event_id)) {
       messages.push({ ...origin, attempted: true });
