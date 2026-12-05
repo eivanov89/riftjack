@@ -22,6 +22,7 @@ import { CodexCyberPolicyError, OwnerDiagnosticError, ProviderNotice, UsageLimit
 import { mediaInstructions, outboxDirectory, parseMediaReply, type IncomingAttachment } from './media.js';
 import { AppServer, RpcError, type AgentMessage, type CodexInput, type Turn } from './app-server.js';
 import { codexNetworkConfig } from './codex-network.js';
+import { codexQuotaNotice, type CodexRateLimits } from './codex-usage.js';
 import { codexInteraction } from './codex-interactions.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { installPlugin } from './plugins.js';
@@ -270,7 +271,13 @@ export function createCodexBackend(configuration: Config | (() => Config), state
             }
           }
           switch (info) {
-            case 'usageLimitExceeded': throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
+            case 'usageLimitExceeded': {
+              if (!hooks?.accountUsageInReply || sender !== config.owner) throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
+              // Use the same authenticated CLI. A failed metadata read must not hide the turn failure.
+              const limits = await server.request<CodexRateLimits>('account/rateLimits/read', {}, 2000).catch(() => undefined);
+              signal.throwIfAborted();
+              throw new UsageLimitError(codexQuotaNotice(limits));
+            }
             case 'cyberPolicy': throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
             case 'contextWindowExceeded': throw new ProviderNotice('The conversation exceeds the Codex context window. Start a shorter conversation or reduce the input.');
             case 'sessionBudgetExceeded': throw new ProviderNotice('Codex reached the budget for this session.');

@@ -66,7 +66,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       serviceTiers: [{id:'default'}], defaultServiceTier: 'default' });
     return respond(id, {data: [model(p.cursor ? 'second-model' : 'first-model')], nextCursor: p.cursor ? null : 'page2'});
   }
-  if (method === 'account/rateLimits/read') return respond(id, { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080, resetsAt: Date.now() / 1000 + 86400 } } });
+  if (method === 'account/rateLimits/read') {
+    const file = path.join(__dirname, 'quota.json');
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (data === 'unavailable') return send({ id, error: { code: -32603, message: 'private service detail' } });
+      return respond(id, data);
+    }
+    return respond(id, { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080, resetsAt: Date.now() / 1000 + 86400 } } });
+  }
   if (method === 'plugin/read') return respond(id, { plugin: {
     marketplaceName: 'openai-curated-remote', description: 'Test GitHub integration',
     apps: [{ name: 'GitHub' }], mcpServers: ['github'],
@@ -478,8 +486,32 @@ test('Codex recognizes an exhausted usage limit without copying private provider
   writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({
     codexErrorInfo: 'usageLimitExceeded', message: 'private detail',
   }));
-  await assert.rejects(f.backend('codex', '[fail]', 'quota', signal(), '@owner:test'),
-    e => e instanceof UsageLimitError && /usage limit/.test(e.message) && !e.message.includes('private detail'));
+  writeFileSync(join(f.dir, 'quota.json'), JSON.stringify({ rateLimits: { secondary: {
+    usedPercent: 100, windowDurationMins: 10080, resetsAt: 4102444800,
+  } } }));
+  const replies: string[] = [];
+  const bridge = new Bridge({
+    botId: '@bot:test', owner: '@owner:test', kind: 'codex', since: 0, timeoutMs: 5000, state: f.state,
+    isAuthorized: () => true, isPrivateRoom: async () => true, shared: room => room === '!shared:test', run: f.backend, recoverMessages: true,
+    reply: async (_room, _event, text) => { replies.push(text); }, report: () => {},
+    ownerDiagnostic: async () => { replies.push('diagnostic attachment'); return true; },
+  });
+  await bridge.handle('!dm:test', { event_id: '$quota', type: 'm.room.message', sender: '@owner:test', origin_server_ts: 2000,
+    content: { msgtype: 'm.text', body: '[fail]' } });
+  assert.equal(replies.filter(text => text.includes('Weekly limit resets at 2100-01-01 00:00 UTC') && text.includes('!recover')).length, 1);
+  assert.doesNotMatch(replies.join(' '), /diagnostic attachment|private detail/);
+  replies.length = 0;
+  await bridge.handle('!shared:test', { event_id: '$shared-quota', type: 'm.room.message', sender: '@owner:test', origin_server_ts: 2001,
+    content: { msgtype: 'm.text', body: '[fail]' } });
+  assert.match(replies.join(' '), /Codex has reached its usage limit/);
+  assert.doesNotMatch(replies.join(' '), /UTC|diagnostic attachment/);
+  writeFileSync(join(f.dir, 'quota.json'), JSON.stringify('unavailable'));
+  await assert.rejects(f.backend('codex', '[immediate-fail]', 'quota', signal(), '@owner:test', [], undefined, undefined, { accountUsageInReply: true }),
+    e => e instanceof UsageLimitError && /Reset time unavailable/.test(e.message) && !e.message.includes('private'));
+  await assert.rejects(f.backend('codex', '[fail]', 'guest-quota', signal(), '@guest:test'),
+    e => e instanceof UsageLimitError && !/resets at|!usage/.test(e.message));
+  assert.equal(f.calls().filter(c => c.method === 'account/rateLimits/read').length, 2);
+  assert.equal(f.calls().filter(c => c.method === 'turn/start').length, 4);
 });
 
 test('Codex reports context and temporary capacity failures directly', async t => {

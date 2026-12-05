@@ -4,16 +4,43 @@ import { PublicError } from './errors.js';
 import { formatUsageTable, USAGE_COLUMNS } from './usage-table.js';
 
 type Window = { usedPercent: number; windowDurationMins: number | null; resetsAt: number | null };
-type Limits = { limitId?: string | null; primary?: Window | null; secondary?: Window | null };
+type Limits = { limitId?: string | null; rateLimitReachedType?: string | null; primary?: Window | null; secondary?: Window | null };
 export type CodexRateLimits = {
   rateLimits?: Limits | null;
   rateLimitsByLimitId?: Record<string, Limits> | null;
   rateLimitResetCredits?: { availableCount: number } | null;
 };
 
-export function formatCodexUsage(result: CodexRateLimits, now = new Date(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
-  const limits = result.rateLimitsByLimitId?.codex
+function codexLimits(result: CodexRateLimits) {
+  return result.rateLimitsByLimitId?.codex
     ?? (!result.rateLimits?.limitId || result.rateLimits.limitId === 'codex' ? result.rateLimits : undefined);
+}
+
+// A snapshot describes individual windows. A reset time does not guarantee that all
+// account limits will clear, particularly when both windows have been exhausted.
+export function codexQuotaNotice(result?: CodexRateLimits | null, now = Date.now()): string {
+  const reason = 'Codex has reached its usage limit.';
+  const limits = result && codexLimits(result);
+  switch (limits?.rateLimitReachedType) {
+    case 'workspace_owner_credits_depleted': return 'Codex reports that the workspace owner’s credits are exhausted. Check the workspace billing settings.';
+    case 'workspace_member_credits_depleted': return 'The Codex workspace member has run out of credits. Ask the workspace owner to check the member’s credit allocation.';
+    case 'workspace_owner_usage_limit_reached': return 'Codex reports a workspace owner usage limit. Check the workspace usage settings.';
+    case 'workspace_member_usage_limit_reached': return 'Codex reports a workspace member usage limit. Ask the workspace owner to check the member’s limit.';
+  }
+  const windows = [limits?.primary, limits?.secondary];
+  const resets: string[] = [];
+  for (const [minutes, label] of [[300, '5-hour'], [10080, 'Weekly']] as const) {
+    const window = windows.find(w => w?.windowDurationMins === minutes && w.usedPercent === 100);
+    const timestamp = window?.resetsAt;
+    if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp >= 1e10 || timestamp * 1000 <= now) continue;
+    const utc = new Date(timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ').replace(/:00$/, '');
+    resets.push(`${label} limit resets at ${utc} UTC.`);
+  }
+  return [reason, ...(resets.length ? resets : ['Reset time unavailable. Check !usage later.'])].join(' ');
+}
+
+export function formatCodexUsage(result: CodexRateLimits, now = new Date(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone): string {
+  const limits = codexLimits(result);
   // Weekly limits may appear in either slot. Other model/product buckets are not Codex quota.
   const week = [limits?.primary, limits?.secondary].find(window => window?.windowDurationMins === 10080
     && Number.isFinite(window.usedPercent) && window.usedPercent >= 0);
