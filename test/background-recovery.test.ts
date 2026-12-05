@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
-import { CodexCyberPolicyError } from '../src/errors.js';
+import { CodexCyberPolicyError, UsageLimitError } from '../src/errors.js';
 import { State } from '../src/state.js';
 import { RunJournal } from '../src/run-journal.js';
 
@@ -275,6 +275,51 @@ test('Astra skips only the stopped fragment and resumes the same pass across res
   assert.equal(done.due, null);
   assert.equal(done.review.processed, 3);
   assert.deepEqual(done.review.notes, live.review.notes);
+});
+
+test('Astra retries the quota-interrupted unit on restart and finishes the remaining series', async t => {
+  const f = setup(t, 'claude', new UsageLimitError('Claude has reached its weekly limit.'));
+  f.queue.action({ action: 'astra_review', label: 'Check formatting', units: [{ file: 'first.ts' }, { file: 'second.ts' }] },
+    target, new AbortController().signal);
+  const due = f.saved().expires;
+  await f.queue.pump(f.options, due);
+  const original = f.saved().delivery;
+  const reopened = new BackgroundTasks(f.file, f.root);
+  await reopened.pump(f.options, due + 10000);
+  assert.equal(f.saved().delivery.id, original.id);
+  assert.equal(f.saved().delivery.attempts, 2);
+  assert.equal(f.saved().state, 'interrupted');
+  assert.equal(f.saved().timer.review.cursor, 0);
+  assert.deepEqual(f.saved().timer.review.skipped, []);
+  f.succeed();
+  await reopened.pump(f.options, due + 20000);
+  assert.equal(f.prompts.length, 2, 'ticks alone do not retry a quota failure');
+  const resumed = new BackgroundTasks(f.file, f.root);
+  await resumed.pump(f.options, due + 20000);
+  assert.match(f.prompts[2], /first\.ts/);
+  assert.equal(f.saved().timer.review.cursor, 1);
+  await resumed.pump(f.options, f.saved().expires);
+  assert.match(f.prompts[3], /second\.ts/);
+  assert.equal(f.saved().state, 'delivered');
+  await resumed.pump(f.options, due + 30000);
+  assert.equal(f.prompts.length, 4);
+});
+
+test('Astra clears a prior quota outcome before readmitting the unit', async t => {
+  const f = setup(t, 'claude', new UsageLimitError('Quota exhausted'));
+  f.queue.action({ action: 'astra_review', label: 'Check formatting', units: [{ file: 'first.ts' }] }, target, new AbortController().signal);
+  await f.queue.pump(f.options, f.saved().expires);
+  const resumed = new BackgroundTasks(f.file, f.root);
+  const crashSnapshot = join(f.root, 'admitted.json');
+  await resumed.pump({ ...f.options, deliver: async (_target, _message, admit) => {
+    admit();
+    writeFileSync(crashSnapshot, readFileSync(f.file));
+    return false;
+  } });
+  const restarted = new BackgroundTasks(crashSnapshot, f.root);
+  await restarted.pump(f.options, f.saved().expires);
+  assert.equal(JSON.parse(readFileSync(crashSnapshot, 'utf8')).watches[0].state, 'interrupted');
+  assert.equal(f.prompts.length, 1);
 });
 
 test('Astra closes on a final policy stop and never advances on a lookalike error', async t => {

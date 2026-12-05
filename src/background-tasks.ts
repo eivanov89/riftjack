@@ -13,7 +13,7 @@ export type BackgroundTarget = { room: string; sender: string; thread?: string; 
 // either resumes the agent with its message or posts the message to the room.
 type Watch = BackgroundTarget & { id: string; label: string; file: string; field: string; terminal: string[];
   workspace: string; expires: number; state: 'waiting' | 'dispatching' | 'delivered' | 'cancelled' | 'interrupted'; result?: string;
-  delivery?: { id: string; body: string; notice: 'timer' | 'background'; time: number; attempts: number };
+  delivery?: { id: string; body: string; notice: 'timer' | 'background'; time: number; attempts: number; quotaExhausted?: true };
   notification?: { group: string; progress: boolean };
   last_error?: string;
   last_error_at?: string;
@@ -82,6 +82,7 @@ export class BackgroundTasks {
       (w.delivery !== undefined && (!record(w.delivery) || !short(w.delivery.id, 1024) ||
         typeof w.delivery.body !== 'string' || w.delivery.body.length > 16_384 || !['timer', 'background'].includes(w.delivery.notice as string) ||
         !Number.isFinite(w.delivery.time) || !Number.isSafeInteger(w.delivery.attempts) || (w.delivery.attempts as number) < 0 ||
+        (w.delivery.quotaExhausted !== undefined && w.delivery.quotaExhausted !== true) ||
         (record(w.timer) && w.timer.deliver === 'room'))) ||
       (w.pid !== undefined && (w.timer !== undefined || !validPid(w.pid))) ||
       (w.stale !== undefined && (w.timer !== undefined || !record(w.stale) || !Number.isInteger(w.stale.minutes) || (w.stale.minutes as number) < 1 || (w.stale.minutes as number) > MAX_STALE_MINUTES || !Number.isFinite(w.stale.updated))) ||
@@ -97,7 +98,7 @@ export class BackgroundTasks {
       if (watch.delivery && (watch.state === 'dispatching' || watch.state === 'interrupted')) {
         // An admitted review unit with an unknown outcome might already have
         // been stopped by policy before its completion checkpoint reached disk.
-        watch.state = watch.timer?.review ? 'interrupted' : 'waiting';
+        watch.state = watch.timer?.review && !watch.delivery.quotaExhausted ? 'interrupted' : 'waiting';
         if (watch.timer?.lastRun) watch.timer.lastRun.state = 'interrupted';
       } else if (watch.state === 'dispatching') {
         if (watch.timer?.lastRun) watch.timer.lastRun.state = 'interrupted';
@@ -510,6 +511,14 @@ export class BackgroundTasks {
       if (watch.delivery?.id !== snapshot.id || watch.state === 'cancelled') return;
       const review = watch.timer?.review;
       if (failure && !review) return;
+      if (failure === 'usageLimit') {
+        // Preserve this occurrence and cursor. Recovery runs only after restart.
+        watch.delivery.quotaExhausted = true;
+        watch.state = 'interrupted';
+        if (watch.timer?.lastRun) watch.timer.lastRun.state = 'interrupted';
+        this.saveCompletion();
+        return;
+      }
       if (review && !cancelled) {
         if (failure) review.skipped.push(review.cursor);
         review.cursor++;
@@ -527,6 +536,7 @@ export class BackgroundTasks {
         this.admit(watch, () => {
           onAdmit?.();
           watch.delivery = { ...snapshot, attempts: snapshot.attempts + 1 };
+          delete watch.delivery.quotaExhausted; // A new attempt has an unknown outcome until it finishes.
           watch.state = 'dispatching';
           if (watch.timer?.lastRun) watch.timer.lastRun.state = 'dispatching';
         });

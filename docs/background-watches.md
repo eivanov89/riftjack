@@ -125,6 +125,9 @@ file, supplied lines and reason. The next tick delivers the next independent
 unit of the same pass in the same agent session. Its assignment contains only
 the current location. The saved notes remain available in the timer record. The final unit ends
 the series, including when it was skipped. Inspect notes with `list` during the
-pass or `history` while the finished registration is retained. A different
-failure or an uncertain in-flight outcome at restart leaves the series
-interrupted for inspection.
+pass or `history` while the finished registration is retained.
+
+If the provider reports an exhausted quota, the series pauses at its current unit.
+Restart the connector after quota is available to retry that unit. When it
+finishes, the timer continues with the next unit. Other failures and older
+interruptions with no recorded cause still require inspection.

@@ -13,7 +13,7 @@ import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from '
 import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, ProviderNotice, compactErrorMessage, errorMessage } from './errors.js';
+import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
 import type { RestartScope } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
@@ -32,7 +32,7 @@ import { splitToolConversation, type ToolConversation, type ToolContext } from '
 // timer or reaction feedback), so it is not presented as the human's words.
 export const AGENT_TRIGGER = 'riftjack.trigger', SERVICE = 'riftjack.service', REPLY = 'riftjack.reply', GRANT = 'riftjack.grant',
   NOTICE = 'riftjack.notice';
-export type BackgroundCompletion = (cancelled?: boolean, failure?: 'cyberPolicy') => void;
+export type BackgroundCompletion = (cancelled?: boolean, failure?: 'cyberPolicy' | 'usageLimit') => void;
 export type Notice = 'background' | 'timer' | 'reaction' | 'restart' | 'shared-backlog';
 export const RESTART_PROMPT = 'Riftjack restarted. Check current work and background tasks; continue if there is work to do.';
 export type MatrixEvent = {
@@ -748,8 +748,9 @@ export class Bridge {
         let result: string | BackendReply;
         try { result = await task; if (verb !== 'publish' && !next.prompt.startsWith('!')) o.promptDelivered?.(); }
         catch (error) {
-          if (next.event === event && error instanceof CodexCyberPolicyError && !controller.signal.aborted && o.isAuthorized(current.sender)) {
-            background?.completed?.(false, 'cyberPolicy');
+          if (next.event === event && !controller.signal.aborted && o.isAuthorized(current.sender)) {
+            if (error instanceof UsageLimitError) background?.completed?.(false, 'usageLimit');
+            else if (error instanceof CodexCyberPolicyError) background?.completed?.(false, 'cyberPolicy');
           }
           throw error;
         }
