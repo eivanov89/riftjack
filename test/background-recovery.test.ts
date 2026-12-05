@@ -19,7 +19,7 @@ function setup(t: { after(fn: () => void): void }, kind: 'codex' | 'claude' = 'c
   state.update(target.key, { [kind]: target.session });
   const queue = new BackgroundTasks(file, root), prompts: string[] = [], replies: string[] = [];
   let fail = true;
-  const bridge = new Bridge({ botId: '@bot:test', kind, since: 0, timeoutMs: 10_000, state,
+  const bridge = new Bridge({ botId: '@bot:test', kind, since: 0, timeoutMs: 10_000, state, recoverMessages: true,
     isAuthorized: () => true, isPrivateRoom: async () => true, report: () => {},
     reply: async (_r, _e, text) => { replies.push(text); },
     run: async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => { hooks?.submittingInput?.(); prompts.push(prompt); if (fail) throw failure; return 'NO_REPLY'; },

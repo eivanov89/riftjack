@@ -309,13 +309,11 @@ for (const probe of ['human', 'service'] as const) test(`a successful ${probe} t
   else await f.bridge.handle('!home:test', event('Ready?', '$probe'));
   await new Promise(resolve => setImmediate(resolve));
   await f.bridge.drainQueued();
-  assert.deepEqual(deliveries, [...(probe === 'human' ? ['!home:test/$probe'] : []), '!home:test/$human', '!team:test/$peer']);
+  assert.deepEqual(deliveries, ['!home:test/$human', '!team:test/$peer', ...(probe === 'human' ? ['!home:test/$probe'] : [])]);
   assert.equal(new State(f.file).quotaExhausted(bot), false);
   assert.deepEqual(f.state.recoverable(bot).map(m => m.event.event_id), ['$unknown']);
-  if (probe === 'service') {
-    assert.match(turns[2], /service notice/);
-    assert.doesNotMatch(turns[2], /Human question|Peer question/);
-  }
+  assert.match(turns[2], /service notice/);
+  assert.doesNotMatch(turns[2], /Human question|Peer question|Ready\?/);
   assert.match(turns[3], /Quota recovery.*Human question/s);
   assert.match(turns[4], /Peer question/);
 });
@@ -358,6 +356,74 @@ test('a later refusal without metadata preserves the known reset time', async t 
   assert.equal(restored.recoverable(bot).length, 2);
 });
 
+test('new human messages share one early quota check and receive the result in their own conversations', async t => {
+  const bot = '@bot:test', started = gate(), finish = gate();
+  const calls: string[] = [], replies: { id?: string; room: string; text: string }[] = [];
+  let exhausted = true;
+  const f = fixture(t, 'claude', async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    hooks?.submittingInput?.();
+    calls.push(prompt);
+    if (!hooks?.quotaCheck) return 'Answer to ' + prompt;
+    if (exhausted) {
+      started.release();
+      await finish.promise;
+      throw new UsageLimitError('Private provider detail');
+    }
+    return 'OK';
+  }, true, { recoverMessages: true, reply: async (room, e, text) => { replies.push({ room, id: e.event_id, text }); } });
+  const deadline = Date.now() + 3600_000;
+  f.state.postponeQuotaCheck(bot, deadline);
+  const first = event('First question', '$first');
+  const pending = f.bridge.handle('!home:test', first);
+  await started.promise;
+  assert.deepEqual(new State(f.file).recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$first', false]]);
+  await f.bridge.handle('!home:test', first);
+  await f.bridge.handle('!team:test', event('Second question', '$second'));
+  assert.equal(calls.length, 1);
+  assert.equal(replies.length, 0);
+  finish.release();
+  await pending;
+  await f.bridge.drainQueued();
+  assert.deepEqual(replies.map(r => [r.room, r.id]), [['!home:test', '$first'], ['!team:test', '$second']]);
+  assert.ok(replies.every(r => /quota.*exhausted.*queued.*retry automatically/i.test(r.text)));
+  assert.ok(replies.every(r => !r.text.includes('Private provider detail')));
+  assert.equal(f.state.quotaRetryReady(bot, deadline - 1), false);
+  exhausted = false;
+  await f.bridge.handle('!home:test', event('Third question', '$third'));
+  assert.equal(calls.length, 5);
+  assert.ok(calls.slice(0, 2).every(call => /service notice/.test(call) && !call.includes('question')));
+  assert.deepEqual(replies.slice(2).map(r => [r.id, r.text]), [
+    ['$first', 'Answer to First question'], ['$second', 'Answer to Second question'], ['$third', 'Answer to Third question'],
+  ]);
+  assert.deepEqual(f.state.recoverable(bot), []);
+});
+
+test('a human check requested while the previous turn is finishing runs as soon as the bot is free', async t => {
+  const replying = gate(), finish = gate(), answered = gate();
+  const turns: string[] = [];
+  const bot = '@bot:test', room = '!home:test';
+  const f = fixture(t, 'claude', async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    hooks?.submittingInput?.();
+    turns.push(hooks?.quotaCheck ? 'check' : prompt);
+    if (turns.length === 1) throw new UsageLimitError('Quota exhausted', Date.now() + 3600_000);
+    return 'Answer';
+  }, true, { recoverMessages: true, reply: async (_room, e, text) => {
+    if (e.event_id === '$first' && text.includes('saved')) { replying.release(); await finish.promise; }
+    if (e.event_id === '$second' && text === 'Answer') answered.release();
+  } });
+  const first = f.bridge.handle(room, event('First', '$first'));
+  await replying.promise;
+  await f.bridge.handle(room, event('Second', '$second'));
+  assert.deepEqual(turns, ['First']);
+  assert.equal(new State(f.file).nextQuotaMessage(bot)?.event.event_id, '$second');
+  finish.release();
+  await first;
+  await answered.promise;
+  assert.equal(turns[1], 'check');
+  assert.match(turns[2], /Quota recovery.*First/s);
+  assert.equal(turns[3], 'Second');
+});
+
 test('quota recovery honors a replaced session and a cancelled message', async t => {
   let exhausted = true;
   const turns: string[] = [];
@@ -375,7 +441,7 @@ test('quota recovery honors a replaced session and a cancelled message', async t
   exhausted = false;
   await f.bridge.handle('!other:test', event('Ready?', '$probe'));
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(turns, ['Original', 'Cancelled', 'Ready?']);
+  assert.deepEqual(turns.map(text => text.includes('service notice') ? 'check' : text), ['Original', 'check', 'check', 'Ready?']);
   assert.deepEqual(f.state.recoverable('@bot:test'), []);
 });
 

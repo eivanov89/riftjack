@@ -7,7 +7,7 @@ import { AGENT_TRIGGER, NOTICE, type MatrixEvent } from './bridge.js';
 export type Session = { codex?: string; codexInstructionsHash?: string; pi?: string; piReport?: EngineReport; claude?: string; grok?: string; codexReport?: EngineReport; claudeReport?: EngineReport; codexCheckpoint?: CheckpointState; claudeCheckpoint?: CheckpointState };
 export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
 export type QuotaScope = { key: string; session?: string };
-type Recoverable = Pending & { attempted: boolean; quota?: QuotaScope };
+type Recoverable = Pending & { attempted: boolean; quota?: QuotaScope; requestedQuotaCheck?: true };
 type TurnReactionState = { room: string; eventId: string };
 type Data = { quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
 
@@ -65,12 +65,16 @@ export class State {
     this.scheduleQuotaCheck(bot, retryAt);
     this.save();
   }
-  queueForQuota(bot: string, scope: QuotaScope, inputs: Pending[]) {
+  queueForQuota(bot: string, scope: QuotaScope, inputs: Pending[], requestCheck = false) {
     const messages = (this.data.messages ??= {})[bot] ??= [];
     for (const input of inputs) {
-      const saved = messages.find(m => m.event.event_id === input.event.event_id);
-      if (saved) saved.quota = scope;
-      else messages.push({ ...input, attempted: false, quota: scope });
+      let saved = messages.find(m => m.event.event_id === input.event.event_id);
+      if (!saved) {
+        saved = { ...input, attempted: false };
+        messages.push(saved);
+      }
+      saved.quota = scope;
+      if (requestCheck) saved.requestedQuotaCheck = true;
     }
     this.save();
   }
@@ -90,13 +94,22 @@ export class State {
     delete this.data.quotaRetryAt![bot];
     this.save();
   }
+  finishRequestedChecks(bot: string): Pending[] {
+    const waiting = this.data.messages?.[bot]?.filter(message => message.requestedQuotaCheck) ?? [];
+    for (const message of waiting) delete message.requestedQuotaCheck;
+    if (waiting.length) this.save();
+    return waiting;
+  }
   nextQuotaMessage(bot: string) {
-    if (this.quotaRetryReady(bot)) return this.data.messages?.[bot]?.find(message => message.quota);
+    const messages = this.data.messages?.[bot];
+    if (this.quotaRetryReady(bot)) return messages?.find(message => message.quota);
+    return messages?.find(message => message.quota && message.requestedQuotaCheck);
   }
   setAttempted(bot: string, ids: string[], attempted: boolean) {
     for (const message of this.data.messages?.[bot] ?? []) if (ids.includes(message.event.event_id!)) {
       message.attempted = attempted;
       delete message.quota;
+      delete message.requestedQuotaCheck;
     }
     this.save();
   }

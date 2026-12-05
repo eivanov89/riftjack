@@ -270,9 +270,13 @@ When a provider reports exhausted quota, Riftjack saves that bot’s unfinished
 inputs. Timer occurrences, watch results, paid peer mentions and other agent
 notifications wait in their existing queues. At the reported reset time the
 running connector sends one short service message to the agent to check quota.
-The check carries no queued event and sends no Matrix reply. If it succeeds,
+A new human message is saved first and starts an immediate service check, even
+before the reset time. Messages arriving during a check share that check. The
+service message contains no queued input, and its answer stays out of chat.
+If the provider still reports exhausted quota, Riftjack replies to each new
+human message that it is queued and will be retried automatically. If the check succeeds,
 the connector resumes delivery, one turn at a time, in the original rooms and
-threads. A new human message that succeeds earlier can also release the queue.
+threads. The sender receives the normal answer to their original message.
 After another quota refusal, the connector keeps the events and waits for the
 next reported reset. With no known reset time it waits 15 minutes. A recurring
 timer retains one outstanding occurrence and skips elapsed slots.

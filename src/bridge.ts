@@ -279,20 +279,36 @@ export class Bridge {
   private async checkQuota(key: string, roomKey: string, sender: string) {
     const o = this.options;
     if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() ||
-        !o.state.quotaRetryReady(o.botId) || !o.isAuthorized(sender)) return;
+        (!o.state.quotaRetryReady(o.botId) && !o.state.nextQuotaMessage(o.botId)) || !o.isAuthorized(sender)) return;
     const controller = new AbortController();
     o.state.postponeQuotaCheck(o.botId);
     this.quotaCheck = { controller, key: roomKey, sender };
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(o.timeoutMs)]);
-    let submitted = false;
+    let submitted = false, refused = false;
     try {
       await o.run(o.kind, 'Riftjack service notice: agent work was paused because the provider quota was exhausted. This message checks whether quota is available again. Reply only with OK. Do not use tools or resume work during this check.',
         key, signal, sender, [], undefined, undefined, { quotaCheck: true, submittingInput: () => { submitted = true; } });
       if (submitted && !signal.aborted && o.isAuthorized(sender)) o.state.clearQuota(o.botId);
     } catch (error) {
-      if (error instanceof UsageLimitError && !signal.aborted) o.state.postponeQuotaCheck(o.botId, error.retryAt);
-      else if (!controller.signal.aborted) withoutOwnerDiagnostics(() => o.report(error));
+      if (error instanceof UsageLimitError && !signal.aborted) {
+        refused = true;
+        o.state.postponeQuotaCheck(o.botId, error.retryAt);
+      } else if (!controller.signal.aborted) withoutOwnerDiagnostics(() => o.report(error));
     } finally { this.quotaCheck = undefined; }
+    if (!controller.signal.aborted && o.state.quotaExhausted(o.botId)) await this.notifyQuotaWaiters(refused);
+  }
+
+  private async notifyQuotaWaiters(refused: boolean) {
+    const o = this.options;
+    const status = refused ? 'The provider quota is still exhausted.' : 'Riftjack could not verify that quota is available.';
+    for (const { room, event } of o.state.finishRequestedChecks(o.botId)) {
+      try {
+        if (!event.sender || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender) ||
+            this.stopped || o.isStopping?.() || !o.state.quotaExhausted(o.botId) ||
+            !o.state.recoverable(o.botId).some(m => m.quota && m.event.event_id === event.event_id)) continue;
+        await this.reply(room, event, status + ' Your message is queued. Riftjack will retry automatically. You do not need to resend it.');
+      } catch (error) { o.report(error); }
+    }
   }
 
   async drainQueued(): Promise<void> {
@@ -577,6 +593,15 @@ export class Bridge {
       await reply('This agent continues a pinned session across linked rooms. Reset is disabled; explicitly reconfigure its session link to replace that history.'); return;
     }
     const agentTurn = !!event.content?.[AGENT_TRIGGER];
+    if (o.recoverMessages && !automatic && !event.content?.[NOTICE] && !event.content?.[SERVICE] &&
+        verb === o.kind && (media || !prompt.startsWith('!')) && o.state.quotaExhausted(o.botId)) {
+      const session = o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'];
+      o.state.queueForQuota(o.botId, { key: backendKey, session }, [{ room, event, feedback }], true);
+      this.retained.add(event.event_id);
+      await this.checkQuota(backendKey, key, event.sender);
+      await this.drainQueued();
+      return;
+    }
     if (this.active || this.quotaCheck || (this.draining && !fromQueue) || (!fromQueue && o.linkedSession && o.state.queued(o.botId) > 0)) {
       if (agentTurn) {
         // Peer mentions are delivered as their own turn after the current one.
@@ -918,7 +943,9 @@ export class Bridge {
       current.markReady();
       while (current.buffered) await current.steering;
       if (quotaFailure && !controller.signal.aborted && o.isAuthorized(current.sender)) {
+        const newlyExhausted = !o.state.quotaExhausted(o.botId);
         o.state.holdForQuota(o.botId, quotaFailure.scope, current.inputIds, quotaFailure.origin, quotaFailure.retryAt);
+        if (newlyExhausted) await this.notifyQuotaWaiters(true);
       }
       // The backend explicitly declined these updates. Deliver them as fresh
       // turns even if their predecessor failed, without rerunning that input.
