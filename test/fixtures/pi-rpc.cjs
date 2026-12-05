@@ -22,7 +22,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   if (scenario === 'approval') { send({type:'extension_ui_request',method:'confirm',id:'approval',title:'Allow write?',message:'fixture'}); return; }
   if (scenario === 'partial' || scenario === 'empty-final') message('Intermediate text with routing instructions.');
-  if (scenario === 'error') message('Partial output', 'error');
+  if (scenario === 'recovered') message('Partial output', 'error');
+  if (scenario === 'error' || scenario === 'aborted') message('Partial output', scenario);
   else message(scenario === 'partial' ? 'NO_REPLY' : scenario === 'empty-final' ? '' : 'Finished.');
   send({type:'agent_settled'});
  }

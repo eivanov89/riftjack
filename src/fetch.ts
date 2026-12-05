@@ -191,7 +191,19 @@ async function saveBody(config: FetchConfig, workspace: string, name: string, bo
     child.once('close', code => resolve(exitCode = code));
     child.once('error', () => resolve(exitCode = null));
   });
-  const failure = () => new Error(stderr.trim().split('\n').pop() || 'the save helper failed');
+  const failure = () => {
+    const cause = new Error(stderr.trim().split('\n').pop() || 'the save helper failed');
+    switch (stderr.split('\n', 1)[0]) {
+      case 'save_errno=ENOSPC': return new PublicError('Saving the response failed because the workspace disk is full.', { cause });
+      case 'save_errno=EDQUOT': return new PublicError('Saving the response failed because the workspace disk quota is full.', { cause });
+      case 'save_errno=EACCES':
+      case 'save_errno=EPERM':
+      case 'save_errno=EROFS': return new PublicError('Saving the response failed. Check write access to the workspace and its .fetch directory.', { cause });
+      case 'save_errno=ENOTDIR':
+      case 'save_errno=ELOOP': return new PublicError('Saving the response failed. The workspace and .fetch paths must consist of directories without symlinks.', { cause });
+      default: return cause;
+    }
+  };
   let bytes = 0, truncated = false, committed = false;
   try {
     if (!(await abortable(helperOutput(child, exited, 'ready\n'), deadline)).includes('ready\n')) throw failure();
@@ -265,6 +277,7 @@ export function fetchAction(config: FetchConfig, workspace: string, transport: T
       saved = await saveBody(config, workspace, name, response.body, deadline);
     } catch (cause) {
       if (signal.aborted) throw cause;
+      if (cause instanceof PublicError && !deadline.aborted) throw cause;
       throw new PublicError(`Saving the response failed: ${deadline.aborted ? 'timed out' : safeErrorSummary(cause)}.`, { cause });
     } finally {
       // Runs for every failure, including a refused open, so the connection never lingers.

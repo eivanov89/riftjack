@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, readFileSync, rmSy
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createBackend, routeBackends } from '../src/backends.js';
-import { UsageLimitError } from '../src/errors.js';
+import { ProviderNotice, UsageLimitError } from '../src/errors.js';
 import { checkClaude, claudeApprovals, claudeArguments, claudeUsage } from '../src/claude-backend.js';
 import type { Interact, Interaction } from '../src/interactions.js';
 import { loadConfig } from '../src/config.js';
@@ -42,6 +42,8 @@ if (args[0] === 'auth') {
   console.log(${JSON.stringify(options.malformed ? 'not json' : JSON.stringify({ loggedIn: options.auth !== 'none', authMethod: options.auth || 'claude.ai', apiProvider: 'firstParty' }))}); process.exit(${options.authExit ?? (options.auth === 'none' ? 1 : 0)});
 }
 if (args[0] === '-p' && args[1] === '/usage') {
+  const failure = path.join(__dirname, 'provider-event.json');
+  if (fs.existsSync(failure)) { console.log(fs.readFileSync(failure, 'utf8')); process.exit(1); }
   console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'usage-session' }));
   console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Current session: 13% used · resets 7:50pm\\n', total_cost_usd: 0 }));
   process.exit(0);
@@ -164,8 +166,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (prompt.includes('[wait]')) { record({ waiting: true }); setInterval(() => {}, 1000); return; }
   if (prompt.includes('[approval]')) { output({ type: 'control_request', request: { subtype: 'can_use_tool' } }); setInterval(() => {}, 1000); return; }
   const synthetic = (text, extra = {}) => output({ type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text }] }, session_id: 'claude-session-1', ...extra });
-  if (prompt.includes('[quota-stream]')) {
-    const message = JSON.parse(fs.readFileSync(path.join(__dirname, 'quota-event.json'), 'utf8'));
+  if (prompt.includes('[provider-event]')) {
+    const message = JSON.parse(fs.readFileSync(path.join(__dirname, 'provider-event.json'), 'utf8'));
     output(message);
     finish('Parent response'); return;
   }
@@ -788,8 +790,8 @@ test('Claude distinguishes plan quota failures from model text, child errors and
   const event = { type: 'assistant', error: 'rate_limit', session_id: 'claude-session-1',
     message: { model: '<synthetic>', content: [{ type: 'text', text }] } };
   const run = (value: object) => {
-    writeFileSync(join(f.dir, 'quota-event.json'), JSON.stringify(value));
-    return f.backend('claude', '[quota-stream]', 'service', signal(), '@owner:test');
+    writeFileSync(join(f.dir, 'provider-event.json'), JSON.stringify(value));
+    return f.backend('claude', '[provider-event]', 'service', signal(), '@owner:test');
   };
   await assert.rejects(run(event), e => e instanceof UsageLimitError && /weekly limit.*10pm \(America\/Chicago\)/.test(e.message));
   await assert.rejects(run({ ...event, api_error: 'usage_limit_reached',
@@ -798,7 +800,17 @@ test('Claude distinguishes plan quota failures from model text, child errors and
   await assert.rejects(run({ type: 'result', is_error: true, subtype: 'success', api_error: 'usage_limit_reached', result: 'private detail' }),
     e => e instanceof UsageLimitError && !e.message.includes('private detail'));
   await assert.rejects(run({ ...event, message: { ...event.message, content: [{ type: 'text', text: 'Too many requests' }] } }),
-    e => e instanceof Error && !(e instanceof UsageLimitError) && /service error/.test(e.message));
+    e => e instanceof ProviderNotice && !(e instanceof UsageLimitError) && /rate of requests/.test(e.message));
+  for (const [value, explanation] of [
+    [{ ...event, api_error: 'pdf_password_protected' }, /unlocked copy/],
+    [{ ...event, error: 'model_not_found' }, /model is unavailable/],
+    [{ type: 'result', is_error: true, subtype: 'error_max_budget_usd', result: 'private detail' }, /spending limit/],
+  ] as const) {
+    await assert.rejects(run(value), e => e instanceof ProviderNotice && explanation.test(e.message) && !/private detail|diagnostic ID/.test(e.message));
+  }
+  assert.equal(await run({ type: 'result', parent_tool_use_id: 'child', subtype: 'error_max_budget_usd' }), 'Parent response');
+  writeFileSync(join(f.dir, 'provider-event.json'), JSON.stringify({ type: 'result', is_error: true, error: 'overloaded' }));
+  await assert.rejects(claudeUsage(f.config, signal()), e => e instanceof ProviderNotice && /temporarily overloaded/.test(e.message));
   assert.equal(await run({ ...event, parent_tool_use_id: 'child' }), 'Parent response');
   assert.equal(await run({ type: 'assistant', message: { ...event.message, model: 'real-model' } }), 'Parent response');
 });

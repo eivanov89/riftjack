@@ -11,7 +11,7 @@ import { RestartController, RESTART_EXIT_CODE } from '../src/restart.js';
 import { Accounts, provision } from '../src/accounts.js';
 import { parseProfileRequest, resolveProfileTarget } from '../src/bot-profile.js';
 import { loadConfig } from '../src/config.js';
-import { errorMessage, OwnerDiagnosticError, PublicError, UsageLimitError } from '../src/errors.js';
+import { errorMessage, OwnerDiagnosticError, ProviderNotice, PublicError, UsageLimitError } from '../src/errors.js';
 
 function event(body = 'hello', id = '$1'): MatrixEvent {
   return { event_id: id, sender: '@owner:test', type: 'm.room.message', origin_server_ts: 2000, content: { body, msgtype: 'm.text' } };
@@ -263,18 +263,20 @@ test('journal write failure prevents invoking the backend', async t => {
   assert.equal(journal.summary(sessionKey('!dm:test', event())), '');
 });
 
-test('quota exhaustion sends one plain notice and keeps the input available for recovery', async t => {
-  const error = new UsageLimitError('Claude has reached its weekly limit.');
-  let reports = 0;
-  const f = fixture(t, 'claude', async () => { throw error; }, true, { recoverMessages: true,
-    ownerDiagnostic: async () => { reports++; return true; } });
-  await f.bridge.handle('!dm:test', event());
-  assert.equal(reports, 0);
-  assert.equal(f.replies.length, 1);
-  assert.match(f.replies[0], /weekly limit.*!recover/);
-  assert.deepEqual(f.errors, [error]);
-  assert.equal(f.state.recoverable('@bot:test')[0].event.event_id, '$1');
-});
+for (const error of [new UsageLimitError('Claude has reached its weekly limit.'), new ProviderNotice('The PDF is password-protected.')]) {
+  test('one recoverable chat notice for ' + error.message, async t => {
+    let reports = 0;
+    const f = fixture(t, 'claude', async () => { throw error; }, true, { recoverMessages: true,
+      ownerDiagnostic: async () => { reports++; return true; } });
+    await f.bridge.handle('!dm:test', event());
+    assert.equal(reports, 0);
+    assert.equal(f.replies.length, 1);
+    assert.ok(f.replies[0].startsWith(error.message));
+    assert.match(f.replies[0], /!recover/);
+    assert.deepEqual(f.errors, [error]);
+    assert.equal(f.state.recoverable('@bot:test')[0].event.event_id, '$1');
+  });
+}
 
 test('task diagnostics use a separate owner route and never replace the public failure', async t => {
   const error = new OwnerDiagnosticError('Public failure', 'owner-only details');

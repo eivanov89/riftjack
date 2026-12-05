@@ -143,13 +143,13 @@ test('Python must be outside the workspace, and a refused save still closes the 
   const action = fetchAction(config, workspace, transport);
   // .fetch swapped for a symlink to a directory outside the workspace.
   symlinkSync(outside, join(workspace, '.fetch'));
-  await assert.rejects(action({ url: `${API}pulls/1` }, signal), /Saving the response failed/);
+  await assert.rejects(action({ url: `${API}pulls/1` }, signal), /directories without symlinks/);
   assert.equal(destroyed.value, true);
   assert.deepEqual(readdirSync(outside), []);
   // A symlink anywhere in the workspace path itself.
   rmSync(join(workspace, '.fetch'));
   symlinkSync(workspace, join(dir, 'link'));
-  await assert.rejects(fetchAction(config, join(dir, 'link'), transport)({ url: `${API}pulls/1` }, signal), /Saving the response failed/);
+  await assert.rejects(fetchAction(config, join(dir, 'link'), transport)({ url: `${API}pulls/1` }, signal), /directories without symlinks/);
   assert.deepEqual(readdirSync(workspace), []);
 });
 

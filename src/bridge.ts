@@ -13,7 +13,7 @@ import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from '
 import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
+import { CodexCyberPolicyError, ProviderNotice, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
 import type { RestartScope } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
@@ -475,7 +475,11 @@ export class Bridge {
       if (!o.usage) { await reply('!usage is not available for this bot.'); return; }
       if (event.sender !== o.owner) { await reply('Only the initial owner can view the account usage.'); return; }
       try { await this.reply(room, event, await o.usage(AbortSignal.timeout(30_000)), true); }
-      catch (error) { o.report(error); await reply(errorMessage(error, 'Could not read account usage')); }
+      catch (error) {
+        if (error instanceof ProviderNotice) withoutOwnerDiagnostics(() => o.report(error));
+        else o.report(error);
+        await reply(errorMessage(error, 'Could not read account usage'));
+      }
       return;
     }
     if (verb === 'cancel') {
@@ -824,7 +828,7 @@ export class Bridge {
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
         o.state.requeueUnsent(o.botId, current.followups.map(f => f.event.event_id!));
       }
-      const plainNotice = error instanceof UsageLimitError;
+      const plainNotice = error instanceof ProviderNotice;
       if (plainNotice || current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);
       const summary = o.recoverMessages && !current.cancelled && current.inputIds.some(id => o.state.recoverable(o.botId).some(m => m.event.event_id === id))

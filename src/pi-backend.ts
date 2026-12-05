@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
-import { PublicError } from './errors.js';
+import { ProviderNotice, PublicError } from './errors.js';
 import { engineReport } from './bot-status.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply } from './media.js';
 import { routingInstructions } from './routing-instructions.js';
@@ -80,7 +80,8 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
       const answer = await new Promise<string>((resolve, reject) => {
         const child = spawn(config.piPath, args, { cwd: config.workspace, env, stdio: 'pipe', detached: process.platform !== 'win32' });
         let buffer = '', ready = false, initialized = false, completed = false, settled = false, failed: unknown;
-        let text = '', modelFailure = false;
+        let text = '';
+        let stopReason: unknown;
         let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
         const closeDialogs = () => { for (const controller of pending) controller.abort(); pending.clear(); };
         const pending = new Set<AbortController>();
@@ -150,7 +151,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
           }
           if (initialized && record.type === 'message_end' && record.message?.role === 'assistant') {
             const message = record.message;
-            modelFailure = message.stopReason === 'error' || message.stopReason === 'aborted';
+            stopReason = message.stopReason;
             const parts = (message.content || []).filter((part: any) => part.type === 'text' && typeof part.text === 'string').map((part: any) => part.text);
             // Each assistant message replaces the candidate final answer. Tool
             // preambles must not leak into NO_REPLY or routing/media markers.
@@ -159,7 +160,8 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
           }
           if (initialized && record.type === 'agent_settled') {
             settled = true;
-            if (modelFailure) throw new PublicError('Pi could not complete the model request. Check its login, quota and model settings.');
+            if (stopReason === 'aborted') throw new ProviderNotice('Pi stopped before it finished the response.');
+            if (stopReason === 'error') throw new PublicError('Pi could not complete the model request.');
             completed = true; closeDialogs(); child.stdin.end();
             shutdownTimer = setTimeout(stop, 5000);
           }

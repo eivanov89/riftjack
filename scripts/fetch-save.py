@@ -13,6 +13,7 @@ realpath). After the file is created the helper prints "ready". stdin then carri
 frames: a 4-byte big-endian length and that many bytes; a zero length commits.
 If stdin ends before the commit or SIGTERM arrives, the file is removed. Prints "saved BYTES" on success.
 """
+import errno
 import os
 import re
 import signal
@@ -89,5 +90,7 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
+        if isinstance(error, OSError) and error.errno in errno.errorcode:
+            print('save_errno=' + errno.errorcode[error.errno], file=sys.stderr)
         print(f'{type(error).__name__}: {error}', file=sys.stderr)
         sys.exit(1)

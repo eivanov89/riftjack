@@ -277,7 +277,10 @@ export class BackgroundTasks {
       }
       let conditions: WatchConditions;
       try { conditions = prepareConditions(input, this.workspace, Date.now(), this.processProbe); }
-      catch (cause) { throw new PublicError('Cannot register these watch conditions.', { cause }); }
+      catch (cause) {
+        if (cause instanceof PublicError) throw cause;
+        throw new PublicError('Cannot register these watch conditions.', { cause });
+      }
       const duplicate = this.watches.find(w => visible(w) &&
         !w.timer && (w.state === 'waiting' || !!w.delivery) && w.conditions && conditionKey(w.conditions) === conditionKey(conditions));
       if (duplicate) return JSON.stringify({ ...describe(duplicate), alreadyWatching: true });
@@ -297,7 +300,10 @@ export class BackgroundTasks {
     }
     let file: string;
     try { file = this.statusFile(input.status_file).file; }
-    catch (cause) { throw new PublicError('Create a valid JSON status file inside the bot workspace before registering it (maximum 64 KiB).', { cause }); }
+    catch (cause) {
+      if (cause instanceof PublicError) throw cause;
+      throw new PublicError('Create a valid JSON status file inside the bot workspace before registering it (maximum 64 KiB).', { cause });
+    }
     const duplicate = this.watches.find(w => visible(w) && !w.timer && (w.state === 'waiting' || !!w.delivery) && w.file === file && w.field === input.field);
     if (duplicate) {
       if (duplicate.pid !== input.pid) throw new PublicError('This watch has a different PID. Cancel it before changing the PID.');

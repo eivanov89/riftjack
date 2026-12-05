@@ -8,7 +8,7 @@ import { createPiBackend } from '../src/pi-backend.js';
 import { loadConfig } from '../src/config.js';
 import { State } from '../src/state.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
-import { errorMessage } from '../src/errors.js';
+import { ProviderNotice, errorMessage } from '../src/errors.js';
 
 function setup(t: test.TestContext, scenario: string) {
   const dir = mkdtempSync(join(tmpdir(), 'riftjack-pi-test-'));
@@ -51,6 +51,14 @@ test('Pi does not reuse a preamble when the final assistant message is empty', a
 test('Pi rejects model failure instead of returning partial output', async t => {
   const { run } = setup(t, 'error');
   await assert.rejects(run('pi', 'Task', 'key', AbortSignal.timeout(5000), '@owner:example.com'), /could not complete/);
+});
+
+test('Pi reports interruption and accepts a subsequent successful model reply', async t => {
+  const interrupted = setup(t, 'aborted');
+  await assert.rejects(interrupted.run('pi', 'Task', 'key', AbortSignal.timeout(5000), '@owner:example.com'),
+    e => e instanceof ProviderNotice && /stopped/.test(e.message) && !e.message.includes('Partial output'));
+  const recovered = setup(t, 'recovered');
+  assert.equal(await recovered.run('pi', 'Task', 'key', AbortSignal.timeout(5000), '@owner:example.com'), 'Finished.');
 });
 
 test('Pi denies tool confirmation when no interaction is available', async t => {

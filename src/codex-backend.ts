@@ -18,7 +18,7 @@ import type { Config } from './config.js';
 import type { Backend, Steer } from './bridge.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, OwnerDiagnosticError, UsageLimitError } from './errors.js';
+import { CodexCyberPolicyError, OwnerDiagnosticError, ProviderNotice, UsageLimitError } from './errors.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply, type IncomingAttachment } from './media.js';
 import { AppServer, RpcError, type AgentMessage, type CodexInput, type Turn } from './app-server.js';
 import { codexNetworkConfig } from './codex-network.js';
@@ -253,13 +253,37 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         // Classify only structured, known codes. Server messages/details may contain sensitive data.
         const details = [completed.error?.message, completed.error?.additionalDetails]
           .filter((value): value is string => typeof value === 'string').join('\n\n');
-        if (completed.status === 'failed' && completed.error?.codexErrorInfo === 'usageLimitExceeded') {
-          throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
+        if (completed.status === 'interrupted') throw new ProviderNotice('Codex stopped before it finished the response.');
+        if (completed.status === 'failed') {
+          const info = completed.error?.codexErrorInfo;
+          // Some network errors carry the HTTP status in a tagged object.
+          const fields = info && typeof info === 'object' ? Object.entries(info) : [];
+          const [code, data] = fields.length === 1 ? fields[0] : [info, undefined];
+          const status = data?.httpStatusCode;
+          const http = Number.isInteger(status) && status >= 400 && status <= 599 ? ` (HTTP ${status})` : '';
+          if (data && typeof data === 'object') {
+            switch (code) {
+              case 'httpConnectionFailed':
+              case 'responseStreamConnectionFailed': throw new ProviderNotice(`Codex could not connect to the model provider${http}.`);
+              case 'responseStreamDisconnected': throw new ProviderNotice(`Codex lost the connection before the response finished${http}.`);
+              case 'responseTooManyFailedAttempts': throw new ProviderNotice(`Codex stopped after repeated failures to receive the response${http}.`);
+            }
+          }
+          switch (info) {
+            case 'usageLimitExceeded': throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.');
+            case 'cyberPolicy': throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
+            case 'contextWindowExceeded': throw new ProviderNotice('The conversation exceeds the Codex context window. Start a shorter conversation or reduce the input.');
+            case 'sessionBudgetExceeded': throw new ProviderNotice('Codex reached the budget for this session.');
+            case 'apiKeySpendLimitExceeded': throw new ProviderNotice('The API key reached its spending limit. Check its budget before retrying.');
+            case 'projectSpendLimitExceeded': throw new ProviderNotice('The project reached its spending limit. Check its budget before retrying.');
+            case 'organizationSpendLimitExceeded': throw new ProviderNotice('The organization reached its spending limit. Check its budget before retrying.');
+            case 'rateLimitExceeded': throw new ProviderNotice('Codex is limiting the rate of requests. Wait before trying again.');
+            case 'serverOverloaded': throw new ProviderNotice('Codex is temporarily overloaded. Try again later.');
+            case 'modelNotFound': throw new ProviderNotice('The selected Codex model is unavailable. Check the configured model and account access.');
+            case 'unauthorized': throw new ProviderNotice('Codex could not authorize this request. Check the Codex login on the host.');
+          }
         }
-        if (completed.status === 'failed' && completed.error?.codexErrorInfo === 'cyberPolicy') {
-          throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
-        }
-        throw new OwnerDiagnosticError(completed.status === 'interrupted' ? 'Codex task was interrupted.' : 'Codex task failed.', details);
+        throw new OwnerDiagnosticError('Codex task failed.', details);
       }
       for (const item of completed.items || []) if (item.type === 'agentMessage') current.messages.set(item.id, item);
       const messages = [...current.messages.values()].filter(item => item.phase !== 'commentary');

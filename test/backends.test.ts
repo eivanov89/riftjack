@@ -13,7 +13,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError, UsageLimitError } from '../src/errors.js';
+import { CodexCyberPolicyError, ProviderNotice, UsageLimitError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -107,6 +107,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         for (let i = 0; i < 2; i++) send({ method: 'item/completed', params: { threadId, turnId, item } });
       }
       if (prompt.includes('[fail]')) return complete('', 'failed');
+      if (prompt.includes('[interrupted]')) return complete('', 'interrupted');
       if (prompt.includes('[wait]')) return;
       if (prompt.includes('[approval]')) return send({ id: 999, method: 'item/commandExecution/requestApproval', params: {} });
       if (prompt.includes('[confirm]')) {
@@ -479,6 +480,18 @@ test('Codex recognizes an exhausted usage limit without copying private provider
   }));
   await assert.rejects(f.backend('codex', '[fail]', 'quota', signal(), '@owner:test'),
     e => e instanceof UsageLimitError && /usage limit/.test(e.message) && !e.message.includes('private detail'));
+});
+
+test('Codex reports context and temporary capacity failures directly', async t => {
+  const f = setup(t);
+  for (const [code, explanation] of [['contextWindowExceeded', /context window/], ['serverOverloaded', /overloaded/],
+    [{ responseStreamDisconnected: { httpStatusCode: 502 } }, /lost the connection.*HTTP 502/]] as const) {
+    writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({ codexErrorInfo: code, message: 'private detail' }));
+    await assert.rejects(f.backend('codex', '[fail]', 'key', signal(), '@owner:test'),
+      e => e instanceof ProviderNotice && explanation.test(e.message) && !e.message.includes('private detail'));
+  }
+  await assert.rejects(f.backend('codex', '[interrupted]', 'key', signal(), '@owner:test'),
+    e => e instanceof ProviderNotice && /stopped/.test(e.message));
 });
 
 test('Codex reports structured cyber policy failures without exposing diagnostics or retrying', async t => {
