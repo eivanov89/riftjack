@@ -79,6 +79,17 @@ test('admitted batches do not spin after failure or restart; unread text is stil
   assert.equal(context(restarted.prompt(bot, room, following.event, following.event.content!.body!)).unreadSharedMessages[0].offset, 11600);
 });
 
+test('a quota refusal releases only the matching backlog attempt and preserves the unread cursor', t => {
+  const f = fixture(t); f.add('x'.repeat(12000));
+  const id = f.links.backlog(bot)!.event.event_id!;
+  f.links.backlogAdmitted(bot, room, id);
+  f.links.retryBacklog(bot, room, '$stale');
+  assert.equal(f.links.backlog(bot), undefined);
+  f.links.retryBacklog(bot, room, id);
+  assert.equal(f.load().backlog(bot)?.event.event_id, id);
+  assert.equal(context(f.prompt()).unreadSharedMessages[0].offset, 0);
+});
+
 test('failed admission persistence leaves the full batch eligible', t => {
   const f = fixture(t); f.add('x'.repeat(12000));
   const next = f.links.backlog(bot)!;

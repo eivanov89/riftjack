@@ -6,9 +6,10 @@ import { AGENT_TRIGGER, NOTICE, type MatrixEvent } from './bridge.js';
 
 export type Session = { codex?: string; codexInstructionsHash?: string; pi?: string; piReport?: EngineReport; claude?: string; grok?: string; codexReport?: EngineReport; claudeReport?: EngineReport; codexCheckpoint?: CheckpointState; claudeCheckpoint?: CheckpointState };
 export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
-type Recoverable = Pending & { attempted: boolean };
+export type QuotaScope = { key: string; session?: string };
+type Recoverable = Pending & { attempted: boolean; quota?: QuotaScope };
 type TurnReactionState = { room: string; eventId: string };
-type Data = { turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
+type Data = { quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
 
 export class State {
   private data: Data;
@@ -53,8 +54,35 @@ export class State {
     messages.push({ ...message, attempted: false }); this.save();
   }
   recoverable(bot: string): Recoverable[] { return [...this.data.messages?.[bot] ?? []]; }
+  quotaExhausted(bot: string): boolean { return this.data.quotaRetryAt?.[bot] !== undefined; }
+  quotaRetryReady(bot: string, now = Date.now()): boolean { return (this.data.quotaRetryAt?.[bot] ?? 0) <= now; }
+  holdForQuota(bot: string, scope: QuotaScope, ids: string[], origin?: Pending, retryAt?: number) {
+    // A timestamp permits one outstanding input to try again. Only success clears the flag.
+    const now = Date.now();
+    const fallback = Math.max(this.data.quotaRetryAt?.[bot] ?? 0, now + 15 * 60_000);
+    (this.data.quotaRetryAt ??= {})[bot] = retryAt && retryAt > now ? retryAt : fallback;
+    const messages = (this.data.messages ??= {})[bot] ??= [];
+    if (origin && !messages.some(m => m.event.event_id === origin.event.event_id)) {
+      messages.push({ ...origin, attempted: true });
+    }
+    for (const message of messages) {
+      if (message.attempted && ids.includes(message.event.event_id!)) message.quota = scope;
+    }
+    this.save();
+  }
+  clearQuota(bot: string) {
+    if (!this.quotaExhausted(bot)) return;
+    delete this.data.quotaRetryAt![bot];
+    this.save();
+  }
+  nextQuotaMessage(bot: string) {
+    if (this.quotaRetryReady(bot)) return this.data.messages?.[bot]?.find(message => message.quota);
+  }
   setAttempted(bot: string, ids: string[], attempted: boolean) {
-    for (const message of this.data.messages?.[bot] ?? []) if (ids.includes(message.event.event_id!)) message.attempted = attempted;
+    for (const message of this.data.messages?.[bot] ?? []) if (ids.includes(message.event.event_id!)) {
+      message.attempted = attempted;
+      delete message.quota;
+    }
     this.save();
   }
   completeMessages(bot: string, ids: string[]) {

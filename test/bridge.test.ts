@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
+import { AGENT_TRIGGER, Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
 import { isPrivateRoom } from '../src/private-room.js';
 import { State } from '../src/state.js';
 import { RunJournal } from '../src/run-journal.js';
@@ -277,6 +277,86 @@ for (const error of [new UsageLimitError('Claude has reached its weekly limit.')
     assert.equal(f.state.recoverable('@bot:test')[0].event.event_id, '$1');
   });
 }
+
+for (const probe of ['human', 'mention'] as const) test(`a successful ${probe} resumes only quota-held inputs in their original rooms`, async t => {
+  let exhausted = true;
+  const turns: string[] = [], deliveries: string[] = [];
+  const f = fixture(t, 'claude', async (_mode, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    if (prompt === '!local') return 'Local result';
+    hooks?.submittingInput?.();
+    turns.push(prompt);
+    if (prompt === 'Uncertain') throw new Error('Transport failed');
+    if (exhausted) throw new UsageLimitError('Quota exhausted');
+    return 'Delivered';
+  }, true, { recoverMessages: true, linkedSession: () => 'linked', reply: async (room, event, text) => {
+    if (text === 'Delivered') deliveries.push(room + '/' + event.event_id);
+  } });
+  f.state.update('linked', { claude: 'session-1' });
+  const bot = '@bot:test';
+  const peer = (id: string) => ({ ...event('Peer question', id), content: { msgtype: 'm.text', body: 'Peer question',
+    [AGENT_TRIGGER]: { agent: '@peer:test', event: '$source' } } });
+  await f.bridge.handle('!home:test', event('Uncertain', '$unknown'));
+  await f.bridge.handle('!home:test', event('Human question', '$human'));
+  await f.bridge.handleAgentMention('!team:test', peer('$peer'));
+  await f.bridge.handle('!home:test', event('!local', '$local'));
+  await f.bridge.drainQueued();
+  assert.equal(new State(f.file).quotaExhausted(bot), true);
+  assert.equal(f.state.quotaExhausted('@another:test'), false);
+  assert.equal(turns.length, 3);
+  exhausted = false;
+  if (probe === 'mention') await f.bridge.handleAgentMention('!team:test', peer('$probe'));
+  else await f.bridge.handle('!home:test', event('Ready?', '$probe'));
+  await new Promise(resolve => setImmediate(resolve));
+  await f.bridge.drainQueued();
+  assert.deepEqual(deliveries, [(probe === 'mention' ? '!team:test' : '!home:test') + '/$probe', '!home:test/$human', '!team:test/$peer']);
+  assert.equal(new State(f.file).quotaExhausted(bot), false);
+  assert.deepEqual(f.state.recoverable(bot).map(m => m.event.event_id), ['$unknown']);
+  assert.match(turns[4], /Quota recovery.*Human question/s);
+  assert.match(turns[5], /Quota recovery.*Peer question/s);
+});
+
+test('one saved message can establish quota recovery at the reported reset time', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const retryAt = Date.now() + 3600_000;
+  let calls = 0;
+  const f = fixture(t, 'claude', async (_m, _prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    hooks?.submittingInput?.();
+    if (++calls === 1) throw new UsageLimitError('Weekly limit', retryAt);
+    return 'Done';
+  }, true, { recoverMessages: true });
+  await f.bridge.handle('!home:test', event());
+  t.mock.timers.tick(3600_000 - 1);
+  await f.bridge.drainQueued();
+  assert.equal(calls, 1);
+  assert.equal(f.state.quotaExhausted('@bot:test'), true);
+  t.mock.timers.tick(1);
+  await f.bridge.drainQueued();
+  assert.equal(calls, 2);
+  assert.equal(f.state.quotaExhausted('@bot:test'), false);
+  await f.bridge.drainQueued();
+  assert.equal(calls, 2);
+});
+
+test('quota recovery honors a replaced session and a cancelled message', async t => {
+  let exhausted = true;
+  const turns: string[] = [];
+  const f = fixture(t, 'codex', async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    hooks?.submittingInput?.(); turns.push(prompt);
+    if (exhausted) throw new UsageLimitError('Quota exhausted');
+    return 'Done';
+  }, true, { recoverMessages: true });
+  const key = sessionKey('!first:test', event());
+  f.state.update(key, { codex: 'old' });
+  await f.bridge.handle('!first:test', event('Original', '$original'));
+  await f.bridge.handle('!other:test', event('Cancelled', '$cancelled'));
+  await f.bridge.handle('!other:test', event('!cancel', '$cancel'));
+  f.state.update(key, { codex: 'replacement' });
+  exhausted = false;
+  await f.bridge.handle('!other:test', event('Ready?', '$probe'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(turns, ['Original', 'Cancelled', 'Ready?']);
+  assert.deepEqual(f.state.recoverable('@bot:test'), []);
+});
 
 test('task diagnostics use a separate owner route and never replace the public failure', async t => {
   const error = new OwnerDiagnosticError('Public failure', 'owner-only details');

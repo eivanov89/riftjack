@@ -4,7 +4,9 @@ export class PublicError extends Error {}
 
 // An expected provider failure with a safe explanation that can stand on its own in chat.
 export class ProviderNotice extends PublicError {}
-export class UsageLimitError extends ProviderNotice {}
+export class UsageLimitError extends ProviderNotice {
+  constructor(message: string, readonly retryAt?: number) { super(message); }
+}
 
 // Only the typing indicator's own deadline uses this reason.
 export class TypingUpdateTimeout extends DOMException {

@@ -395,6 +395,7 @@ export class BackgroundTasks {
   }
   async pump(options: {
     valid: (target: BackgroundTarget) => boolean;
+    quotaRetryReady?: () => boolean;
     // `ready` must be checked synchronously right before `admitted`: a watch may
     // be cancelled, reset or revoked while room access is being checked.
     deliver: (target: BackgroundTarget, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
@@ -415,9 +416,13 @@ export class BackgroundTasks {
       // Retry even when unchanged observations would otherwise skip their save.
       if (this.observationSavePending) this.saveObservation();
       for (const watch of this.watches) {
-        if (watch.state !== 'waiting' || this.inFlight.has(watch.id)) continue;
+        const quotaRetry = watch.delivery?.quotaExhausted && options.quotaRetryReady;
+        if ((watch.state !== 'waiting' && !(quotaRetry && watch.state === 'interrupted')) || this.inFlight.has(watch.id)) continue;
         if (watch.workspace !== this.workspace || !options.valid(watch)) { watch.state = 'cancelled'; delete watch.delivery; this.saveObservation(); continue; }
-        if (watch.delivery) { dispatch(watch, () => this.deliverAgent(watch, options)); continue; }
+        if (watch.delivery) {
+          if (!quotaRetry || quotaRetry()) dispatch(watch, () => this.deliverAgent(watch, options));
+          continue;
+        }
         if (watch.timer) { if (now >= watch.expires) dispatch(watch, () => this.fire(watch, options, now)); continue; }
         if (watch.conditions) {
           if (now < watch.expires && now < (this.nextCheck.get(watch.id) ?? 0)) continue;
@@ -505,20 +510,20 @@ export class BackgroundTasks {
     }
     const message: MatrixEvent = { type: 'm.room.message', event_id: snapshot.id, sender: watch.sender, origin_server_ts: snapshot.time,
       content: { msgtype: 'm.text', [NOTICE]: snapshot.notice,
-        body: (previous && previous.attempts > 0 ? 'Connector recovery after restart: the previous notification turn did not finish successfully. It may have performed actions or sent replies already. Inspect existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original notification follows:\n\n' : '') + snapshot.body,
+        body: (previous && previous.attempts > 0 ? (previous.quotaExhausted ? 'Connector recovery after a provider quota limit: ' : 'Connector recovery after restart: ') + 'the previous notification turn did not finish successfully. It may have performed actions or sent replies already. Inspect existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original notification follows:\n\n' : '') + snapshot.body,
         ...(watch.thread && { 'm.relates_to': { rel_type: 'm.thread', event_id: watch.thread } }) } };
     const completed: BackgroundCompletion = (cancelled = false, failure) => {
       if (watch.delivery?.id !== snapshot.id || watch.state === 'cancelled') return;
       const review = watch.timer?.review;
-      if (failure && !review) return;
       if (failure === 'usageLimit') {
-        // Preserve this occurrence and cursor. Recovery runs only after restart.
+        // Preserve this occurrence and cursor. The per-agent quota state controls readmission.
         watch.delivery.quotaExhausted = true;
         watch.state = 'interrupted';
         if (watch.timer?.lastRun) watch.timer.lastRun.state = 'interrupted';
         this.saveCompletion();
         return;
       }
+      if (failure && !review) return;
       if (review && !cancelled) {
         if (failure) review.skipped.push(review.cursor);
         review.cursor++;
@@ -540,7 +545,8 @@ export class BackgroundTasks {
           watch.state = 'dispatching';
           if (watch.timer?.lastRun) watch.timer.lastRun.state = 'dispatching';
         });
-      }, () => watch.state === 'waiting' && eligible() && options.valid(watch), completed);
+      }, () => (watch.state === 'waiting' || (watch.state === 'interrupted' && !!previous?.quotaExhausted)) &&
+        (!previous?.quotaExhausted || (options.quotaRetryReady?.() ?? true)) && eligible() && options.valid(watch), completed);
       if (finished) completed();
     } catch (error) {
       watch.last_error = errorMessage(error, 'Background agent delivery failed').slice(0, 1200);

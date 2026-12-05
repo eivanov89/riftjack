@@ -717,9 +717,11 @@ async function main() {
     clients.set(account.userId, { client, bridge, privateRoom, ownerDiagnostics });
     if (linkedAgent) backlogPumps.set(account.userId, new SharedBacklog(links, account.userId, {
       idle: () => online && !starting && !stopping && !restart.pending && clients.has(account.userId) &&
-        !bridge.busy && !bridge.pendingTurns,
+        !bridge.busy && !bridge.pendingTurns && state.quotaRetryReady(account.userId),
       deliver: (room, event, session, admitted, ready) => bridge instanceof Bridge
-        ? bridge.resumeBackground(room, event, session, admitted, ready)
+        ? bridge.resumeBackground(room, event, session, admitted, ready, (_cancelled, failure) => {
+          if (failure === 'usageLimit') links.retryBacklog(account.userId, room, event.event_id!);
+        })
         : bridge.resumeBacklog(room, event, session, admitted, ready),
     }));
     if (background && bridge instanceof Bridge) {
@@ -736,6 +738,7 @@ async function main() {
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);
         await background.pump({
+          quotaRetryReady: () => state.quotaRetryReady(account.userId),
           valid: target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
           deliver: (target, event, admitted, ready, completed) => codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed),
           // A room timer is the bot's own message: no turn, mentions or human origin.

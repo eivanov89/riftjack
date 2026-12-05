@@ -11,7 +11,7 @@ import type { CompactionPhase } from './compaction-notices.js';
 import { taskTyping, type TypingMeasurement } from './task-typing.js';
 import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from './room-messages.js';
 import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
-import type { State } from './state.js';
+import type { Pending, QuotaScope, State } from './state.js';
 import { PublicError } from './accounts.js';
 import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
@@ -137,7 +137,7 @@ export class Bridge {
     return createHash('sha256').update(JSON.stringify([this.options.botId, event.event_id])).digest('hex').slice(0, 12);
   }
   private pausedMessages(key: string) {
-    return this.options.state.recoverable(this.options.botId).filter(m => m.attempted &&
+    return this.options.state.recoverable(this.options.botId).filter(m => m.attempted && !m.event.content?.[AGENT_TRIGGER] && !m.event.content?.[NOTICE] &&
       sessionKey(m.room, m.event) === key && !this.active?.inputIds.includes(m.event.event_id!));
   }
   private recoveryList(room: string, events: MatrixEvent[]): string {
@@ -166,6 +166,12 @@ export class Bridge {
   get busy(): boolean { return !!this.active || this.draining || (!!(this.options.linkedSession || this.options.recoverMessages) && this.options.state.queued(this.options.botId) > 0); }
   stop() { for (const jobs of this.approvalJobs()) jobs.stop(); this.avatarUploads.clear(); this.stopped = true; this.active?.controller.abort(); }
   revoke(sender: string) {
+    const { state, botId } = this.options;
+    const held = state.recoverable(botId).filter(m => m.quota && m.event.sender === sender).map(m => m.event.event_id!);
+    if (held.length) {
+      state.completeMessages(botId, held);
+      for (const id of held) this.retained.delete(id);
+    }
     for (const jobs of this.approvalJobs()) jobs.revoke(sender);
     for (const [key, upload] of this.avatarUploads) if (upload.sender === sender) this.avatarUploads.delete(key);
     if (this.restartNotice?.event.sender === sender) this.restartNotice = undefined;
@@ -207,7 +213,7 @@ export class Bridge {
     try {
       const notified = new Set<string>();
       // Show held messages before running potentially long offline tasks.
-      for (const message of pending.filter(m => m.attempted)) {
+      for (const message of pending.filter(m => m.attempted && !m.quota)) {
         if (this.stopped || o.isStopping?.()) return;
         const { room, event } = message, key = sessionKey(room, event);
         o.state.removePending(o.botId, [event.event_id!]);
@@ -272,14 +278,21 @@ export class Bridge {
       while (!this.active && !this.stopped && !this.options.isStopping?.()) {
         const batch = this.options.state.dequeueBatch(this.options.botId);
         const next = batch[0];
-        if (!next) break;
+        if (!next) {
+          const held = this.options.state.nextQuotaMessage(this.options.botId);
+          if (!held?.quota) break;
+          await this.handleMessage(held.room, held.event, held.feedback, undefined, held.quota);
+          // A concurrent stop or renewed quota failure leaves the event on disk.
+          if (this.options.state.nextQuotaMessage(this.options.botId) === held) break;
+          continue;
+        }
         try { await this.handleMessage(next.room, next.event, next.feedback, undefined, true, batch.map(m => m.event)); }
         catch (error) { this.options.report(error); }
       }
     } finally { this.draining = false; }
   }
 
-  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, fromQueue = false, batch: MatrixEvent[] = []): Promise<void> {
+  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, fromQueue: boolean | QuotaScope = false, batch: MatrixEvent[] = []): Promise<void> {
     // A watch is lower priority than a human message arriving during its
     // privacy check. It must not reserve the human admission queue.
     if (background) return this.acceptMessage(room, event, feedback, background, fromQueue, batch, () => {});
@@ -292,9 +305,18 @@ export class Bridge {
   }
 
   private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
-    fromQueue: boolean, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void> {
+    fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void> {
     const o = this.options;
-    if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) return;
+    const quotaReplay = typeof fromQueue === 'object' ? fromQueue : undefined;
+    const discardQuotaReplay = () => {
+      if (quotaReplay && event.event_id) {
+        o.state.completeMessages(o.botId, [event.event_id]);
+        this.retained.delete(event.event_id);
+      }
+    };
+    if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) {
+      discardQuotaReplay(); return;
+    }
     const media = isMedia(event.content?.msgtype);
     if (event.type !== 'm.room.message' || (event.content?.msgtype !== 'm.text' && !media) || !event.event_id) return;
     if (!Number.isFinite(event.origin_server_ts) || (!fromQueue && !background && event.origin_server_ts! < o.since)) return;
@@ -302,7 +324,16 @@ export class Bridge {
     const body = !media && event.content?.['m.relates_to']?.['m.in_reply_to']
       ? event.content.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '') : event.content?.body;
     let prompt = body?.trim() || (media ? 'An attachment was sent. Describe what you can inspect, or ask what to do with it.' : '');
-    if (!prompt || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) return;
+    if (!prompt || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) {
+      discardQuotaReplay(); return;
+    }
+    if (quotaReplay) {
+      if (this.stopped || o.isStopping?.() || o.state.nextQuotaMessage(o.botId)?.event.event_id !== event.event_id) return;
+      const key = o.linkedSession?.(room, event) ?? sessionKey(room, event);
+      if (key !== quotaReplay.key || (quotaReplay.session && o.state.session(key)[o.kind as 'codex' | 'claude' | 'pi'] !== quotaReplay.session)) {
+        discardQuotaReplay(); return;
+      }
+    }
     if (background) {
       if (this.active || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
@@ -467,7 +498,7 @@ export class Bridge {
       const pendingStatus = pending.length ? '\n\n**Pending confirmations**\n\n' + pending.map(item => pendingLine(room, item)).join('\n\n') : '';
       const queued = current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '';
       await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}${pendingStatus}`
-        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
+        + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nProvider quota exhausted. Waiting for a successful agent turn.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
       return;
     }
     // Reads the account's limits without a model request, so it is allowed while a task runs.
@@ -545,6 +576,8 @@ export class Bridge {
       async () => await o.isPrivateRoom(room, current.sender) && o.isAuthorized(current.sender), o.report, controller.signal, measurement => o.typingMeasurement?.(room, measurement)) : undefined;
     let timedOut = false;
     let runId: string | undefined;
+    let quotaFailure: { scope: QuotaScope; origin?: Pending; retryAt?: number } | undefined;
+    let repeatedQuotaNotice = false;
     let runStage: 'preparing' | 'running' | 'delivering' = 'preparing';
     const timeout = setTimeout(() => {
       if (controller.signal.aborted) return;
@@ -562,6 +595,7 @@ export class Bridge {
         + JSON.stringify(batch.map(e => ({ id: e.event_id, text: e.content?.body, type: e.content?.msgtype }))) : prompt;
       let next: Followup | undefined = { prompt: manualRetry
         ? 'The sender selected this message for recovery. Its previous turn did not finish successfully. It may have performed actions or sent replies already. Inspect the existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original message follows:\n\n' + initialPrompt
+        : quotaReplay ? 'Quota recovery: this input previously reached a provider limit. Check any actions or replies already made before continuing. Original input follows:\n\n' + initialPrompt
         : initialPrompt, event, attachments };
       while (next) {
         if (next.event !== event) {
@@ -638,7 +672,9 @@ export class Bridge {
         const messages = o.roomMessages && roomMessageDelivery((request, signal) =>
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
             onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
+        let submitted = false;
         const hooks: BackendHooks = {
+          submittingInput: () => { submitted = true; },
           accountUsageInReply: event.sender === o.owner && !o.shared?.(room),
           beforeInputRetry: () => this.authorize(room, current),
           releaseNotes: o.releaseNotes,
@@ -746,15 +782,26 @@ export class Bridge {
             backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);
         current.markReady();
         let result: string | BackendReply;
-        try { result = await task; if (verb !== 'publish' && !next.prompt.startsWith('!')) o.promptDelivered?.(); }
+        try { result = await task; }
         catch (error) {
-          if (next.event === event && !controller.signal.aborted && o.isAuthorized(current.sender)) {
-            if (error instanceof UsageLimitError) background?.completed?.(false, 'usageLimit');
-            else if (error instanceof CodexCyberPolicyError) background?.completed?.(false, 'cyberPolicy');
+          if (!controller.signal.aborted && o.isAuthorized(current.sender)) {
+            if (error instanceof UsageLimitError && verb !== 'publish' && verb !== 'manager') {
+              repeatedQuotaNotice = o.state.quotaExhausted(o.botId) && (!!background || !!quotaReplay);
+              const session = o.state.session(backendKey)[verb as 'codex' | 'claude' | 'pi'];
+              // Watches and timers own their original occurrence in BackgroundTasks.
+              // Paid mentions, reactions and restart notices need their original envelope.
+              const content = next.event.content;
+              const saveEnvelope = content?.[AGENT_TRIGGER] || content?.[NOTICE] === 'reaction' || content?.[NOTICE] === 'restart';
+              const origin = o.recoverMessages && saveEnvelope ? { room, event: next.event, feedback } : undefined;
+              quotaFailure = { scope: { key: backendKey, session }, origin, retryAt: error.retryAt };
+              if (next.event === event) background?.completed?.(false, 'usageLimit');
+            } else if (next.event === event && error instanceof CodexCyberPolicyError) background?.completed?.(false, 'cyberPolicy');
           }
           throw error;
         }
         finally { turnLifetime.abort(); current.running = false; current.interactions.close(); }
+        if (submitted && !controller.signal.aborted && o.isAuthorized(current.sender)) o.state.clearQuota(o.botId);
+        if (verb !== 'publish' && !next.prompt.startsWith('!')) o.promptDelivered?.();
         while (current.buffered) await current.steering;
         controller.signal.throwIfAborted();
         runStage = 'delivering';
@@ -825,6 +872,9 @@ export class Bridge {
       current.failed = true;
       current.markReady();
       while (current.buffered) await current.steering;
+      if (quotaFailure && !controller.signal.aborted && o.isAuthorized(current.sender)) {
+        o.state.holdForQuota(o.botId, quotaFailure.scope, current.inputIds, quotaFailure.origin, quotaFailure.retryAt);
+      }
       // The backend explicitly declined these updates. Deliver them as fresh
       // turns even if their predecessor failed, without rerunning that input.
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
@@ -833,8 +883,11 @@ export class Bridge {
       const plainNotice = error instanceof ProviderNotice;
       if (plainNotice || current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));
       else o.report(error);
+      const recovery = quotaFailure
+        ? ' Your saved input will resume after a successful agent request. Send !recover to inspect unfinished messages.'
+        : ' Your unfinished messages are saved. Send !recover here to choose one to retry. Check any actions already performed.';
       const summary = o.recoverMessages && !current.cancelled && current.inputIds.some(id => o.state.recoverable(o.botId).some(m => m.event.event_id === id))
-        ? compactErrorMessage(error) + ' Your unfinished messages are saved. Send !recover here to choose one to retry. Check any actions already performed.'
+        ? compactErrorMessage(error) + recovery
         : controller.signal.aborted
         ? `Task ${timedOut ? 'timed out' : 'cancelled'}. Pending follow-ups were discarded. Changes already made are retained.`
         : compactErrorMessage(error) + (current.followups.length ? ' Pending follow-ups were not run; please resend them.' : '');
@@ -843,7 +896,7 @@ export class Bridge {
         try { delivered = await o.ownerDiagnostic?.(error, { room, sender: current.sender, summary }) === true; }
         catch (deliveryError) { withoutOwnerDiagnostics(() => o.report(deliveryError)); }
       }
-      if (!delivered) await reply(summary);
+      if (!delivered && !repeatedQuotaNotice) await reply(summary);
     } finally {
       try {
         if (current.cancelled || !o.isAuthorized(current.sender)) {

@@ -22,7 +22,7 @@ function setup(t: { after(fn: () => void): void }, kind: 'codex' | 'claude' = 'c
   const bridge = new Bridge({ botId: '@bot:test', kind, since: 0, timeoutMs: 10_000, state,
     isAuthorized: () => true, isPrivateRoom: async () => true, report: () => {},
     reply: async (_r, _e, text) => { replies.push(text); },
-    run: async (_m, prompt) => { prompts.push(prompt); if (fail) throw failure; return 'NO_REPLY'; },
+    run: async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => { hooks?.submittingInput?.(); prompts.push(prompt); if (fail) throw failure; return 'NO_REPLY'; },
   });
   const options = { valid: () => true, report: () => {},
     deliver: (to: BackgroundTarget, message: MatrixEvent, admit: () => void, ready: () => boolean, completed: (cancelled?: boolean) => void) =>
@@ -47,6 +47,45 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind}: failed timer rem
   assert.ok(!f.replies.includes('NO_REPLY'), 'a deliberate silent completion is successful');
   await new BackgroundTasks(f.file, f.root).pump(f.options, due);
   assert.equal(f.prompts.length, 2, 'no repeat after success');
+});
+
+for (const probe of ['timer', 'human'] as const) test(`a ${probe} turn releases a quota-paused recurring timer without restart`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = setup(t, 'claude', new UsageLimitError('Weekly limit'));
+  const bot = '@bot:test', signal = new AbortController().signal;
+  const timer = JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Inspect results', deliver: 'agent',
+    schedule: { frequency: 'interval', interval_seconds: 1 } }, target, signal));
+  const options = { ...f.options, quotaRetryReady: () => f.state.quotaRetryReady(bot) };
+  await f.queue.pump(options, Date.parse(timer.due));
+  const id = f.saved().delivery.id;
+  await f.queue.pump(options, Date.parse(timer.due) + 1000);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.saved().delivery.id, id);
+  assert.equal(f.state.quotaExhausted(bot), true);
+  if (probe === 'timer') {
+    t.mock.timers.tick(15 * 60_000);
+    await f.queue.pump(options);
+    assert.equal(f.saved().delivery.attempts, 2);
+    assert.equal(f.saved().delivery.id, id);
+    t.mock.timers.tick(15 * 60_000 - 1);
+    await f.queue.pump(options);
+    assert.equal(f.saved().delivery.attempts, 2);
+    t.mock.timers.tick(1);
+  }
+  f.succeed();
+  if (probe === 'human') {
+    await f.bridge.handle(target.room, { ...event, event_id: '$human', origin_server_ts: Date.now() });
+    assert.equal(f.state.quotaExhausted(bot), false);
+  }
+  await f.queue.pump(options);
+  assert.equal(f.state.quotaExhausted(bot), false);
+  assert.equal(f.saved().timer.lastRun.state, 'delivered');
+  assert.equal(f.saved().state, 'waiting');
+  assert.equal(f.saved().delivery, undefined);
+  const before = f.prompts.length;
+  await f.queue.pump(options, f.saved().expires);
+  assert.equal(f.prompts.length, before + 1);
+  assert.doesNotMatch(f.prompts.at(-1)!, /Connector recovery/);
 });
 
 test('a watch recovers the observed result even if its status file changes', async t => {

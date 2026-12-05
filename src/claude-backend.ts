@@ -70,9 +70,11 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
 
   const period = limit?.[1]?.toLowerCase() ?? (info?.rateLimitType === 'seven_day' ? 'weekly' : info?.rateLimitType === 'five_hour' ? '5-hour' : 'usage');
   const resetsAt = info?.resetsAt;
+  let retryAt: number | undefined;
   let retry = 'Try again when your quota is available.';
   if (typeof resetsAt === 'number' && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e10) {
-    retry = 'Try again after ' + new Date(resetsAt * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC.';
+    retryAt = resetsAt * 1000;
+    retry = 'Try again after ' + new Date(retryAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC.';
   } else {
     const reset = / · resets ((?:1[0-2]|[1-9])(?::[0-5]\d)?(?:am|pm)) \(([A-Za-z_]+(?:\/[A-Za-z_-]+){0,2})\)$/i.exec(line);
     if (reset) {
@@ -82,7 +84,7 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
       } catch { /* Unknown time zone; keep the generic retry guidance. */ }
     }
   }
-  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry);
+  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry, retryAt);
 }
 
 // Only provider metadata selects a public explanation. Never echo arbitrary CLI error text.

@@ -128,6 +128,6 @@ the series, including when it was skipped. Inspect notes with `list` during the
 pass or `history` while the finished registration is retained.
 
 If the provider reports an exhausted quota, the series pauses at its current unit.
-Restart the connector after quota is available to retry that unit. When it
-finishes, the timer continues with the next unit. Other failures and older
+A successful model turn for this bot releases the saved unit. An idle connector
+can also retry the unit at the reported quota reset time, or after 15 minutes when it is unknown. When it finishes, the timer continues with the next unit. Other failures and older
 interruptions with no recorded cause still require inspection.
