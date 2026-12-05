@@ -141,6 +141,11 @@ export class Bridge {
   private draining = false;
   private retained = new Set<string>();
   private replaying = new Set<string>();
+  private recoveryOwns(eventId: string | undefined): boolean {
+    const o = this.options;
+    return eventId !== undefined && (this.replaying.has(eventId) ||
+      (!!o.recoverMessages && o.state.recoverable(o.botId).some(m => m.attempted && m.event.event_id === eventId)));
+  }
   private recoveryCode(event: MatrixEvent): string {
     return createHash('sha256').update(JSON.stringify([this.options.botId, event.event_id])).digest('hex').slice(0, 12);
   }
@@ -230,14 +235,14 @@ export class Bridge {
         const { room, event } = message, key = sessionKey(room, event);
         o.state.removePending(o.botId, [event.event_id!]);
         if (notified.has(key) || !event.sender || !o.isAuthorized(event.sender)) continue;
+        notified.add(key);
         try {
           const linkedKey = o.linkedSession?.(room, event) ?? key;
           if (this.restartNotice?.key === linkedKey) this.restartNotice = undefined;
           if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
           const events = this.pausedMessages(key).map(m => m.event);
           if (events.length) await this.reply(room, event, this.recoveryList(room, key, events));
-          notified.add(key);
-        } catch (error) { o.report(error); notified.add(key); }
+        } catch (error) { o.report(error); }
       }
       for (const message of pending.filter(m => !m.attempted)) {
         if (this.stopped || o.isStopping?.()) break;
@@ -262,8 +267,7 @@ export class Bridge {
     // Locally created turns are never accepted from Matrix.
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE]) return;
     if (event.type === 'm.reaction') { await this.handleReaction(room, event); return; }
-    if (this.replaying.has(event.event_id!) ||
-        (o.recoverMessages && o.state.recoverable(o.botId).some(m => m.attempted && m.event.event_id === event.event_id))) return;
+    if (this.recoveryOwns(event.event_id)) return;
     this.capture(room, event);
     const result = await this.handleMessage(room, event);
     if (result !== 'duplicate' && o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) {
@@ -323,7 +327,10 @@ export class Bridge {
     const body = !media && event.content?.['m.relates_to']?.['m.in_reply_to']
       ? event.content.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '') : event.content?.body;
     let prompt = body?.trim() || (media ? 'An attachment was sent. Describe what you can inspect, or ask what to do with it.' : '');
-    if (!prompt || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) return;
+    if (!prompt) return;
+    const privateConversation = await o.isPrivateRoom(room, event.sender);
+    if (!fromQueue && !background && this.recoveryOwns(event.event_id)) return 'duplicate';
+    if (!privateConversation || !o.isAuthorized(event.sender)) return;
     if (background) {
       if (this.active || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;

@@ -492,3 +492,48 @@ test('a failed Matrix room-state check still suppresses restart work for a pause
   assert.deepEqual(second.prompts, []);
   assert.equal(second.state.recoverable(bot).length, 1);
 });
+
+test('recovery takes ownership from a redelivery still checking room state', async t => {
+  const checking = gate(), authorized = gate();
+  let lookups = 0, calls = 0;
+  const f = fixture(t).create({
+    isPrivateRoom: async () => {
+      if (++lookups === 1) {
+        checking.resolve();
+        await authorized.promise;
+      }
+      return true;
+    },
+    run: async () => { calls++; throw Error('reply was lost'); },
+  });
+  const saved = event('$offline');
+  f.bridge.capture(room, saved);
+  const live = f.bridge.handle(room, saved);
+  await checking.promise;
+  const recovery = f.bridge.recoverMessages();
+  await new Promise(resolve => setImmediate(resolve));
+  authorized.resolve();
+  await Promise.all([live, recovery]);
+  await f.bridge.drainQueued();
+  assert.equal(calls, 1);
+  assert.equal(f.state.queued(bot), 0);
+  assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$offline', true]]);
+});
+
+test('paused messages in a non-private conversation share one startup privacy check', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
+  const nonPrivate = '!former-dm:example.com';
+  await first.bridge.handle(nonPrivate, event('$first'));
+  await first.bridge.handle(nonPrivate, event('$second'));
+  first.bridge.capture(room, event('$offline'));
+  let denied = 0;
+  const second = create({ isPrivateRoom: async candidate => {
+    if (candidate !== nonPrivate) return true;
+    denied++;
+    return false;
+  } });
+  await second.bridge.recoverMessages();
+  assert.equal(denied, 1);
+  assert.deepEqual(second.prompts, ['$offline']);
+  assert.deepEqual(second.state.recoverable(bot).map(m => m.event.event_id), ['$first', '$second']);
+});
