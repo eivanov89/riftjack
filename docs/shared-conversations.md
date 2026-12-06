@@ -195,8 +195,14 @@ Create the shared Matrix room with encryption, invite-only access and history
 visibility **joined**, then invite the owner and all configured bots. A room needs
 at least one linked local agent. Restart the connector. Shared-room processing
 requires all configured participants to have joined.
-Additional joined, invited or knocking participants do not block the existing
-agents. They may read room replies under Matrix's membership and encryption rules.
+
+Set the optional room field `"strictRoster": true` to pause Riftjack's linked
+room access while any unlisted user is joined, invited, or knocking. List all
+participants explicitly in `owner`, `bots`, and `observers` for these rooms.
+In strict rooms, discovery cannot add peers to the configured list. With the
+field omitted or set to `false`, additional joined, invited or knocking
+participants do not block the existing agents. They may read room replies
+under Matrix's membership and encryption rules.
 Their messages do not become instructions merely by joining. Peer discovery,
 described below, enables observations and bounded mentions for announcing agents.
 An optional `observers` array

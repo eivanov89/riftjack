@@ -11,7 +11,7 @@ import { PEER_CREDIT, MENTION_REPLY_LIMIT, peerMentionReminder } from './routing
 export { PEER_CREDIT, MENTION_REPLY_LIMIT } from './routing-instructions.js';
 
 type Agent = { bot: string; owner: string; home: string; session: string; thread?: string };
-type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[]; addresses?: Record<string, string[]> };
+type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[]; addresses?: Record<string, string[]>; strictRoster?: boolean };
 type Configuration = { version: 1; agents: Agent[]; rooms: Room[] };
 type Entry = { seq: number; id: string; sender: string; role: 'human' | 'agent' | 'participant'; body: string; type: string; reply?: string };
 type Cursor = { seq: number; offset: number };
@@ -63,15 +63,19 @@ export function mentionText(text: string, mentions: string[], name: (id: string)
   return [text, mentions.map(id => `[${markdownText(name(id))}](https://matrix.to/#/${encodeURI(id)})`).join(' ')].filter(Boolean).join('\n\n');
 }
 
-// Configured participants must be present. Additional room members do not
-// block shared conversations; routing permissions still come from configuration.
-export function isSharedRoomState(state: RoomState, members: string[]): boolean {
+// Configured participants must be present. Strict rooms also require every active member to be listed.
+export function isSharedRoomState(state: RoomState, members: string[], strictRoster = false): boolean {
   const content = (type: string) => state.find(e => e.type === type && e.state_key === '')?.content;
   if (content('m.room.encryption')?.algorithm !== 'm.megolm.v1.aes-sha2' ||
       content('m.room.join_rules')?.join_rule !== 'invite' ||
       content('m.room.history_visibility')?.history_visibility !== 'joined') return false;
   const users = state.filter(e => e.type === 'm.room.member');
-  return members.every(id => users.find(e => e.state_key === id)?.content?.membership === 'join');
+  if (!members.every(id => users.find(e => e.state_key === id)?.content?.membership === 'join')) return false;
+  if (!strictRoster) return true;
+  return !users.some(e => {
+    const membership = e.content?.membership;
+    return (membership === 'join' || membership === 'invite' || membership === 'knock') && !members.includes(e.state_key!);
+  });
 }
 
 export class ConversationLinks {
@@ -107,6 +111,7 @@ export class ConversationLinks {
           !room.bots.every(matrixUser) || (room.observers !== undefined && (!Array.isArray(room.observers) || !room.observers.every(matrixUser))) || !unique(roomMembers(room)) || c.agents.some(a => a.home === room.room) ||
           !room.bots.some(bot => c.agents.some(a => a.bot === bot))) throw new PublicError('A shared room requires the owner and distinct agents, including a linked local agent.');
       if (room.executors !== undefined && (!Array.isArray(room.executors) || !room.executors.every(id => matrixUser(id) && room.observers?.includes(id)) || !unique(room.executors))) throw new PublicError('Executors must be distinct configured observers.');
+      if (room.strictRoster !== undefined && typeof room.strictRoster !== 'boolean') throw new PublicError('strictRoster must be true or false.');
       if (room.addresses !== undefined) {
         if (!room.addresses || typeof room.addresses !== 'object' || Array.isArray(room.addresses) ||
             Object.keys(room.addresses).length !== room.bots.length ||
@@ -178,6 +183,7 @@ export class ConversationLinks {
   bots(bot: string, room: string): string[] {
     const shared = this.room(bot, room);
     if (!shared) return [];
+    if (shared.strictRoster) return [...shared.bots];
     const known = this.discovered[room], joined = this.joined.get(room);
     const peers = known?.members === membershipKey(shared) ? Object.entries(known.agents)
       .filter(([id, peer]) => joined?.get(id)?.id === peer.join).map(([id]) => id) : [];
@@ -206,6 +212,7 @@ export class ConversationLinks {
         hello.name.length > 100 || /[\x00-\x1f]/.test(hello.name) || !joined || !Number.isFinite(event.origin_server_ts) ||
         event.origin_server_ts! < joined.at || event.origin_server_ts! < now - 300_000 || event.origin_server_ts! > now + 60_000) return false;
     if (shared.bots.includes(sender)) return true;
+    if (shared.strictRoster) return false;
     const old = this.discovered[room];
     const agents = old?.members === membershipKey(shared) ? { ...old.agents } : {};
     if (!agents[sender] && Object.keys(agents).length >= PEER_LIMIT) return false;
@@ -235,7 +242,7 @@ export class ConversationLinks {
     if (room !== a.home && !shared) return false;
     const state = await getState();
     if (!shared) return isPrivateRoomState(state, bot, sender);
-    const permitted = isSharedRoomState(state, roomMembers(shared));
+    const permitted = isSharedRoomState(state, roomMembers(shared), shared.strictRoster);
     const joined = new Map<string, { id: string; at: number }>();
     if (permitted) for (const member of state) {
       if (member.type !== 'm.room.member' || member.content?.membership !== 'join' || !member.state_key) continue;
