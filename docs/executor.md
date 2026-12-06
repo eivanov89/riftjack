@@ -10,7 +10,32 @@ entry point, not a Bot Manager account type or an external Grok worker. The usua
 agent instance can remain on a different computer. An agent submits exactly the
 same addressed messages as an authorized human.
 
-## Install
+## Quick install on Ubuntu or Debian
+
+On a 64-bit amd64 or arm64 server with systemd, run this from an interactive
+terminal with Python 3.8+ and sudo. Have a dedicated Matrix account ready. Use
+its password, or supply a device-bound access token if the account uses SSO.
+
+```sh
+curl -fL https://raw.githubusercontent.com/reikairo/riftjack/main/scripts/install-executor.py -o install-executor.py && sudo python3 -I install-executor.py
+```
+
+The installer asks for your homeserver, the executor account, your own Matrix ID
+and any other trusted senders who should be able to run builds. Press Enter at
+the room prompt to create an encrypted room and receive an invitation as a room
+administrator. To use an existing encrypted room, supply its internal ID in the form `!id:server` and
+invite the executor from your allowed account. The installer prints a test command
+for the room. On amd64 its output should include `x86_64`.
+
+The script installs Node.js 24 and Riftjack under `/var/lib/riftjack-executor`,
+runs the offline configuration check, enables the `riftjack-executor` systemd
+service and checks its Matrix startup log. The dedicated service user runs in
+limited mode. Its workspace, credentials, policy and device state live under
+`/var/lib/riftjack-executor/instance`. Re-running the installer keeps an
+existing managed installation. For logs use `sudo journalctl -fu riftjack-executor`.
+To connect agents on another host, follow [Link an existing agent room](#link-an-existing-agent-room).
+
+## Manual install
 
 Use a 64-bit OS and Node.js 24 or newer. On ARM64, the pinned Matrix crypto
 package's installer selects a Linux ARM64 native library. Its download and runtime
