@@ -199,7 +199,8 @@ requires all configured participants to have joined.
 Set the optional room field `"strictRoster": true` to pause Riftjack's linked
 room access while any unlisted user is joined, invited, or knocking. List all
 participants explicitly in `owner`, `bots`, and `observers` for these rooms.
-In strict rooms, discovery cannot add peers to the configured list. With the
+In strict rooms, discovery does not add routing targets. Existing conversation
+history is retained when strict mode is enabled for the same roster. With the
 field omitted or set to `false`, additional joined, invited or knocking
 participants do not block the existing agents. They may read room replies
 under Matrix's membership and encryption rules.
