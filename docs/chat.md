@@ -278,7 +278,9 @@ human message that it is queued and will be retried automatically. If the check 
 the connector resumes delivery, one turn at a time, in the original rooms and
 threads. The sender receives the normal answer to their original message.
 After another quota refusal, the connector keeps the events and waits for the
-next reported reset. With no known reset time it waits 15 minutes. A recurring
+next reported reset. In the owner’s private chat, the queued-message reply shows the
+next scheduled check in UTC and the remaining days, hours and minutes. With no
+known reset time it schedules another check in 15 minutes. A recurring
 timer retains one outstanding occurrence and skips elapsed slots.
 
 An interrupted turn may already have changed files, pushed a commit or sent a

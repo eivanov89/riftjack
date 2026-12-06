@@ -1,7 +1,7 @@
 import { AppServer } from './app-server.js';
 import type { Config } from './config.js';
 import { PublicError, UsageLimitError } from './errors.js';
-import { formatUsageTable, USAGE_COLUMNS } from './usage-table.js';
+import { formatQuotaTime, formatUsageTable, USAGE_COLUMNS } from './usage-table.js';
 
 type Window = { usedPercent: number; windowDurationMins: number | null; resetsAt: number | null };
 type Limits = { limitId?: string | null; rateLimitReachedType?: string | null; primary?: Window | null; secondary?: Window | null };
@@ -35,8 +35,7 @@ export function codexQuotaError(result?: CodexRateLimits | null, now = Date.now(
     const timestamp = window?.resetsAt;
     if (typeof timestamp !== 'number' || !Number.isSafeInteger(timestamp) || timestamp >= 1e10 || timestamp * 1000 <= now) continue;
     retryAt = Math.max(retryAt ?? 0, timestamp * 1000);
-    const utc = new Date(timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ').replace(/:00$/, '');
-    resets.push(`${label} limit resets at ${utc} UTC.`);
+    resets.push(`${label} limit resets at ${formatQuotaTime(timestamp * 1000, now)}.`);
   }
   return new UsageLimitError([reason, ...(resets.length ? resets : ['Reset time unavailable. Check !usage later.'])].join(' '), retryAt);
 }

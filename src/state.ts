@@ -54,8 +54,9 @@ export class State {
     messages.push({ ...message, attempted: false }); this.save();
   }
   recoverable(bot: string): Recoverable[] { return [...this.data.messages?.[bot] ?? []]; }
-  quotaExhausted(bot: string): boolean { return this.data.quotaRetryAt?.[bot] !== undefined; }
-  quotaRetryReady(bot: string, now = Date.now()): boolean { return (this.data.quotaRetryAt?.[bot] ?? 0) <= now; }
+  nextQuotaCheckAt(bot: string): number | undefined { return this.data.quotaRetryAt?.[bot]; }
+  quotaExhausted(bot: string): boolean { return this.nextQuotaCheckAt(bot) !== undefined; }
+  quotaRetryReady(bot: string, now = Date.now()): boolean { return (this.nextQuotaCheckAt(bot) ?? 0) <= now; }
   private scheduleQuotaCheck(bot: string, retryAt?: number) {
     const now = Date.now(), previous = this.data.quotaRetryAt?.[bot];
     const fallback = previous && previous > now ? previous : now + 15 * 60_000;

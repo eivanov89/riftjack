@@ -794,12 +794,12 @@ test('Claude distinguishes plan quota failures from model text, child errors and
     writeFileSync(join(f.dir, 'provider-event.json'), JSON.stringify(value));
     return f.backend('claude', '[provider-event]', 'service', signal(), '@owner:test');
   };
-  await assert.rejects(run(event), e => e instanceof UsageLimitError && e.retryAt === Date.parse('2026-12-06T04:00:00Z') && /weekly limit.*10pm \(America\/Chicago\)/.test(e.message));
+  await assert.rejects(run(event), e => e instanceof UsageLimitError && e.retryAt === Date.parse('2026-12-06T04:00:00Z') && /weekly limit.*2026-12-06 04:00 UTC \(in 0 days 00 hours 01 minute\)/.test(e.message));
   await assert.rejects(run([{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1924992000 } }, event]),
     e => e instanceof UsageLimitError && e.retryAt === 1924992000000);
   await assert.rejects(run({ ...event, api_error: 'usage_limit_reached',
-    api_error_params: { rate_limit_info: { resetsAt: 1924992000 } } }),
-    e => e instanceof UsageLimitError && e.message.includes('2031-01-01 00:00 UTC'));
+    api_error_params: { rate_limit_info: { resetsAt: Date.parse('2026-12-07T06:02:00Z') / 1000 } } }),
+    e => e instanceof UsageLimitError && e.message.includes('2026-12-07 06:02 UTC (in 1 day 02 hours 03 minutes)'));
   await assert.rejects(run({ type: 'result', is_error: true, subtype: 'success', api_error: 'usage_limit_reached', result: 'private detail' }),
     e => e instanceof UsageLimitError && !e.message.includes('private detail'));
   await assert.rejects(run({ ...event, message: { ...event.message, content: [{ type: 'text', text: 'Too many requests' }] } }),

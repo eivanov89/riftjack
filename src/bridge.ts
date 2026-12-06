@@ -13,6 +13,7 @@ import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from '
 import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
 import type { Pending, QuotaScope, State } from './state.js';
 import { PublicError } from './accounts.js';
+import { formatQuotaTime } from './usage-table.js';
 import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
 import type { RestartScope } from './restart.js';
@@ -306,7 +307,10 @@ export class Bridge {
         if (!event.sender || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender) ||
             this.stopped || o.isStopping?.() || !o.state.quotaExhausted(o.botId) ||
             !o.state.recoverable(o.botId).some(m => m.quota && m.event.event_id === event.event_id)) continue;
-        await this.reply(room, event, status + ' Your message is queued. Riftjack will retry automatically. You do not need to resend it.');
+        const nextCheck = o.state.nextQuotaCheckAt(o.botId);
+        const schedule = nextCheck !== undefined && event.sender === o.owner && !o.shared?.(room)
+          ? ' Next scheduled check: ' + formatQuotaTime(nextCheck) + '.' : '';
+        await this.reply(room, event, status + ' Your message is queued. Riftjack will retry automatically.' + schedule + ' You do not need to resend it.');
       } catch (error) { o.report(error); }
     }
   }

@@ -341,19 +341,28 @@ test('one saved message can establish quota recovery at the reported reset time'
 });
 
 test('a later refusal without metadata preserves the known reset time', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-05T23:00:00Z') });
   let inputs = 0;
-  const deadline = Date.now() + 60_000, bot = '@bot:test';
+  const deadline = Date.parse('2026-12-06T06:00:00Z'), bot = '@bot:test';
   const f = fixture(t, 'claude', async () => {
     throw new UsageLimitError('Quota exhausted', ++inputs === 1 ? deadline : undefined);
   }, true, { recoverMessages: true });
   await f.bridge.handle('!home:test', event('First', '$first'));
-  t.mock.timers.tick(30_000);
+  t.mock.timers.tick(61 * 60_000);
   await f.bridge.handle('!home:test', event('Second', '$second'));
+  assert.ok(f.replies.at(-1)?.includes('Next scheduled check: 2026-12-06 06:00 UTC (in 0 days 05 hours 59 minutes)'));
   const restored = new State(f.file);
   assert.equal(restored.quotaRetryReady(bot, deadline - 1), false);
   assert.equal(restored.quotaRetryReady(bot, deadline), true);
   assert.equal(restored.recoverable(bot).length, 2);
+});
+
+test('when no reset is known, the owner sees the scheduled fallback check', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-05T23:55:00Z') });
+  const f = fixture(t, 'claude', async () => { throw new UsageLimitError('Quota exhausted'); }, true, { recoverMessages: true });
+  await f.bridge.handle('!home:test', event('First', '$first'));
+  await f.bridge.handle('!home:test', event('Second', '$second'));
+  assert.ok(f.replies.at(-1)?.includes('Next scheduled check: 2026-12-06 00:10 UTC (in 0 days 00 hours 15 minutes)'));
 });
 
 test('new human messages share one early quota check and receive the result in their own conversations', async t => {

@@ -25,6 +25,7 @@ import { claudeEngineReport, type EngineReport } from './bot-status.js';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
+import { formatQuotaTime } from './usage-table.js';
 import { ProviderNotice, PublicError, UsageLimitError } from './errors.js';
 import { imageMime, MAX_ATTACHMENTS, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
 import { approvalInstructions } from './approval-instructions.js';
@@ -72,10 +73,9 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
   const period = limit?.[1]?.toLowerCase() ?? (info?.rateLimitType === 'seven_day' ? 'weekly' : info?.rateLimitType === 'five_hour' ? '5-hour' : 'usage');
   const resetsAt = info?.resetsAt;
   let retryAt: number | undefined;
-  let retry = 'Try again when your quota is available.';
+  let localReset = '';
   if (typeof resetsAt === 'number' && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e10) {
     retryAt = resetsAt * 1000;
-    retry = 'Try again after ' + new Date(retryAt).toISOString().replace('T', ' ').slice(0, 16) + ' UTC.';
   } else {
     const reset = / · resets ((?:1[0-2]|[1-9])(?::[0-5]\d)?(?:am|pm)) \(([A-Za-z_]+(?:\/[A-Za-z_-]+){0,2})\)$/i.exec(line);
     if (reset) {
@@ -85,11 +85,12 @@ function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsA
         const hour = Number(clock[1]) % 12 + (clock[3].toLowerCase() === 'pm' ? 12 : 0);
         const time = String(hour).padStart(2, '0') + ':' + (clock[2] ?? '00');
         retryAt = nextReminder({ frequency: 'daily', timezone: zone, time }, Date.now());
-        retry = 'Try again after ' + reset[1] + ' (' + zone + ').';
+        localReset = ' Local reset time: ' + reset[1] + ' (' + zone + ').';
       } catch { /* Unknown time zone; keep the generic retry guidance. */ }
     }
   }
-  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry, retryAt);
+  const retry = retryAt === undefined ? 'Try again when your quota is available.' : 'Try again after ' + formatQuotaTime(retryAt) + '.';
+  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry + localReset, retryAt);
 }
 
 // Only provider metadata selects a public explanation. Never echo arbitrary CLI error text.
