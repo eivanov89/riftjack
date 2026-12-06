@@ -52,6 +52,10 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const short = (value: unknown, max = 160): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\x00-\x1f]/.test(value);
 const timerMessage = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 4000 && !/[\x00-\x08\x0b-\x1f]/.test(value);
 
+export class NotificationQueueFullError extends Error {
+  constructor() { super('Completion notification queue full.'); }
+}
+
 // A small durable inbox of completion watches, not a process runner. Tasks keep
 // running independently; cancelling a watch never kills the watched process.
 export class BackgroundTasks {
@@ -163,7 +167,7 @@ export class BackgroundTasks {
     const pending = this.watches.filter(w => w.notification?.group === notification.group && w.notification.progress &&
       this.visible(w, target) && w.state === 'waiting' && !w.delivery);
     const count = this.watches.filter(w => w.state === 'waiting' || w.state === 'dispatching' || !!w.delivery).length;
-    if (count - pending.length >= 100) throw new Error('Completion notification queue full.');
+    if (count - pending.length >= 100) throw new NotificationQueueFullError();
     // Commit admission to disk before changing deduplication or superseding progress.
     // A failed save must leave the same id retryable, including after restart.
     const candidates = this.watches.map(w => pending.includes(w) ? { ...w, state: 'cancelled' as const } : w);

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { realpathSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,11 +80,14 @@ test('only run observations can identify the original request thread', () => {
   for (const action of ['status', 'log', 'cancel']) assert.equal(executorObservation({ ...meta, action, originalRequest: '$initial' }), false);
 });
 
-for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplicate before acknowledgement', 'before duplicate receipt'] as const) {
+for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplicate before acknowledgement', 'before duplicate receipt', 'cwd renamed after completion', 'legacy receipt after rename'] as const) {
   test('a retried Matrix transaction delivers one completion (' + timing + ')', async t => {
     const f = setup(t), launches: string[] = [], posts: ExecutorPost[] = [];
-    const queue = new ExecutorQueue(join(f.dir, 'host'), host, { workspace: f.workspace, rooms: [room],
+    const openQueue = () => new ExecutorQueue(join(f.dir, 'host'), host, { workspace: f.workspace, rooms: [room],
       senders: [bot], mode: 'limited', sudoActions: {} }, dir => { launches.push(dir); });
+    let queue = openQueue();
+    const input = { ...run, cwd: 'build' };
+    mkdirSync(join(f.workspace, input.cwd));
     let jobs = f.open();
     const deliver = (post: ExecutorPost) => jobs.receive(room, { type: 'm.room.message', sender: host,
       event_id: '$' + post.id, content: { msgtype: 'm.text', 'riftjack.executor_observation': post.observation,
@@ -108,10 +111,22 @@ for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplic
       }
       return event;
     };
-    jobs.call(run, origin);
+    jobs.call(input, origin);
     await assert.rejects(jobs.pump(), /acknowledgement lost/);
     await tick(); // The first event reached the executor and started the command.
     writeFileSync(join(launches[0], 'result.json'), JSON.stringify({ status: 'running', updated: Date.now() }));
+    if (timing === 'cwd renamed after completion' || timing === 'legacy receipt after rename') {
+      writeFileSync(join(launches[0], 'result.json'), JSON.stringify({ status: 'succeeded', updated: Date.now(), code: 0 }));
+      await tick();
+      renameSync(join(f.workspace, input.cwd), join(f.workspace, 'archived'));
+      if (timing === 'legacy receipt after rename') {
+        const path = join(f.dir, 'host', 'queue.json');
+        const journal = JSON.parse(readFileSync(path, 'utf8'));
+        delete journal.jobs[0].bodyHash;
+        writeFileSync(path, JSON.stringify(journal));
+      }
+      queue = openQueue();
+    }
     jobs = f.open();
     await jobs.pump();
     assert.equal(submissions.length, 2); assert.deepEqual(submissions[1], submissions[0]);
@@ -124,19 +139,19 @@ for (const timing of ['after acknowledgement', 'before acknowledgement', 'duplic
       const unrelated = '$other';
       await deliver({ ...duplicate, event: unrelated, observation: { ...duplicate.observation!, request: unrelated,
         state: 'failed', sequence: completed.observation!.sequence + 1 } });
-      assert.equal(JSON.parse(jobs.call(run, origin)).state, 'sent');
+      assert.equal(JSON.parse(jobs.call(input, origin)).state, 'sent');
     }
     if (timing === 'before duplicate receipt') await deliver(completed);
     await deliver(duplicate);
     jobs = f.open();
     if (timing !== 'before duplicate receipt') {
       await deliver(completed);
-      assert.equal(JSON.parse(jobs.call(run, origin)).state, 'succeeded');
+      assert.equal(JSON.parse(jobs.call(input, origin)).state, 'succeeded');
     }
     const delivered = posts.length;
     await jobs.pump(); await tick(); // Allow a reconciliation read after reordered delivery.
     for (const post of posts.slice(delivered)) await deliver(post);
-    assert.equal(JSON.parse(jobs.call(run, origin)).state, 'succeeded');
+    assert.equal(JSON.parse(jobs.call(input, origin)).state, 'succeeded');
     assert.equal(submissions.length, 2); assert.equal(launches.length, 1);
     assert.deepEqual(f.notices.map(n => n.target.session), [origin.session]);
   });
@@ -185,14 +200,16 @@ test('two independent clients use one serialized executor in separate rooms', as
   }
   const send = async (post: ExecutorPost) => clients.get(post.sender)!.receive(post.room, { event_id: '$' + post.id, sender: host, type: 'm.room.message',
     content: { msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: post.event }, 'riftjack.executor_observation': post.observation } });
-  for (let i = 0; i < 120 && f.notices.length < 2; i++) {
+  // The runner can report uncertainty before writing its first heartbeat.
+  const completions = () => f.notices.filter(n => n.text.includes('"state":"succeeded"'));
+  for (let i = 0; i < 400 && completions().length < 2; i++) {
     await queue.tick({ allowed: async () => true, prepare: async () => ({}), send });
     const data = JSON.parse(readFileSync(join(f.dir, 'host', 'queue.json'), 'utf8'));
     assert.ok(data.jobs.filter((j: any) => ['starting', 'running'].includes(j.state)).length <= 1);
     await new Promise(r => setTimeout(r, 30));
   }
-  assert.deepEqual(f.notices.map(n => n.target.room).sort(), ['!claude:example.com', '!codex:example.com']);
-  assert.ok(f.notices.every(n => n.text.includes('succeeded') && n.text.includes('hello')), JSON.stringify(f.notices));
+  assert.deepEqual(completions().map(n => n.target.room).sort(), ['!claude:example.com', '!codex:example.com']);
+  assert.ok(completions().every(n => n.text.includes('hello')), JSON.stringify(f.notices));
 });
 
 for (const timing of ['busy', 'reset before result', 'reset after result', 'revoked after result'] as const) {
@@ -379,6 +396,44 @@ test('only decrypted correlated replies enter the journal and a crash after back
   const data = JSON.parse(readFileSync(backgroundFile, 'utf8'));
   assert.equal(data.watches.length, 1); assert.equal(data.notified.length, 1);
   assert.equal(JSON.parse(restarted.call({ action: 'status', job_id: job.job_id }, origin)).state, 'failed');
+});
+
+for (const replyIndex of [1, 3]) test('cancel retries stop after the executor acknowledges attempt ' + (replyIndex === 1 ? 'one' : 'two'), async t => {
+  const f = setup(t), jobs = f.open(), { job_id } = JSON.parse(jobs.call(run, origin));
+  const cancel = { action: 'cancel', job_id };
+  await jobs.pump();
+  jobs.call(cancel, origin); jobs.call(cancel, origin); await jobs.pump();
+  const resumed = f.open();
+  resumed.call({ action: 'status', job_id }, origin); await resumed.pump();
+  const observe = (index: number) => resumed.receive(room, { type: 'm.room.message', sender: host, event_id: '$reply' + index,
+    content: { msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: '$submission' },
+      'riftjack.executor_observation': { ...f.sent[index].content['riftjack.executor_request'], request: '$submission', sequence: index, state: 'running' } } });
+  await observe(2);
+  resumed.call(cancel, origin); await resumed.pump();
+  assert.deepEqual(f.sent.map(m => m.content['riftjack.executor_request'].action), ['run', 'cancel', 'status', 'cancel']);
+  assert.notEqual(f.sent[1].txn, f.sent[3].txn);
+  await observe(replyIndex);
+  assert.equal(JSON.parse(resumed.call(cancel, origin)).cancel_requested, true);
+  await resumed.pump(); assert.equal(f.sent.length, 4);
+});
+
+test('full background queue defers executor observations across restart until capacity returns', async t => {
+  const f = setup(t), jobs = f.open(), file = join(f.dir, 'background.json');
+  const tasks = new BackgroundTasks(file, f.workspace);
+  for (let i = 0; i < 100; i++) tasks.notify('fill-' + i, origin, 'pending', { group: 'fill', progress: false });
+  f.io.notify = (id, target, text) => tasks.notify(id, target, text, { group: id, progress: false });
+  jobs.call(run, origin); await jobs.pump();
+  const observe = (sequence: number, state: string) => jobs.receive(room, { type: 'm.room.message', sender: host, event_id: '$reply' + sequence,
+    content: { msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: '$submission' },
+      'riftjack.executor_observation': { ...f.sent[0].content['riftjack.executor_request'], request: '$submission', sequence, state } } });
+  await observe(1, 'uncertain'); await observe(2, 'succeeded');
+  const restarted = f.open();
+  await restarted.pump();
+  assert.equal(JSON.parse(restarted.call(run, origin)).state, 'succeeded');
+  tasks.cancelNotifications('fill', origin);
+  await restarted.pump(); await f.open().pump();
+  const admitted = JSON.parse(readFileSync(file, 'utf8')).watches.filter((w: { id: string }) => w.id.startsWith('executor-job-'));
+  assert.deepEqual(admitted.map((w: { timer: { message: string } }) => JSON.parse(w.timer.message.split('\n')[1]).state), ['uncertain', 'succeeded']);
 });
 
 test('explicit log inspection can refresh after a missing executor reply without resubmitting the run', async t => {

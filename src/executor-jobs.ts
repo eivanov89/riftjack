@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { saveJson } from '../scripts/executor-storage.mjs';
-import type { BackgroundTarget } from './background-tasks.js';
+import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
 import type { MatrixEvent } from './bridge.js';
 import type { ExecutorClientPolicy, ExecutorRoute } from './executor-clients.js';
 import { executorObservation, executorTerminal, validExecutorArgv, validId, type ExecutorObservation, type ExecutorOperation } from './executor-protocol.js';
@@ -10,8 +10,9 @@ import { PublicError } from './errors.js';
 type Origin = BackgroundTarget & { event: string };
 type Run = { cwd: string; timeoutSeconds: number; argv?: string[]; sudo?: true; sudoAction?: string };
 type Op = ExecutorOperation & { txn: string; ciphertext?: unknown; request?: string; sentAt?: number; uncertain?: boolean; answered?: boolean };
+type Notice = { id: string; text: string };
 type Job = { id: string; bot: string; backend: 'claude' | 'codex'; origin: Origin; route: ExecutorRoute; requestId: string; run: Run;
-  ops: Op[]; observation?: ExecutorObservation; cancelRequested?: boolean; controlError?: string; notice?: { id: string; text: string } };
+  ops: Op[]; observation?: ExecutorObservation; cancelRequested?: boolean; controlError?: string; notices?: Notice[] };
 export type ExecutorClientTransport = {
   authorized(sender: string): boolean;
   stopping(): boolean;
@@ -57,6 +58,9 @@ export class ExecutorJobs {
     if (data.version !== 1 || !Array.isArray(data.jobs) || data.jobs.some((j: Job) => j.bot !== bot || j.backend !== backend ||
       !validId(j.id) || !j.origin?.session || !j.route?.room || !j.ops?.length || j.ops[0].action !== 'run')) throw Error('Invalid executor client journal. Restore it before startup.');
     this.jobs = data.jobs;
+    for (const job of this.jobs as (Job & { notice?: Notice })[]) {
+      if (job.notice) { job.notices = [job.notice]; delete job.notice; }
+    }
   }
   private healthy() { if (this.storageError) throw this.storageError; }
   private save() {
@@ -106,12 +110,15 @@ export class ExecutorJobs {
       Object.keys(input).some(k => k !== 'job_id' && k !== 'action')) throw new PublicError('Use status, log or cancel with the returned job_id.');
     const job = this.jobs.find(j => j.id === input.job_id && sameScope(j.origin, origin));
     if (!job || !this.granted(origin.sender, job.route)) throw new PublicError('No accessible executor job with that ID in this conversation.');
-    if (executorTerminal.has(job.observation?.state ?? '') || (action === 'cancel' && job.cancelRequested)) return view(job);
-    const pending = job.ops.find(op => op.action === action);
+    if (executorTerminal.has(job.observation?.state ?? '')) return view(job);
+    const pending = job.ops.filter(op => op.action === action).at(-1);
+    // A correlated cancel reply retires the operation. Only then is another cancel redundant.
+    if (action === 'cancel' && job.cancelRequested && !pending) return view(job);
     // A Matrix acknowledgement does not guarantee that the agent decrypted the reply.
     // Coalesce recent inspections, then allow an explicit new read against the same job.
-    if (!pending || (action !== 'cancel' && pending.sentAt !== undefined && Date.now() - pending.sentAt >= 30000)) {
-      if (pending) job.ops = job.ops.filter(op => op !== pending);
+    if (!pending || (pending.sentAt !== undefined && (action === 'cancel' || Date.now() - pending.sentAt >= 30000))) {
+      // Keep sent cancels correlated until any attempt is acknowledged.
+      if (pending && action !== 'cancel') job.ops = job.ops.filter(op => op !== pending);
       job.ops.push(operation(job.id, action));
       if (action === 'cancel') job.cancelRequested = true;
       this.save();
@@ -119,10 +126,18 @@ export class ExecutorJobs {
     return view(job);
   }
   private notify(job: Job) {
-    if (!job.notice) return;
-    this.healthy();
-    this.io.notify(job.notice.id, { ...job.origin, executorRoute: job.route }, job.notice.text);
-    delete job.notice; this.save();
+    while (job.notices?.length) {
+      this.healthy();
+      const notice = job.notices[0];
+      try { this.io.notify(notice.id, { ...job.origin, executorRoute: job.route }, notice.text); }
+      catch (error) {
+        if (error instanceof NotificationQueueFullError) return;
+        throw error;
+      }
+      job.notices.shift();
+      if (!job.notices.length) delete job.notices;
+      this.save();
+    }
   }
   async pump() {
     this.healthy();
@@ -173,18 +188,20 @@ export class ExecutorJobs {
     if (!job || !this.granted(job.origin.sender, job.route) || !await this.io.roomAllowed(job.route) || !this.granted(job.origin.sender, job.route)) return;
     const op = job.ops.find(o => o.token === meta.token && o.action === meta.action);
     if (!op || (op.request ? op.request !== meta.request : !op.ciphertext)) return;
-    this.notify(job);
     const previous = job.observation;
     const newer = !previous || meta.sequence > previous.sequence;
     const rejectedControl = control(op) && meta.state === 'rejected';
     if (op.answered && !newer) return;
     // The duplicate receipt is threaded on the retried PUT. Future observations use the original thread.
     op.request = meta.originalRequest ?? meta.request; op.answered = true; delete op.uncertain; delete op.ciphertext;
-    if (control(op)) job.ops = job.ops.filter(o => o !== op);
+    if (op.action === 'cancel' && !rejectedControl) {
+      job.cancelRequested = true;
+      job.ops = job.ops.filter(o => o.action !== 'cancel');
+    } else if (control(op)) job.ops = job.ops.filter(o => o !== op);
     if (rejectedControl) {
       job.controlError = meta.detail?.slice(0, 500) ?? 'Executor rejected the control request.';
-      if (op.action === 'cancel') job.cancelRequested = false;
-      job.notice = resultNotice({ ...meta, detail: job.controlError });
+      if (op.action === 'cancel') job.cancelRequested = job.ops.some(o => o.action === 'cancel');
+      (job.notices ??= []).push(resultNotice({ ...meta, detail: job.controlError }));
     } else if (newer && (!previous || !executorTerminal.has(previous.state) || previous.state === meta.state)) {
       const { state, sequence, request, token, action, jobId, code } = meta;
       job.observation = { state, sequence, request, token, action, jobId, code, signal: meta.signal?.slice(0, 64),
@@ -195,7 +212,7 @@ export class ExecutorJobs {
         job.ops = [job.ops[0]]; // The final observation satisfies outstanding inspections and cancellation.
       }
       if (state !== previous?.state && (executorTerminal.has(state) || state === 'uncertain')) {
-        job.notice = resultNotice(job.observation);
+        (job.notices ??= []).push(resultNotice(job.observation));
       }
     }
     if (meta.originalRequest && meta.originalRequest !== meta.request && !executorTerminal.has(job.observation?.state ?? '')) {

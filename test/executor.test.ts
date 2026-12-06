@@ -77,6 +77,27 @@ test('durable admission deduplicates events and job IDs; ignores strangers, wron
   assert.ok(f.saved().outbox.some((p: ExecutorPost) => p.body.includes('different request')));
 });
 
+test('a saved operation receipt requires the same sender, room, token and body', async t => {
+  const f = fixture(t), other = '@other:test', otherRoom = '!other:test';
+  const queue = new ExecutorQueue(f.dir, bot, { ...f.policy, rooms: [room, otherRoom], senders: [sender, other] }, () => {});
+  const submit = (body = f.run(), token = 'original', owner = sender, target = room) => {
+    const event = f.event(body);
+    return queue.receive(target, { ...event, sender: owner, content: { ...event.content,
+      'riftjack.executor_request': { jobId: body.id, action: 'run', token } } }, f.transport.allowed);
+  };
+  await submit();
+  await submit(f.run(), 'different');
+  await submit(f.run('one', 'different'));
+  await submit(f.run(), 'original', other);
+  await submit(f.run(), 'original', sender, otherRoom);
+  await submit();
+  const observations = f.saved().outbox.map((post: ExecutorPost) => post.observation!);
+  assert.deepEqual(observations.map((observation: { state: string }) => observation.state),
+    ['queued', 'rejected', 'rejected', 'rejected', 'rejected', 'queued']);
+  assert.equal(observations.at(-1).originalRequest, observations[0].request);
+  assert.equal(f.saved().jobs.length, 1);
+});
+
 test('outbox reuses the same encrypted event and transaction after uncertain delivery and restart', async t => {
   const f = fixture(t), q = new ExecutorQueue(f.dir, bot, f.policy, () => {});
   await q.receive(room, f.event(f.run()), f.transport.allowed);

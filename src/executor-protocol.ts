@@ -22,7 +22,7 @@ export function executorPolicy(value: unknown): ExecutorPolicy {
   return { workspace: realpathSync(value.workspace), mode: value.mode as ExecutorPolicy['mode'],
     senders: value.senders as string[], rooms: value.rooms as string[], sudoActions: value.sudoActions as Record<string, string[]> ?? {} };
 }
-export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy): Request | undefined {
+export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy, accepted?: RunRequest): Request | undefined {
   const prefix = `!exec ${bot} `;
   if (!body.startsWith(prefix)) return;
   if (body.length > 16_000) throw new Error('Executor request exceeds 16000 characters.');
@@ -39,7 +39,10 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
   const timeoutSeconds = v.timeoutSeconds ?? 3600;
   if (!Number.isInteger(timeoutSeconds) || (timeoutSeconds as number) < 1 || (timeoutSeconds as number) > 86400) throw new Error('timeoutSeconds must be 1–86400.');
   if (v.cwd !== undefined && typeof v.cwd !== 'string') throw new Error('cwd must be a workspace directory.');
-  const cwd = realpathSync(resolve(policy.workspace, v.cwd as string ?? '.'));
+  const path = resolve(policy.workspace, v.cwd as string ?? '.');
+  // Older receipts kept only the canonical cwd. An exact match can compare
+  // the saved run even after that directory disappears. New runs always resolve it.
+  const cwd = accepted?.id === v.id && accepted.cwd === path ? accepted.cwd : realpathSync(path);
   const rel = relative(policy.workspace, cwd);
   if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new Error('cwd must be inside the workspace.');
   let command: string[];

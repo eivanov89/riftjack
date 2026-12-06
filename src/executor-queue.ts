@@ -10,7 +10,7 @@ import { executorOperation, type ExecutorObservation, type ExecutorOperation, pa
 export type ExecutorEvent = { type?: string; sender?: string; event_id?: string; origin_server_ts?: number;
   content?: { msgtype?: string; body?: string; 'riftjack.executor_request'?: unknown; 'm.relates_to'?: { rel_type?: string } } };
 type Result = { status: string; pid?: number; started?: number; updated?: number; finished?: number; code?: number | null; signal?: string | null; bytes?: number };
-type Job = { operation?: ExecutorOperation; request: RunRequest; policy: string; room: string; sender: string; event: string; dir: string; state: string;
+type Job = { operation?: ExecutorOperation; bodyHash?: string; request: RunRequest; policy: string; room: string; sender: string; event: string; dir: string; state: string;
   offset: number; progressAt: number; wakeAt?: number; wakeOffset?: number; reported?: boolean; uncertaintyReported?: boolean; result?: Result };
 export type ExecutorPost = { observation?: ExecutorObservation; id: string; room: string; sender: string; event: string; body: string; file?: string; wake?: { jobId: string; reason: 'completed' | 'uncertain' | 'response' | 'progress' }; encrypted?: unknown };
 type Saved = { version: 1; since: number; heads: Record<string, string>; events: string[]; jobs: Job[]; outbox: ExecutorPost[]; sequence: number };
@@ -112,18 +112,29 @@ export class ExecutorQueue {
     const reply = (text: string, file?: string) => this.post(room, event.sender!, event.event_id!, text, file, response,
       operation && { operation, job: observed });
     try {
-      const request = parseExecutorRequest(event.content.body, this.bot, this.policy)!;
+      const accepted = operation?.action === 'run' ? this.data.jobs.find(j => j.request.id === operation.jobId) : undefined;
+      // A transport retry carries the original body. Recover its receipt even if the
+      // command removed its cwd or the operator has since changed the launch policy.
+      if (accepted && (accepted.room !== room || accepted.sender !== event.sender || accepted.operation?.token !== operation?.token ||
+        (accepted.bodyHash && accepted.bodyHash !== hash(event.content.body)))) {
+        throw new Error('Job ID already exists with a different request or owner. Use a new ID for new work.');
+      }
+      const request = accepted?.bodyHash ? accepted.request : parseExecutorRequest(event.content.body, this.bot, this.policy, accepted?.request)!;
       if (operation && (request.id !== operation.jobId || request.action !== operation.action)) return;
       if (request.action !== 'run') response = { jobId: request.id, reason: 'response' };
-      const job = this.data.jobs.find(j => j.request.id === request.id);
+      const job = accepted ?? this.data.jobs.find(j => j.request.id === request.id);
       if (request.action === 'run') {
         if (job) {
           if (job.room !== room || job.sender !== event.sender || JSON.stringify(job.request) !== JSON.stringify(request)) reply('Job ID already exists with a different request or owner. Use a new ID for new work.');
-          else { observed = job; reply(this.describe(job) + ' Existing job retained; nothing was restarted.'); }
+          else {
+            observed = job;
+            if (operation) job.bodyHash ??= hash(event.content.body);
+            reply(this.describe(job) + ' Existing job retained; nothing was restarted.');
+          }
         } else if (this.data.jobs.length >= 1000) reply('Executor job journal is full; ask the owner to archive it.');
         else {
           const directory = join(this.dir, 'jobs', hash(request.id)); mkdirSync(directory, { recursive: true, mode: 0o700 }); syncDirectory(join(this.dir, 'jobs')); syncDirectory(this.dir);
-          observed = { operation, request, policy: hash(JSON.stringify(this.policy)), room, sender: event.sender!, event: event.event_id!, dir: directory, state: 'queued', offset: 0, progressAt: 0 };
+          observed = { operation, ...(operation && { bodyHash: hash(event.content.body) }), request, policy: hash(JSON.stringify(this.policy)), room, sender: event.sender!, event: event.event_id!, dir: directory, state: 'queued', offset: 0, progressAt: 0 };
           this.data.jobs.push(observed);
           reply(`${request.id}: queued; mode ${this.policy.mode}; timeout ${request.timeoutSeconds}s.`);
         }
