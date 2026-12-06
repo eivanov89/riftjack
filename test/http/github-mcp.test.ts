@@ -32,7 +32,10 @@ test('GitHub MCP reads approved repositories without a subscription or a command
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const requests: string[] = [];
   const subscriptions = new GitHubSubscriptions(join(root, 'subscriptions.json'), { ghConfigDir: root, repositories: ['example/project'] },
-    new BackgroundTasks(join(root, 'background.json'), root), async endpoint => { requests.push(endpoint); return [{ id: 7, body: 'Full review body', commit_id: 'a'.repeat(40) }]; });
+    new BackgroundTasks(join(root, 'background.json'), root), async endpoint => {
+      requests.push(endpoint);
+      if (endpoint === 'rate_limit') return { paused: false, core: { remaining: 42 } };
+      return [{ id: 7, body: 'Full review body', commit_id: 'a'.repeat(40) }]; });
   const target = { room: '!room:test', sender: '@alice:test', key: 'key', session: 'session' };
   const server = await startGitHubMcp((args, signal) => subscriptions.action(args, target, signal), new AbortController().signal);
   t.after(() => server.close()); let id = 0;
@@ -51,6 +54,13 @@ test('GitHub MCP reads approved repositories without a subscription or a command
   assert.ok(denied.result.isError); assert.equal(requests.length, 1);
   const list = await rpc('tools/call', { name: 'github_subscriptions', arguments: { action: 'list' } });
   assert.deepEqual(JSON.parse(list.result.content[0].text).subscriptions, []);
+  assert.ok(schema.action.enum.includes('rate_limit'));
+  const limits = await rpc('tools/call', { name: 'github_subscriptions', arguments: { action: 'rate_limit' } });
+  assert.equal(JSON.parse(limits.result.content[0].text).core.remaining, 42);
+  assert.equal(requests.at(-1), 'rate_limit');
+  const invalid = await rpc('tools/call', { name: 'github_subscriptions', arguments: { action: 'rate_limit', repository: 'private/other' } });
+  assert.ok(invalid.result.isError);
+  assert.equal(requests.length, 2);
 });
 
 for (const kind of ['codex', 'claude'] as const) test(`${kind} registers through MCP and resumes the same session after a PR change`, { timeout: 20_000 }, async t => {

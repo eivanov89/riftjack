@@ -63,7 +63,7 @@ if (process.env.GH_CONFIG_DIR === ${JSON.stringify(a)}) {
   assert.ok(calls.every(x => x.args.includes('GET') && x.args.includes('github.com')));
 });
 
-function rateFixture(t: TestContext, responses: Array<{ status: number; headers?: string; message?: string }>) {
+function rateFixture(t: TestContext, responses: Array<{ status: number; headers?: string; message?: string; body?: object }>) {
   const dir = mkdtempSync(join(tmpdir(), 'github-secondary-'));
   const log = join(dir, 'calls');
   const oldPath = process.env.PATH;
@@ -88,13 +88,13 @@ const log = ${JSON.stringify(log)};
 const n = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').length : 0;
 fs.appendFileSync(log, 'x');
 const response = ${JSON.stringify(responses)}[n] || {status:200};
-process.stdout.write('HTTP/2.0 '+response.status+' Test\\n'+(response.headers || '')+'\\n'+JSON.stringify({message:response.message}));
+process.stdout.write('HTTP/2.0 '+response.status+' Test\\n'+(response.headers || '')+'\\n'+JSON.stringify(response.body ?? {message:response.message}));
 process.exitCode = response.status >= 400 ? 1 : 0;
 `, { mode: 0o700 });
   process.env.PATH = dir + ':' + oldPath;
   const policy = { ghConfigDir: dir, repositories: ['example/project'] };
   return {
-    read: () => githubReader(policy)('repos/example/project/pulls/1', controller.signal),
+    read: (endpoint = 'repos/example/project/pulls/1') => githubReader(policy)(endpoint, controller.signal),
     calls: () => readFileSync(log, 'utf8').length,
     delays,
     async tick(ms: number) {
@@ -133,6 +133,57 @@ for (const scenario of [
     assert.equal(f.calls(), 2);
   });
 }
+
+test('an explicit quota read holds other readers until reset and reports cached status during the pause', async t => {
+  const exhausted = { resources: { core: { limit: 5000, used: 5000, remaining: 0, reset: 1767225660 } } };
+  const f = rateFixture(t, [{ status: 200, body: exhausted }, { status: 200 }]);
+  const status = await f.read('rate_limit');
+  assert.deepEqual(status.core, { limit: 5000, used: 5000, remaining: 0, observed_at: '2026-01-01T00:00:00.000Z',
+    reset_at: '2026-01-01T00:01:00.000Z' });
+  assert.equal(status.source, 'github');
+  assert.equal(status.last_throttle.reason, 'primary');
+  assert.equal(status.last_throttle.retry_at, status.core.reset_at);
+  const queued = f.read();
+  await f.tick(59_999);
+  assert.deepEqual(await f.read('rate_limit'), { ...status, source: 'cached' });
+  assert.equal(f.calls(), 1);
+  await f.tick(1);
+  await queued;
+  assert.equal(f.calls(), 2);
+});
+
+test('a successful PR read using the last primary request pauses until the later server deadline', async t => {
+  const f = rateFixture(t, [{ status: 200, headers: 'X-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1767225660\nRetry-After: Thu, 01 Jan 2026 00:02:00 GMT\n' }]);
+  await f.read();
+  const status = await f.read('rate_limit');
+  assert.equal(status.source, 'cached');
+  assert.equal(status.core.remaining, 0);
+  assert.equal(status.last_throttle.retry_at, '2026-01-01T00:02:00.000Z');
+  const next = f.read();
+  await f.tick(119_999);
+  assert.equal(f.calls(), 1);
+  await f.tick(1);
+  await next;
+});
+
+test('GitHub can throttle the status endpoint itself while the primary budget remains available', async t => {
+  const f = rateFixture(t, [{ status: 403, headers: 'retry-after: 4\nx-ratelimit-remaining: 10\n', message: 'Secondary rate limit' },
+    { status: 200, body: { resources: { core: { remaining: 9 }, search: { remaining: 0 } } } }]);
+  const status = await f.read('rate_limit');
+  assert.equal(status.paused, true);
+  assert.equal(status.last_throttle.reason, 'secondary');
+  assert.equal(status.last_throttle.http_status, 403);
+  assert.equal(status.core.remaining, 10);
+  assert.equal(status.last_throttle.retry_at, '2026-01-01T00:00:04.000Z');
+  await f.tick(3999);
+  assert.equal((await f.read('rate_limit')).source, 'cached');
+  assert.equal(f.calls(), 1);
+  await f.tick(1);
+  const fresh = await f.read('rate_limit');
+  assert.equal(fresh.paused, false);
+  assert.equal(fresh.last_throttle.retry_at, status.last_throttle.retry_at);
+  assert.equal(fresh.core.remaining, 9);
+});
 
 test('503 with Retry-After pauses polling and reports a server-requested delay', async t => {
   const f = rateFixture(t, [{ status: 503, headers: 'retry-after: 2\n' }]);

@@ -1,4 +1,5 @@
 import { MAX_GITHUB_PR_SELECTIONS, MAX_GITHUB_SUBSCRIPTIONS, DEFAULT_GITHUB_POLL_SECONDS } from './github-limits.js';
+import { GitHubRateLimit } from './github-rate-limit.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
@@ -39,7 +40,7 @@ export function loadGitHubPolicies(path?: string, workspace?: string): GitHubPol
 }
 
 export type GitHubRead = (endpoint: string, signal: AbortSignal) => Promise<any>;
-type RequestBudget = { tail: Promise<void>; notBefore: number; secondaryFailures: number };
+type RequestBudget = { tail: Promise<void>; notBefore: number; limits: GitHubRateLimit };
 const GITHUB_REQUEST_TIMEOUT_SECONDS = 30;
 const githubTransportTimeout = /^(?:gh: )?Get "https:\/\/api\.github\.com\/[^"\r\n]*": (dial tcp \S+: (?:connect: (?:operation|connection) timed out|i\/o timeout)|net\/http: TLS handshake timeout)$/i;
 const requestBudgets = new Map<string, RequestBudget>();
@@ -60,12 +61,16 @@ export function githubReader(policy: GitHubPolicy): GitHubRead {
   return async (endpoint, signal) => {
     signal.throwIfAborted();
     let budget = requestBudgets.get(policy.ghConfigDir);
-    if (!budget) requestBudgets.set(policy.ghConfigDir, budget = { tail: Promise.resolve(), notBefore: 0, secondaryFailures: 0 });
+    if (!budget) requestBudgets.set(policy.ghConfigDir, budget = { tail: Promise.resolve(), notBefore: 0, limits: new GitHubRateLimit() });
     const shared = budget;
+    const inspecting = endpoint === 'rate_limit';
+    if (inspecting && shared.limits.retryAt > Date.now()) return shared.limits.report('cached');
     const request = shared.tail.then(async () => {
       signal.throwIfAborted();
       // Serialize through the response, not just the start time. A response may
       // postpone every request already queued by other bots sharing credentials.
+      if (inspecting && shared.limits.retryAt > Date.now()) return shared.limits.report('cached');
+      shared.notBefore = Math.max(shared.notBefore, shared.limits.retryAt);
       while (shared.notBefore > Date.now()) {
         await timers.setTimeout(Math.min(shared.notBefore - Date.now(), 2_147_483_647), undefined, { signal });
       }
@@ -81,31 +86,10 @@ export function githubReader(policy: GitHubPolicy): GitHubRead {
             const split = stdout.search(/\r?\n\r?\n/);
             const headers = split >= 0 ? stdout.slice(0, split) : '';
             const body = split >= 0 ? stdout.slice(split).trimStart() : stdout;
-            const retry = Number(/^retry-after:\s*(\d+)/im.exec(headers)?.[1]);
-            const remaining = /^x-ratelimit-remaining:\s*(\d+)/im.exec(headers)?.[1];
-            const reset = Number(/^x-ratelimit-reset:\s*(\d+)/im.exec(headers)?.[1]);
             const status = Number(/^HTTP\/\S+\s+(\d{3})/i.exec(headers)?.[1]);
-            let message = '';
-            try {
-              const response = JSON.parse(body);
-              if (typeof response?.message === 'string') message = response.message;
-            } catch { /* A 429 still establishes throttling without a JSON body. */ }
-            const exhausted = remaining === '0' && reset > 0;
-            const secondary = !exhausted && (status === 429 ||
-              (status === 403 && /secondary rate limit|abuse detection/i.test(message)));
-            if (secondary) {
-              shared.secondaryFailures = Math.min(shared.secondaryFailures + 1, 7);
-              // GitHub requires at least a minute without Retry-After. Keep this
-              // backoff on the shared queue, not just the failed subscription.
-              const delay = Math.min(3_600_000, 60_000 * 2 ** (shared.secondaryFailures - 1));
-              shared.notBefore = Math.max(shared.notBefore, Date.now() + delay);
-            } else if (!error && status >= 200 && status < 300) {
-              shared.secondaryFailures = 0;
-            }
-            if (retry > 0 || exhausted) {
-              const resume = Math.max(Date.now() + (Number.isFinite(retry) ? retry * 1000 : 0), exhausted ? reset * 1000 : 0);
-              shared.notBefore = Math.max(shared.notBefore, resume);
-            }
+            let data: unknown, parseError: unknown;
+            try { data = JSON.parse(body); } catch (cause) { parseError = cause; }
+            const throttle = shared.limits.observe(headers, status, data, inspecting);
             if (error) {
               if (deadline.aborted && error.cause === deadline.reason) {
                 reject(new PublicError(`GitHub request timed out after ${GITHUB_REQUEST_TIMEOUT_SECONDS} seconds while waiting for gh.`, { cause: error }));
@@ -121,16 +105,23 @@ export function githubReader(policy: GitHubPolicy): GitHubRead {
                 return;
               }
               // Keep provider details in the owner diagnostic cause, not the public reply.
-              if (retry > 0 && !secondary && !exhausted) {
-                reject(new PublicError(`GitHub request failed (HTTP ${status || 'unknown'}). GitHub requested a retry delay. Requests sharing these credentials are paused until ${new Date(shared.notBefore).toISOString()}.`, { cause: error }));
+              if (throttle) {
+                if (inspecting) { resolve(shared.limits.report('github')); return; }
+                const detail = throttle.reason === 'retry_after'
+                  ? `GitHub request failed (HTTP ${status}). GitHub requested a retry delay.`
+                  : `GitHub request failed (HTTP ${status} rate limit).`;
+                reject(new PublicError(`${detail} Requests sharing these credentials are paused until ${throttle.retry_at}.`, { cause: error }));
                 return;
               }
-              reject(new PublicError(secondary || exhausted
-                ? `GitHub request failed (HTTP ${status || 'unknown'} rate limit). Requests sharing these credentials are paused until ${new Date(shared.notBefore).toISOString()}.`
-                : `GitHub request failed (${safeErrorSummary(Object.assign(new Error(), { cause: error, status }))}). ${status === 401 ? 'Authentication was rejected; check the configured gh account.' : status === 403 ? 'Access was denied; check repository permissions and organization policy.' : status === 404 ? 'Repository or resource was not found, or the account cannot access it.' : status >= 500 ? 'GitHub returned a server error; retry later.' : 'Check gh availability, authentication and connectivity.'}`, { cause: error }));
+              reject(new PublicError(`GitHub request failed (${safeErrorSummary(Object.assign(new Error(), { cause: error, status }))}). ${status === 401 ? 'Authentication was rejected; check the configured gh account.' : status === 403 ? 'Access was denied; check repository permissions and organization policy.' : status === 404 ? 'Repository or resource was not found, or the account cannot access it.' : status >= 500 ? 'GitHub returned a server error; retry later.' : 'Check gh availability, authentication and connectivity.'}`, { cause: error }));
               return;
             }
-            try { resolve(JSON.parse(body)); } catch (cause) { reject(new PublicError('GitHub returned an invalid JSON response.', { cause })); }
+            if (parseError) { reject(new PublicError('GitHub returned an invalid JSON response.', { cause: parseError })); return; }
+            if (inspecting && !(record(data) && Number.isSafeInteger(data.resources?.core?.remaining) && data.resources.core.remaining >= 0)) {
+              reject(new PublicError('GitHub returned an invalid rate limit response.'));
+              return;
+            }
+            resolve(inspecting ? shared.limits.report('github') : data);
           });
       });
     });
@@ -201,6 +192,11 @@ export class GitHubSubscriptions {
     if (!record(input)) throw new PublicError('Supply a GitHub subscription action.');
     if (input.action === 'list' && Object.keys(input).length === 1) return JSON.stringify({ repositories: this.policy?.repositories ?? [],
       subscriptions: this.items.filter(s => same(s, target)).map(s => this.describe(s)) });
+    if (input.action === 'rate_limit') {
+      if (Object.keys(input).length !== 1) throw new PublicError('Use rate_limit without repository or selection arguments.');
+      if (!this.policy || !this.read) throw new PublicError('GitHub access is not enabled for this bot.');
+      return JSON.stringify(await this.read('rate_limit', signal));
+    }
     if (input.action === 'read') {
       const resources = ['pull_request', 'reviews', 'comments', 'review_comments'];
       const page = input.page ?? 1, perPage = input.per_page ?? 100;
