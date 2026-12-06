@@ -258,7 +258,15 @@ export class Bridge {
         const id = message.event.event_id!;
         const canReplay = () => o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted && !m.quota);
         if (!canReplay()) continue;
-        if (!message.event.sender || !o.isAuthorized(message.event.sender) || !(await route(message.room, message.event))) {
+        let routed: boolean;
+        try {
+          routed = !!message.event.sender && o.isAuthorized(message.event.sender) && await route(message.room, message.event);
+        } catch (error) {
+          o.report(error);
+          o.state.removePending(o.botId, [id]);
+          continue;
+        }
+        if (!routed) {
           o.state.discardUnroutedMessage(o.botId, id);
           // Keep accepted work in the journal for a later authorized recovery.
           o.state.removePending(o.botId, [id]);

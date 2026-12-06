@@ -684,7 +684,7 @@ async function main() {
     };
     const prepareIncoming = async (room: string, event: MatrixEvent) => {
       if (!(await routeIncoming(room, event))) {
-        if (recoverMessages && event.event_id) state.completeMessages(account.userId, [event.event_id]);
+        if (recoverMessages && event.event_id) state.discardUnroutedMessage(account.userId, event.event_id);
         return;
       }
       // Serialize admission/observations, not model work: confirmations and

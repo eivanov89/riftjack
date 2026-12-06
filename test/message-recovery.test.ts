@@ -406,6 +406,25 @@ test('a detached conversation does not prevent other rooms from recovering', asy
   assert.deepEqual(second.state.recoverable(bot).map(m => m.event.event_id), ['$removed', '$held']);
 });
 
+test('an offline routing lookup failure keeps the input and allows later rooms to recover', async t => {
+  const { create } = fixture(t), offlineRoom = '!offline:example.com';
+  const first = create();
+  first.bridge.capture(offlineRoom, event('$lookup'));
+  first.bridge.capture(room, event('$next'));
+  const reports: unknown[] = [];
+  const second = create({ report: error => reports.push(error) });
+  const failure = Error('room state temporarily unavailable');
+
+  await second.bridge.recoverMessages(async candidate => {
+    if (candidate === offlineRoom) throw failure;
+    return true;
+  });
+
+  assert.deepEqual(reports, [failure]);
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.deepEqual(second.state.recoverable(bot).map(message => message.event.event_id), ['$lookup']);
+});
+
 test('a stale cleanup command preserves inputs that failed after the list was shown', async t => {
   const { create } = fixture(t);
   const first = create({ run: async () => { throw Error('interrupted'); } });
