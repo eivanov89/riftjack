@@ -255,11 +255,11 @@ messages are not imported.
 Messages remain recoverable until their turn and final reply delivery succeed.
 A deliberate `NO_REPLY` in a shared room also completes a message. After a failed or interrupted attempt, the original sender can send
 `!recover` in the same room and thread to see the saved messages and
-`!recover ID` to retry one while the bot is idle. To dismiss all messages on your
-list, use `!recover page N` to browse and send the cleanup command shown for
-that page. If the page changes, the bot shows it again for confirmation.
-Cleanup also works during
-a task and preserves the active turn and queued inputs. Restart lists the choices
+`!recover ID` to retry one while the bot is idle. Use `!recover page N` to browse
+the list. To dismiss the messages on a page, send the cleanup command shown
+for that page. If the page changes, the bot shows it again for confirmation.
+Cleanup works during a task and preserves the active turn and queued inputs.
+Restart lists the choices
 without submitting them to the agent. Known transient backend startup failures
 get one immediate retry before the prompt is submitted.
 `!cancel` discards unfinished messages in that conversation, including messages
@@ -267,6 +267,23 @@ saved after a failed turn; `!reset` does so too for unlinked conversations.
 Commands, approval reactions, peer mentions and scheduled notices are not part
 of this human-message recovery mechanism. Bot Manager keeps its existing
 startup filtering; Grok uses its worker queue.
+
+When a provider reports exhausted quota, Riftjack saves that bot’s unfinished
+inputs. Timer occurrences, watch results, paid peer mentions and other agent
+notifications wait in their existing queues. At the reported reset time the
+running connector sends one short service message to the agent to check quota.
+A new human message is saved first and starts an immediate service check, even
+before the reset time. Messages arriving during a check share that check. The
+service message contains no queued input, and its answer stays out of chat.
+If the provider still reports exhausted quota, Riftjack replies to each new
+human message that it is queued and will be retried automatically. If the check succeeds,
+the connector resumes delivery, one turn at a time, in the original rooms and
+threads. The sender receives the normal answer to their original message.
+After another quota refusal, the connector keeps the events and waits for the
+next reported reset. In the owner’s private chat, the queued-message reply shows the
+next scheduled check in UTC and the remaining days, hours and minutes. With no
+known reset time it schedules another check in 15 minutes. A recurring
+timer retains one outstanding occurrence and skips elapsed slots.
 
 An interrupted turn may already have changed files, pushed a commit or sent a
 reply. The recovered prompt tells the agent to inspect existing results before

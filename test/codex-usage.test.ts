@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatCodexUsage } from '../src/codex-usage.js';
+import { codexQuotaError, formatCodexUsage } from '../src/codex-usage.js';
 
 const now = new Date('2026-09-30T20:00:00Z');
 const week = { usedPercent: 18, windowDurationMins: 10080, resetsAt: now.getTime() / 1000 + 6 * 86400 };
@@ -51,4 +51,21 @@ test('missing or expired reset never produces a fictitious target; exhaustion st
   const output = formatCodexUsage({ rateLimits: { primary: { ...week, usedPercent: 100 } } }, now);
   assert.match(output, /\| Quota\s*\| 0%\s*\|/);
   assert.match(output, /\| Pace ratio\s*\| 0\.00\s*\|/);
+});
+
+test('quota notices report only future resets for exhausted Codex windows', () => {
+  const weekly = { ...week, usedPercent: 100 };
+  const hourly = { ...weekly, windowDurationMins: 300, resetsAt: now.getTime() / 1000 + 65 };
+  const notice = codexQuotaError({ rateLimitsByLimitId: { codex: { primary: weekly, secondary: hourly } } }, +now);
+  assert.equal(notice.retryAt, weekly.resetsAt * 1000);
+  assert.match(notice.message, /5-hour limit resets at 2026-09-30 20:01:05 UTC \(in 0 days 00 hours 02 minutes\)/);
+  assert.match(notice.message, /Weekly limit resets at 2026-10-06 20:00 UTC \(in 6 days 00 hours 00 minutes\)/);
+  const member = codexQuotaError({ rateLimits: { primary: weekly, rateLimitReachedType: 'workspace_member_usage_limit_reached' } }, +now).message;
+  assert.match(member, /member usage limit/);
+  assert.doesNotMatch(member, /UTC/);
+  for (const result of [null, { rateLimits: { limitId: 'other', primary: weekly } },
+    { rateLimits: { primary: week } }, { rateLimits: { primary: { ...weekly, resetsAt: +now / 1000 } } },
+    { rateLimits: { primary: { ...weekly, resetsAt: 1e20 } } }]) {
+    assert.match(codexQuotaError(result, +now).message, /Reset time unavailable/);
+  }
 });

@@ -18,10 +18,11 @@ import type { Config } from './config.js';
 import type { Backend, Steer } from './bridge.js';
 import type { State } from './state.js';
 import { PublicError } from './accounts.js';
-import { CodexCyberPolicyError, OwnerDiagnosticError } from './errors.js';
+import { CodexCyberPolicyError, OwnerDiagnosticError, ProviderNotice, UsageLimitError } from './errors.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply, type IncomingAttachment } from './media.js';
 import { AppServer, RpcError, type AgentMessage, type CodexInput, type Turn } from './app-server.js';
 import { codexNetworkConfig } from './codex-network.js';
+import { codexQuotaError, type CodexRateLimits } from './codex-usage.js';
 import { codexInteraction } from './codex-interactions.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { installPlugin } from './plugins.js';
@@ -58,6 +59,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
   const tasks = new Map<string, Active>();
   const run: Backend = async (mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks) => {
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
+    if (hooks?.quotaCheck) config.sandbox = 'read-only';
     signal.throwIfAborted();
     if (mode !== 'codex') throw new Error('Manager requests must use the manager handler.');
     if (tasks.has(key)) throw new PublicError('A task is already running in this conversation.');
@@ -104,7 +106,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         if (notification.method === 'turn/started' && p.turn) current.turnId = p.turn.id;
         if (!current.ended && p.turnId === current.turnId && notification.method === 'thread/tokenUsage/updated') {
           checkpoint?.usage(p.tokenUsage?.last?.totalTokens, p.tokenUsage?.modelContextWindow);
-          checkpointSender?.flush();
+          if (!hooks?.quotaCheck) checkpointSender?.flush();
         }
         if (!current.ended && p.turnId === current.turnId && p.item?.type === 'contextCompaction') {
           if (notification.method === 'item/started') {
@@ -115,7 +117,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
           }
           if (notification.method === 'item/completed') {
             compactions.complete(p.item.id);
-            if (compactingId === p.item.id) { compactingId = undefined; checkpoint?.complete(); checkpointSender?.flush(); }
+            if (compactingId === p.item.id) { compactingId = undefined; checkpoint?.complete(); if (!hooks?.quotaCheck) checkpointSender?.flush(); }
           }
         }
         if ((notification.method === 'item/started' || notification.method === 'item/completed') && p.turnId === current.turnId && p.item) current.items.set(p.item.id, p.item);
@@ -227,7 +229,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       signal.throwIfAborted();
       // Resume options do not replace developer messages already in model-visible history.
       // Persist a new message only when the connector instructions have changed.
-      if (saved && session.codexInstructionsHash !== instructionsHash) {
+      if (saved && !hooks?.quotaCheck && session.codexInstructionsHash !== instructionsHash) {
         await server.request('thread/inject_items', {
           threadId: current.threadId,
           items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text',
@@ -235,7 +237,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         });
         signal.throwIfAborted();
       }
-      const initialCheckpoint = checkpoint.notice();
+      const initialCheckpoint = hooks?.quotaCheck ? undefined : checkpoint.notice();
       const restoreInput = initialCheckpoint ? '\n\n' + await checkpoint.deliveryText(initialCheckpoint) : '';
       hooks?.submittingInput?.();
       const started = await server.request<{ turn: Turn }>('turn/start', {
@@ -245,7 +247,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         approvalsReviewer: reviewer,
       });
       if (initialCheckpoint) checkpoint.delivered(initialCheckpoint.id);
-      state.update(key, { codexInstructionsHash: instructionsHash });
+      if (!hooks?.quotaCheck) state.update(key, { codexInstructionsHash: instructionsHash });
       current.turnId = started.turn.id;
       if (started.turn.status !== 'inProgress') { current.ended = true; current.done.resolve(started.turn); }
       current.ready.resolve();
@@ -256,10 +258,44 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         // Classify only structured, known codes. Server messages/details may contain sensitive data.
         const details = [completed.error?.message, completed.error?.additionalDetails]
           .filter((value): value is string => typeof value === 'string').join('\n\n');
-        if (completed.status === 'failed' && completed.error?.codexErrorInfo === 'cyberPolicy') {
-          throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
+        if (completed.status === 'interrupted') throw new ProviderNotice('Codex stopped before it finished the response.');
+        if (completed.status === 'failed') {
+          const info = completed.error?.codexErrorInfo;
+          // Some network errors carry the HTTP status in a tagged object.
+          const fields = info && typeof info === 'object' ? Object.entries(info) : [];
+          const [code, data] = fields.length === 1 ? fields[0] : [info, undefined];
+          const status = data?.httpStatusCode;
+          const http = Number.isInteger(status) && status >= 400 && status <= 599 ? ` (HTTP ${status})` : '';
+          if (data && typeof data === 'object') {
+            switch (code) {
+              case 'httpConnectionFailed':
+              case 'responseStreamConnectionFailed': throw new ProviderNotice(`Codex could not connect to the model provider${http}.`);
+              case 'responseStreamDisconnected': throw new ProviderNotice(`Codex lost the connection before the response finished${http}.`);
+              case 'responseTooManyFailedAttempts': throw new ProviderNotice(`Codex stopped after repeated failures to receive the response${http}.`);
+            }
+          }
+          switch (info) {
+            case 'usageLimitExceeded': {
+              // Use the same authenticated CLI. A failed metadata read must not hide the turn failure.
+              const limits = await server.request<CodexRateLimits>('account/rateLimits/read', {}, 2000).catch(() => undefined);
+              signal.throwIfAborted();
+              const quota = codexQuotaError(limits);
+              if (hooks?.accountUsageInReply && sender === config.owner) throw quota;
+              throw new UsageLimitError('Codex has reached its usage limit. Try again when your quota is available.', quota.retryAt);
+            }
+            case 'cyberPolicy': throw new CodexCyberPolicyError('Codex stopped this task because its safety filter flagged a possible cybersecurity risk (cyberPolicy).', details);
+            case 'contextWindowExceeded': throw new ProviderNotice('The conversation exceeds the Codex context window. Start a shorter conversation or reduce the input.');
+            case 'sessionBudgetExceeded': throw new ProviderNotice('Codex reached the budget for this session.');
+            case 'apiKeySpendLimitExceeded': throw new ProviderNotice('The API key reached its spending limit. Check its budget before retrying.');
+            case 'projectSpendLimitExceeded': throw new ProviderNotice('The project reached its spending limit. Check its budget before retrying.');
+            case 'organizationSpendLimitExceeded': throw new ProviderNotice('The organization reached its spending limit. Check its budget before retrying.');
+            case 'rateLimitExceeded': throw new ProviderNotice('Codex is limiting the rate of requests. Wait before trying again.');
+            case 'serverOverloaded': throw new ProviderNotice('Codex is temporarily overloaded. Try again later.');
+            case 'modelNotFound': throw new ProviderNotice('The selected Codex model is unavailable. Check the configured model and account access.');
+            case 'unauthorized': throw new ProviderNotice('Codex could not authorize this request. Check the Codex login on the host.');
+          }
         }
-        throw new OwnerDiagnosticError(completed.status === 'interrupted' ? 'Codex task was interrupted.' : 'Codex task failed.', details);
+        throw new OwnerDiagnosticError('Codex task failed.', details);
       }
       for (const item of completed.items || []) if (item.type === 'agentMessage') current.messages.set(item.id, item);
       const messages = [...current.messages.values()].filter(item => item.phase !== 'commentary');

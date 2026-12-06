@@ -23,6 +23,15 @@ function setup(t: test.TestContext, probe: ProcessProbe = () => undefined) {
   return { root, file, queue, register, received, options };
 }
 
+test('watch registration explains invalid input and keeps raw filesystem errors private', t => {
+  const f = setup(t);
+  writeFileSync(join(f.root, 'array.json'), '[]');
+  assert.throws(() => f.register({ action: 'watch', label: 'Build', status_file: 'array.json', field: 'state', terminal: ['done'] }), /Status must be a JSON object/);
+  assert.throws(() => f.register({ ...input, text_condition: {} }), /Text watches need text_condition/);
+  assert.throws(() => f.register({ ...input, status_file: 'private-missing-file' }),
+    e => e instanceof Error && /Cannot register/.test(e.message) && !e.message.includes('private-missing-file'));
+});
+
 test('text result selects only the first nonempty line and survives restart', async t => {
   const f = setup(t); f.register(input);
   writeFileSync(join(f.root, 'result'), '\n running\r\nexit 0\nprivate detail');

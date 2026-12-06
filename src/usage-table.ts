@@ -3,6 +3,18 @@ const DAY = 24 * HOUR;
 
 const number = (value: number, digits = 1) => value.toLocaleString('en-US', { maximumFractionDigits: digits });
 
+// Quota notices keep the exact UTC deadline alongside a countdown rounded up to the next minute.
+export function formatQuotaTime(at: number, now = Date.now()): string {
+  const utc = new Date(at).toISOString().slice(0, 19).replace('T', ' ').replace(/:00$/, '') + ' UTC';
+  if (at <= now) return utc + ' (already due)';
+  const minutes = Math.ceil((at - now) / 60_000);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes % 1440 / 60);
+  const rest = minutes % 60;
+  const unit = (n: number, name: string, width: number) => String(n).padStart(width, '0') + ' ' + name + (n === 1 ? '' : 's');
+  return utc + ' (in ' + [unit(days, 'day', 1), unit(hours, 'hour', 2), unit(rest, 'minute', 2)].join(' ') + ')';
+}
+
 function duration(ms: number): string {
   const minutes = Math.max(0, Math.round(ms / 60_000));
   const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), rest = minutes % 60;

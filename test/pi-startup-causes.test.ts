@@ -43,3 +43,36 @@ test('Pi readiness cancellation retains the caller reason', async () => {
   const reason = new Error('cancel fixture');
   await assert.rejects(checkPi(config, AbortSignal.abort(reason)), error => error === reason);
 });
+
+test('Pi retries its version deadline before submission and preserves caller cancellation', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-version-deadline-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cli = join(root, 'pi');
+  writeFileSync(cli, `#!${process.execPath}
+console.log('1.3.0');
+`, { mode: 0o700 });
+  const config = loadConfig({ MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: '@owner:test',
+    RIFTJACK_WORKSPACE: root, DATA_DIR: join(root, 'data'), PI_PATH: cli });
+  const run = createPiBackend(config, new State(join(root, 'state.json')));
+  const deadline = new AbortController();
+  const versionTimeout = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+  const caller = new AbortController();
+  let retries = 0;
+  const start = () => run('pi', 'Task', 'key', caller.signal, config.owner, [], undefined, undefined, {
+    beforeInputRetry: async () => { retries++; },
+  });
+
+  const timedOut = start();
+  deadline.abort(new DOMException('Version fixture deadline', 'TimeoutError'));
+  versionTimeout.mock.mockImplementation(() => new AbortController().signal);
+  await assert.rejects(timedOut, /requires the 1\.4\+ RPC interface/);
+  assert.equal(retries, 1);
+  assert.equal(versionTimeout.mock.callCount(), 2);
+
+  const cancelled = start();
+  const reason = new Error('cancel active version check');
+  caller.abort(reason);
+  await assert.rejects(cancelled, error => error === reason);
+  assert.equal(retries, 1);
+  assert.equal(versionTimeout.mock.callCount(), 3);
+});

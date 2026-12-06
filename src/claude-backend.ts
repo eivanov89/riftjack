@@ -1,3 +1,4 @@
+import { nextReminder } from './reminder-schedule.js';
 import { retryUnsentInput } from './input-delivery.js';
 import { startReleaseNotesMcp, RELEASE_NOTES_SERVER, RELEASE_NOTES_TOOL } from './release-notes-mcp.js';
 import { startBackendTools } from './backend-tools.js';
@@ -24,7 +25,8 @@ import { claudeEngineReport, type EngineReport } from './bot-status.js';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
-import { PublicError } from './accounts.js';
+import { formatQuotaTime } from './usage-table.js';
+import { ProviderNotice, PublicError, UsageLimitError } from './errors.js';
 import { imageMime, MAX_ATTACHMENTS, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { claudeInteraction } from './claude-interactions.js';
@@ -59,6 +61,77 @@ export function claudeEnvironment(): NodeJS.ProcessEnv {
   // Local Claude login is used. API keys, cloud-provider credentials, connector secrets,
   // and nested-session flags are not inherited by this independent Claude process.
   return env;
+}
+
+// Older CLI releases identify a plan limit in a synthetic rate-limit message.
+function claudeUsageLimit(content: unknown, confirmed: boolean, info?: { resetsAt?: unknown; rateLimitType?: unknown }): UsageLimitError | undefined {
+  const text = Array.isArray(content) ? content.find(block => block?.type === 'text')?.text : content;
+  const line = typeof text === 'string' ? text.trim() : '';
+  const limit = /^You've (?:hit|reached) your (?:(weekly|session|daily|usage|5-hour) )?limit\b/i.exec(line);
+  if (!confirmed && !limit && !/^You're out of (?:extra usage|usage credits)\b/i.test(line)) return;
+
+  const period = limit?.[1]?.toLowerCase() ?? (info?.rateLimitType === 'seven_day' ? 'weekly' : info?.rateLimitType === 'five_hour' ? '5-hour' : 'usage');
+  const resetsAt = info?.resetsAt;
+  let retryAt: number | undefined;
+  let localReset = '';
+  if (typeof resetsAt === 'number' && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e10) {
+    retryAt = resetsAt * 1000;
+  } else {
+    const reset = / · resets ((?:1[0-2]|[1-9])(?::[0-5]\d)?(?:am|pm)) \(([A-Za-z_]+(?:\/[A-Za-z_-]+){0,2})\)$/i.exec(line);
+    if (reset) {
+      try {
+        const zone = new Intl.DateTimeFormat('en', { timeZone: reset[2] }).resolvedOptions().timeZone;
+        const clock = /^(\d+)(?::(\d+))?(am|pm)$/i.exec(reset[1])!;
+        const hour = Number(clock[1]) % 12 + (clock[3].toLowerCase() === 'pm' ? 12 : 0);
+        const time = String(hour).padStart(2, '0') + ':' + (clock[2] ?? '00');
+        retryAt = nextReminder({ frequency: 'daily', timezone: zone, time }, Date.now());
+        localReset = ' Local reset time: ' + reset[1] + ' (' + zone + ').';
+      } catch { /* Unknown time zone; keep the generic retry guidance. */ }
+    }
+  }
+  const retry = retryAt === undefined ? 'Try again when your quota is available.' : 'Try again after ' + formatQuotaTime(retryAt) + '.';
+  return new UsageLimitError('Claude has reached its ' + period + ' limit. ' + retry + localReset, retryAt);
+}
+
+// Only provider metadata selects a public explanation. Never echo arbitrary CLI error text.
+function claudeFailure(message: Record<string, any>, rejectedWindow?: { resetsAt?: unknown; rateLimitType?: unknown }): ProviderNotice | undefined {
+  const assistant = message.type === 'assistant';
+  if (message.parent_tool_use_id || (!assistant && message.type !== 'result')) return;
+  const content = assistant ? message.message?.content : message.result;
+  const confirmedQuota = message.api_error === 'usage_limit_reached';
+  if (confirmedQuota || (!message.api_error && assistant && message.message?.model === '<synthetic>' && message.error === 'rate_limit')) {
+    const quota = claudeUsageLimit(content, confirmedQuota, message.api_error_params?.rate_limit_info ?? rejectedWindow);
+    if (quota) return quota;
+  }
+  switch (message.api_error) {
+    case 'prompt_too_long':
+    case 'message_over_context_limit': return new ProviderNotice('The conversation exceeds Claude’s context window. Start a shorter conversation or reduce the input.');
+    case 'request_too_large': return new ProviderNotice('The request is too large for Claude. Send less text or smaller attachments.');
+    case 'pdf_too_large': return new ProviderNotice('The PDF is too large for Claude. Send a smaller PDF or just the pages you need.');
+    case 'pdf_password_protected': return new ProviderNotice('Claude cannot read a password-protected PDF. Send an unlocked copy.');
+    case 'request_timeout':
+    case 'stream_idle_timeout': return new ProviderNotice('Claude timed out while waiting for the model response. Try again later.');
+    case 'connection_failed': return new ProviderNotice('Claude could not connect to its provider. Check the host connection and try again.');
+    case 'claude_code_version_too_old': return new ProviderNotice('The provider requires a newer Claude Code version. Update Claude Code on the host.');
+    case 'max_output_tokens': return new ProviderNotice('Claude reached its response length limit. Ask for a shorter response or split the task.');
+  }
+  switch (message.error) {
+    case 'authentication_failed': {
+      const diagnostic = claudeAuthenticationFailure(content);
+      return new ProviderNotice(`Claude Code could not authenticate this task. Diagnostic: ${diagnostic}. Check claude auth status on the host and sign in again if needed. The task was not retried automatically.`);
+    }
+    case 'overloaded': return new ProviderNotice('Claude is temporarily overloaded. Try again later.');
+    case 'rate_limit': return new ProviderNotice('Claude is limiting the rate of requests. Wait before trying again.');
+    case 'model_not_found': return new ProviderNotice('The selected Claude model is unavailable. Check the configured model and account access.');
+    case 'billing_error': return new ProviderNotice('Claude rejected the request because of a billing problem. Check the account’s billing settings.');
+  }
+  if (!assistant) {
+    switch (message.subtype) {
+      case 'error_max_turns': return new ProviderNotice('Claude stopped at its configured turn limit before finishing the task.');
+      case 'error_max_budget_usd': return new ProviderNotice('Claude stopped at the spending limit configured for this run.');
+      case 'error_max_structured_output_retries': return new ProviderNotice('Claude exhausted its attempts to produce the requested structured output.');
+    }
+  }
 }
 
 type ClaudeInput = { write: (message: object) => boolean; end: () => void };
@@ -107,7 +180,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       if (killTimer) clearTimeout(killTimer);
       if (signal.aborted) reject(signal.reason);
       else if (failure) {
-        if (failure instanceof PublicError) failure.message += diagnostic.hint();
+        if (failure instanceof PublicError && !(failure instanceof ProviderNotice)) failure.message += diagnostic.hint();
         reject(failure);
       }
       else if (code === null || !allowedExitCodes.includes(code) || killed) reject(new PublicError('Claude Code exited unsuccessfully. Check its login, installed version and permissions on the host.' + diagnostic.hint(), { cause: { code, signal: killed } }));
@@ -185,8 +258,11 @@ export async function claudeUsage(config: Config, signal: AbortSignal): Promise<
     if (size > 256 * 1024) throw new PublicError('Unexpectedly large Claude Code usage response.');
     let message: any;
     try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
+    if (message?.parent_tool_use_id) return;
+    const failure = claudeFailure(message);
+    if (failure) throw failure;
     if (message.type === 'result') {
-      if (message.is_error || typeof message.result !== 'string' || !message.result.trim()) throw new PublicError('Claude Code could not report usage. Check its login on the host.');
+      if (message.is_error || typeof message.result !== 'string' || !message.result.trim()) throw new PublicError('Claude Code could not report usage.');
       text = message.result.trim();
     }
   });
@@ -203,10 +279,10 @@ export function claudeAutoReview(config: Config, interactive = true): boolean {
 }
 
 export function claudeArguments(config: Config, session?: string, interactive = false, instructions?: string, publication?: PublishConnection, background?: PublishConnection, media?: PublishConnection, rooms?: PublishConnection,
-  replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection): string[] {
+  replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection, quotaCheck = false): string[] {
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
-  const tools = readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
+  const tools = quotaCheck ? '' : readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
   const settings = {
     ...(config.claudeServiceTier !== undefined && { fastMode: config.claudeServiceTier === 'fast' }),
     hooks: claudeCheckpointHooks(config.workspace, session, config.compactionFiles?.['claude:' + session]),
@@ -229,7 +305,8 @@ export function claudeArguments(config: Config, session?: string, interactive = 
     allowed.push(...(typeof tool === 'string' ? [tool] : tool));
   }
   if (Object.keys(servers).length) args.push('--mcp-config', JSON.stringify({ mcpServers: servers }));
-  if (allowed.length) args.push('--allowedTools', allowed.join(','));
+  if (quotaCheck) args.push('--strict-mcp-config');
+  if (!quotaCheck && allowed.length) args.push('--allowedTools', allowed.join(','));
   // Permission prompts arrive as stream-json control requests and are answered in Matrix.
   if (interactive) args.push('--permission-prompt-tool', 'stdio');
   if (config.claudeModel) args.push('--model', config.claudeModel);
@@ -281,6 +358,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
   const turn = async (diagnostic: { stage: string; started: number }, ...[mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks]: Parameters<Backend>) => {
     const stage = (name: string) => { diagnostic.stage = name; diagnostic.started = performance.now(); };
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
+    if (hooks?.quotaCheck) config.sandbox = 'read-only';
     if (mode !== 'claude') throw new Error('Claude backend received the wrong bot kind.');
     signal.throwIfAborted();
     if (!checked) { ({ replay, systemPromptSnapshot, hookEvents } = await checkClaude(config, signal)); checked = true; }
@@ -289,7 +367,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     const savedSession = state.session(key).claude;
     let currentReport: EngineReport | undefined;
     const sessionCheckpoint = (id: string) => contextCheckpoints(state, key, 'claude', config.workspace, id, config.compactionFiles?.['claude:' + id]);
-    let checkpoint = savedSession ? sessionCheckpoint(savedSession) : undefined;
+    let checkpoint = savedSession && !hooks?.quotaCheck ? sessionCheckpoint(savedSession) : undefined;
     let checkpointSender: ReturnType<typeof checkpointDelivery> | undefined;
     const initialCheckpoint = checkpoint?.notice();
     const restoreInput = checkpoint && initialCheckpoint ? '\n\n' + await checkpoint.deliveryText(initialCheckpoint) : '';
@@ -317,6 +395,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     };
     if (checkpoint) checkpointSender = checkpointDelivery(checkpoint, text => steerHere(text, [], signal));
     live.set(key, steerHere);
+    let rejectedWindow: { resetsAt?: unknown; rateLimitType?: unknown } | undefined;
     let assistantText = '';
     let lastAssistantWasSynthetic = false;
     let pendingProgress = '';
@@ -364,21 +443,25 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
       await runClaude(config, claudeArguments(config, savedSession, interactive,
-        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
+        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
       let message: any;
       try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
+      if (message.type === 'rate_limit_event') {
+        if (!message.parent_tool_use_id) rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
+        return;
+      }
       // Child assistant events share this stream, but the parent decides what
       // to expose and how to recover from a child failure. Keep them out of the
       // parent session, progress, fallback answer and terminal error state.
       // Control requests still follow the normal permission handling below.
-      if (message.type === 'assistant' && message.parent_tool_use_id) return;
+      if ((message.type === 'assistant' || message.type === 'result') && message.parent_tool_use_id) return;
       if (diagnostic.stage === 'CLI startup (before first protocol message)') stage('model execution and tool handling');
       if (typeof message.session_id === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(message.session_id)) {
         if (savedSession && message.session_id !== savedSession) throw new PublicError('Claude resumed a different session. The saved history was not replaced.');
         if (sessionId !== message.session_id) {
           sessionId = message.session_id;
           state.update(key, { claude: sessionId });
-          if (!checkpoint) {
+          if (!checkpoint && !hooks?.quotaCheck) {
             checkpoint = sessionCheckpoint(message.session_id);
             checkpointSender = checkpointDelivery(checkpoint, text => steerHere(text, [], signal));
           }
@@ -455,14 +538,12 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       }
       // CLI-generated messages describe its own state; they are not model output.
       // Do not infer this from text: the model may legitimately quote that text.
-      if (message.type === 'assistant' && message.error === 'authentication_failed') {
-        const diagnostic = claudeAuthenticationFailure(message.message?.content);
-        throw new PublicError(`Claude Code could not authenticate this task. Diagnostic: ${diagnostic}. Check claude auth status on the host and sign in again if needed. The task was not retried automatically.`);
-      }
+      const failure = claudeFailure(message, rejectedWindow);
+      if (failure) throw failure;
       if (message.type === 'assistant' && message.message?.model === '<synthetic>') {
         lastAssistantWasSynthetic = true;
         if (message.error || message.isApiErrorMessage) {
-          throw new PublicError('Claude Code reported a service error. Check its account status and login on the host.');
+          throw new PublicError('Claude Code reported a service error.');
         }
         return;
       }
@@ -479,8 +560,8 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         if (message.message.content.some((block: any) => block.type === 'tool_use')) flushProgress();
       }
       if (message.type === 'result') {
-        if (lastAssistantWasSynthetic) throw new PublicError('Claude Code ended with a service message instead of a model response. Check its login on the host before retrying.');
-        if (message.is_error || message.subtype !== 'success') throw new PublicError('Claude could not complete the task. Check your Claude account limits, permissions and login on the host.');
+        if (lastAssistantWasSynthetic) throw new PublicError('Claude Code ended with a service message instead of a model response.');
+        if (message.is_error || message.subtype !== 'success') throw new PublicError('Claude could not complete the task.');
         if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
         checkpoint?.claudeCapacity(message.modelUsage);
         results.push(typeof message.result === 'string' ? message.result : assistantText);

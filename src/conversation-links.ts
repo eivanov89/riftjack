@@ -578,6 +578,12 @@ export class ConversationLinks {
     (log.backlog ??= {})[bot] = id;
     this.saveHistory();
   }
+  retryBacklog(bot: string, room: string, id: string): void {
+    const log = this.log(room);
+    if (log?.backlog?.[bot] !== id) return;
+    delete log.backlog[bot];
+    this.saveHistory();
+  }
   prompt(bot: string, room: string, event: MatrixEvent, prompt: string, steering = false): string {
     const trigger = event.content?.[AGENT_TRIGGER], notice = event.content?.[NOTICE];
     const shared = this.room(bot, room);

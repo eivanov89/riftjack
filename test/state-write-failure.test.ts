@@ -8,6 +8,39 @@ import { State, type Pending } from '../src/state.js';
 const message: Pending = { room: '!room:example.com', feedback: false,
   event: { event_id: '$message', sender: '@alice:example.com', content: { body: 'Continue' } } };
 
+test('discarding an unrouted delivery preserves a previously attempted copy', t => {
+  const root = mkdtempSync(join(tmpdir(), 'state-routing-')), file = join(root, 'state.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = new State(file);
+  const unrouted = { ...message, event: { ...message.event, event_id: '$unrouted' } };
+  state.rememberMessage('bot', message);
+  state.setAttempted('bot', ['$message'], true);
+
+  state.rememberMessage('bot', message);
+  state.discardUnroutedMessage('bot', '$message');
+  state.rememberMessage('bot', unrouted);
+  state.discardUnroutedMessage('bot', '$unrouted');
+
+  const restarted = new State(file);
+  restarted.rememberMessage('bot', unrouted);
+  assert.deepEqual(restarted.recoverable('bot'), [{ ...message, attempted: true }]);
+});
+
+test('an unrouted redelivery preserves input that is waiting for quota', t => {
+  const root = mkdtempSync(join(tmpdir(), 'state-quota-routing-'));
+  const file = join(root, 'state.json');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = new State(file);
+  const scope = { key: 'conversation', session: 'session-1' };
+  state.queueForQuota('bot', scope, [message]);
+
+  state.discardUnroutedMessage('bot', '$message');
+  assert.equal(state.claimMessage('bot', '$message'), false);
+
+  const restarted = new State(file);
+  assert.deepEqual(restarted.nextQuotaMessage('bot')?.quota, scope);
+});
+
 for (const stage of ['write', 'rename'] as const) {
   for (const operation of ['dequeue', 'claim', 'capture', 'complete', 'session'] as const) {
     test(`${operation} remains retryable after state ${stage} failure`, t => {

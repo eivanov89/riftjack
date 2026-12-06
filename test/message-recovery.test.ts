@@ -303,6 +303,46 @@ test('recovery is available immediately after failure without a restart; cancell
   assert.equal(calls, 2); assert.equal(f.state.recoverable(bot).length, 0);
 });
 
+test('a delayed recovery response does not block cancellation', async t => {
+  for (const action of ['list', 'confirmed cleanup']) {
+    await t.test(action, async t => {
+      const ready = gate(), responding = gate(), releaseReply = gate();
+      let active: AbortSignal | undefined, list = '';
+      const f = fixture(t).create({
+        run: async (_mode, _prompt, _key, signal) => {
+          active = signal;
+          ready.resolve();
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+          return 'done';
+        },
+        reply: async (_room, input, text) => {
+          if (input.event_id === '$list') list = text;
+          if (input.event_id === '$blockedReply') {
+            responding.resolve();
+            await releaseReply.promise;
+          }
+        },
+      });
+      f.bridge.capture(room, event('$held'));
+      f.state.setAttempted(bot, ['$held'], true);
+      await f.bridge.handle(room, event('$list', '!recover'));
+      const command = action === 'list' ? '!recover' : cleanupCommand(list);
+      const running = f.bridge.handle(room, event('$active'));
+      await ready.promise;
+      const recovering = f.bridge.handle(room, event('$blockedReply', command));
+      await responding.promise;
+      const cancelling = f.bridge.handle(room, event('$cancel', '!cancel'));
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(active?.aborted, true);
+      } finally {
+        releaseReply.resolve();
+        await Promise.all([recovering, cancelling, running]);
+      }
+    });
+  }
+});
+
 test('cleanup dismisses only listed messages and preserves active and offline inputs across restart', async t => {
   const { create } = fixture(t);
   const first = create({ isAuthorized: () => true, run: async () => { throw Error('interrupted'); } });
@@ -474,6 +514,132 @@ test('a definitely unsent follow-up runs immediately when its predecessor fails'
   while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(prompts, ['first', 'second']);
   assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$first', true]]);
+});
+
+test('an earlier cancellation removes follow-ups requeued while it checks room access', async t => {
+  const ready = gate(), finish = gate(), checking = gate(), allowCancel = gate();
+  const prompts: string[] = [];
+  let checkCancel = false;
+  const f = fixture(t).create({
+    steer: async () => false,
+    isPrivateRoom: async () => {
+      if (checkCancel) {
+        checkCancel = false;
+        checking.resolve();
+        await allowCancel.promise;
+      }
+      return true;
+    },
+    run: async (_mode, prompt) => {
+      prompts.push(prompt);
+      if (prompt === 'first') { ready.resolve(); await finish.promise; throw Error('turn failed'); }
+      return 'done';
+    },
+  });
+  const first = f.bridge.handle(room, event('$first', 'first'));
+  await ready.promise;
+  await f.bridge.handle(room, event('$followup', 'follow-up'));
+  assert.match(f.replies.at(-1)!, /processed next/);
+  checkCancel = true;
+  const cancelling = f.bridge.handle(room, event('$cancel', '!cancel'));
+  await checking.promise;
+  try {
+    finish.resolve();
+    await first;
+    assert.equal(f.state.queued(bot), 1);
+  } finally {
+    allowCancel.resolve();
+    await cancelling;
+    while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.match(f.replies.at(-1)!, /Cancelled .* unfinished message/);
+  assert.deepEqual(prompts, ['first']);
+  assert.equal(f.state.recoverable(bot).length, 0);
+});
+
+test('an acknowledged unsent update survives rejected redelivery and restart', async t => {
+  const { create } = fixture(t), ready = gate(), finish = gate();
+  const live = create({ kind: 'pi', steer: async () => false, run: async (_mode, _prompt, _key, signal) => {
+    ready.resolve();
+    await finish.promise;
+    signal.throwIfAborted();
+    return 'done';
+  } });
+  const running = live.bridge.handle(room, event('$active'));
+  await ready.promise;
+  const update = event('$update', 'Queued update');
+  try {
+    await live.bridge.handle(room, update);
+    assert.match(live.replies.at(-1)!, /processed next/);
+    assert.equal(live.state.recoverable(bot).find(m => m.event.event_id === '$update')?.attempted, false);
+    live.bridge.capture(room, update);
+    live.state.discardUnroutedMessage(bot, '$update');
+  } finally {
+    live.bridge.stop();
+    finish.resolve();
+    await running;
+  }
+
+  const deniedRoute = create();
+  await deniedRoute.bridge.recoverMessages(async () => false);
+  assert.deepEqual(deniedRoute.prompts, []);
+  const deniedRoom = create({ isPrivateRoom: async () => false });
+  await deniedRoom.bridge.recoverMessages();
+  assert.deepEqual(deniedRoom.prompts, []);
+  assert.equal(deniedRoom.state.recoverable(bot).find(m => m.event.event_id === '$update')?.attempted, false);
+
+  const allowed = create();
+  await allowed.bridge.recoverMessages();
+  await allowed.bridge.handle(room, update);
+  assert.deepEqual(allowed.prompts, ['Queued update']);
+});
+
+test('legacy queued input stays admitted after a startup privacy refusal', async t => {
+  const { create, file } = fixture(t);
+  const saved = { room, event: event('$legacy', 'Legacy queued message'), feedback: false };
+  writeFileSync(file, JSON.stringify({
+    version: 1, sessions: {}, seen: [],
+    pending: { [bot]: [saved] },
+    messages: { [bot]: [{ ...saved, attempted: false }] },
+  }));
+  const denied = create({ isPrivateRoom: async () => false });
+  await denied.bridge.recoverMessages();
+  assert.deepEqual(denied.prompts, []);
+  assert.equal(denied.state.queued(bot), 0);
+
+  const restored = create();
+  assert.equal(restored.state.admittedMessage(bot, '$legacy'), true);
+  await restored.bridge.recoverMessages();
+  await restored.bridge.handle(room, saved.event);
+  assert.deepEqual(restored.prompts, ['Legacy queued message']);
+});
+
+test('startup recovery rechecks cancellation and authorization after waiting for admission', async t => {
+  for (const action of ['cancel', 'revoke'] as const) {
+    await t.test(action, async t => {
+      const { create } = fixture(t), seed = create();
+      seed.bridge.capture(room, event('$saved', 'Already admitted'));
+      assert.equal(seed.state.claimMessage(bot, '$saved'), true);
+      const checking = gate(), release = gate(), routing = gate();
+      let authorized = true;
+      const guarded = create({
+        isAuthorized: () => authorized,
+        isPrivateRoom: async () => { checking.resolve(); await release.promise; return true; },
+      });
+      const command = guarded.bridge.handle(room, event('$control', action === 'cancel' ? '!cancel' : '!status'));
+      await checking.promise;
+      const recovery = guarded.bridge.recoverMessages(async () => { routing.resolve(); return true; });
+      await routing.promise;
+      if (action === 'revoke') authorized = false;
+      release.resolve();
+      await Promise.all([command, recovery]);
+      assert.deepEqual(guarded.prompts, []);
+
+      const restored = create();
+      await restored.bridge.recoverMessages();
+      assert.deepEqual(restored.prompts, action === 'cancel' ? [] : ['Already admitted']);
+    });
+  }
 });
 
 test('a failed Matrix room-state check still suppresses restart work for a paused session', async t => {

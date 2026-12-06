@@ -14,7 +14,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError, PublicTimeoutError } from '../src/errors.js';
+import { CodexCyberPolicyError, ProviderNotice, PublicTimeoutError, UsageLimitError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -67,7 +67,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       serviceTiers: [{id:'default'}], defaultServiceTier: 'default' });
     return respond(id, {data: [model(p.cursor ? 'second-model' : 'first-model')], nextCursor: p.cursor ? null : 'page2'});
   }
-  if (method === 'account/rateLimits/read') return respond(id, { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080, resetsAt: Date.now() / 1000 + 86400 } } });
+  if (method === 'account/rateLimits/read') {
+    const file = path.join(__dirname, 'quota.json');
+    if (fs.existsSync(file)) {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (data === 'unavailable') return send({ id, error: { code: -32603, message: 'private service detail' } });
+      return respond(id, data);
+    }
+    return respond(id, { rateLimits: { primary: { usedPercent: 18, windowDurationMins: 10080, resetsAt: Date.now() / 1000 + 86400 } } });
+  }
   if (method === 'plugin/read') return respond(id, { plugin: {
     marketplaceName: 'openai-curated-remote', description: 'Test GitHub integration',
     apps: [{ name: 'GitHub' }], mcpServers: ['github'],
@@ -108,6 +116,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         for (let i = 0; i < 2; i++) send({ method: 'item/completed', params: { threadId, turnId, item } });
       }
       if (prompt.includes('[fail]')) return complete('', 'failed');
+      if (prompt.includes('[interrupted]')) return complete('', 'interrupted');
       if (prompt.includes('[wait]')) return;
       if (prompt.includes('[approval]')) return send({ id: 999, method: 'item/commandExecution/requestApproval', params: {} });
       if (prompt.includes('[confirm]')) {
@@ -471,6 +480,54 @@ test('App Server preserves ChatGPT-only authentication, sandbox settings and con
   assert.equal(f.state.session('conversation').codex, 'thread_1');
   await assert.rejects(f.backend('codex', '[fail]', 'conversation', signal(), '@owner:test'), /task failed/);
   assert.equal(await f.backend('codex', 'retry', 'conversation', signal(), '@owner:test'), 'done');
+});
+
+test('Codex recognizes an exhausted usage limit without copying private provider text', async t => {
+  const f = setup(t);
+  writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({
+    codexErrorInfo: 'usageLimitExceeded', message: 'private detail',
+  }));
+  writeFileSync(join(f.dir, 'quota.json'), JSON.stringify({ rateLimits: { secondary: {
+    usedPercent: 100, windowDurationMins: 10080, resetsAt: 4102444800,
+  } } }));
+  const replies: string[] = [], sharedReplies: string[] = [];
+  const bridge = new Bridge({
+    botId: '@bot:test', owner: '@owner:test', kind: 'codex', since: 0, timeoutMs: 5000, state: f.state,
+    isAuthorized: () => true, isPrivateRoom: async () => true, shared: room => room === '!shared:test', run: f.backend, recoverMessages: true,
+    reply: async (room, _event, text) => { (room === '!shared:test' ? sharedReplies : replies).push(text); }, report: () => {},
+    ownerDiagnostic: async () => { replies.push('diagnostic attachment'); return true; },
+  });
+  await bridge.handle('!dm:test', { event_id: '$quota', type: 'm.room.message', sender: '@owner:test', origin_server_ts: 2000,
+    content: { msgtype: 'm.text', body: '[fail]' } });
+  assert.equal(replies.filter(text => text.includes('Weekly limit resets at 2100-01-01 00:00 UTC') && text.includes('!recover')).length, 1);
+  assert.doesNotMatch(replies.join(' '), /diagnostic attachment|private detail/);
+  replies.length = 0;
+  await bridge.handle('!shared:test', { event_id: '$shared-quota', type: 'm.room.message', sender: '@owner:test', origin_server_ts: 2001,
+    content: { msgtype: 'm.text', body: '[fail]' } });
+  assert.equal(sharedReplies.length, 1);
+  assert.match(sharedReplies[0], /quota.*exhausted.*queued/i);
+  assert.doesNotMatch(sharedReplies[0], /UTC|private detail|diagnostic attachment/);
+  assert.ok(!replies.includes('diagnostic attachment'));
+  assert.equal(f.state.quotaRetryReady('@bot:test', 4102444800 * 1000 - 1), false);
+  writeFileSync(join(f.dir, 'quota.json'), JSON.stringify('unavailable'));
+  await assert.rejects(f.backend('codex', '[immediate-fail]', 'quota', signal(), '@owner:test', [], undefined, undefined, { accountUsageInReply: true }),
+    e => e instanceof UsageLimitError && /Reset time unavailable/.test(e.message) && !e.message.includes('private'));
+  await assert.rejects(f.backend('codex', '[fail]', 'guest-quota', signal(), '@guest:test'),
+    e => e instanceof UsageLimitError && !/resets at|!usage/.test(e.message));
+  assert.equal(f.calls().filter(c => c.method === 'account/rateLimits/read').length, 4);
+  assert.equal(f.calls().filter(c => c.method === 'turn/start').length, 5);
+});
+
+test('Codex reports context and temporary capacity failures directly', async t => {
+  const f = setup(t);
+  for (const [code, explanation] of [['contextWindowExceeded', /context window/], ['serverOverloaded', /overloaded/],
+    [{ responseStreamDisconnected: { httpStatusCode: 502 } }, /lost the connection.*HTTP 502/]] as const) {
+    writeFileSync(join(f.dir, 'turn-error.json'), JSON.stringify({ codexErrorInfo: code, message: 'private detail' }));
+    await assert.rejects(f.backend('codex', '[fail]', 'key', signal(), '@owner:test'),
+      e => e instanceof ProviderNotice && explanation.test(e.message) && !e.message.includes('private detail'));
+  }
+  await assert.rejects(f.backend('codex', '[interrupted]', 'key', signal(), '@owner:test'),
+    e => e instanceof ProviderNotice && /stopped/.test(e.message));
 });
 
 test('Codex reports structured cyber policy failures without exposing diagnostics or retrying', async t => {

@@ -20,7 +20,7 @@ export function retryUnsentInput(run: Backend): Backend {
   return async (mode, prompt, key, signal, sender, attachments, interact, publish, hooks) => {
     let submitted = false;
     const attempt = () => run(mode, prompt, key, signal, sender, attachments, interact, publish,
-      { ...hooks, submittingInput: () => { submitted = true; } });
+      { ...hooks, submittingInput: () => { submitted = true; hooks?.submittingInput?.(); } });
     try { return await attempt(); }
     catch (error) {
       if (submitted || signal.aborted || !temporaryFailure(error)) throw error;

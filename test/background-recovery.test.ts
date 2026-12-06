@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
-import { CodexCyberPolicyError } from '../src/errors.js';
+import { CodexCyberPolicyError, UsageLimitError } from '../src/errors.js';
 import { State } from '../src/state.js';
 import { RunJournal } from '../src/run-journal.js';
 
@@ -19,10 +19,10 @@ function setup(t: { after(fn: () => void): void }, kind: 'codex' | 'claude' = 'c
   state.update(target.key, { [kind]: target.session });
   const queue = new BackgroundTasks(file, root), prompts: string[] = [], replies: string[] = [];
   let fail = true;
-  const bridge = new Bridge({ botId: '@bot:test', kind, since: 0, timeoutMs: 10_000, state,
+  const bridge = new Bridge({ botId: '@bot:test', kind, since: 0, timeoutMs: 10_000, state, recoverMessages: true,
     isAuthorized: () => true, isPrivateRoom: async () => true, report: () => {},
     reply: async (_r, _e, text) => { replies.push(text); },
-    run: async (_m, prompt) => { prompts.push(prompt); if (fail) throw failure; return 'NO_REPLY'; },
+    run: async (_m, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => { hooks?.submittingInput?.(); prompts.push(prompt); if (fail) throw failure; return 'NO_REPLY'; },
   });
   const options = { valid: () => true, report: () => {},
     deliver: (to: BackgroundTarget, message: MatrixEvent, admit: () => void, ready: () => boolean, completed: (cancelled?: boolean) => void) =>
@@ -47,6 +47,89 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind}: failed timer rem
   assert.ok(!f.replies.includes('NO_REPLY'), 'a deliberate silent completion is successful');
   await new BackgroundTasks(f.file, f.root).pump(f.options, due);
   assert.equal(f.prompts.length, 2, 'no repeat after success');
+});
+
+for (const probe of ['timer', 'human'] as const) test(`a ${probe} turn releases a quota-paused recurring timer without restart`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = setup(t, 'claude', new UsageLimitError('Weekly limit'));
+  const bot = '@bot:test', signal = new AbortController().signal;
+  const timer = JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Inspect results', deliver: 'agent',
+    schedule: { frequency: 'interval', interval_seconds: 1 } }, target, signal));
+  const options = { ...f.options, quotaRetryReady: () => f.state.quotaRetryReady(bot) };
+  await f.queue.pump(options, Date.parse(timer.due));
+  const id = f.saved().delivery.id;
+  await f.queue.pump(options, Date.parse(timer.due) + 1000);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.saved().delivery.id, id);
+  assert.equal(f.state.quotaExhausted(bot), true);
+  if (probe === 'timer') {
+    t.mock.timers.tick(15 * 60_000);
+    await f.queue.pump(options);
+    assert.equal(f.saved().delivery.attempts, 1);
+    assert.equal(f.saved().delivery.id, id);
+    t.mock.timers.tick(15 * 60_000 - 1);
+    await f.queue.pump(options);
+    assert.equal(f.saved().delivery.attempts, 1);
+    t.mock.timers.tick(1);
+  }
+  f.succeed();
+  if (probe === 'human') {
+    await f.bridge.handle(target.room, { ...event, event_id: '$human', origin_server_ts: Date.now() });
+    assert.equal(f.state.quotaExhausted(bot), false);
+  }
+  await f.queue.pump(options);
+  assert.equal(f.state.quotaExhausted(bot), false);
+  if (probe === 'timer') {
+    assert.match(f.prompts.at(-1)!, /service notice/);
+    await f.queue.pump(options);
+  }
+  assert.equal(f.saved().timer.lastRun.state, 'delivered');
+  assert.equal(f.saved().state, 'waiting');
+  assert.equal(f.saved().delivery, undefined);
+  const before = f.prompts.length;
+  await f.queue.pump(options, f.saved().expires);
+  assert.equal(f.prompts.length, before + 1);
+  assert.doesNotMatch(f.prompts.at(-1)!, /Connector recovery/);
+});
+
+test('coincident notifications wait for one service check, even after restart', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const reset = Date.now() + 120_000, bot = '@bot:test';
+  const f = setup(t, 'claude', new UsageLimitError('Weekly limit', reset));
+  const signal = new AbortController().signal;
+  const options = { ...f.options, quotaRetryReady: () => f.state.quotaRetryReady(bot), quotaExhausted: () => f.state.quotaExhausted(bot) };
+  const notify = (id: string) => f.queue.notify(id, target, 'Notification ' + id, { group: id, progress: false });
+  notify('first');
+  await f.queue.pump(options);
+  const registered = JSON.parse(f.queue.action({ action: 'remind', label: 'Follow up', message: 'Read the answer',
+    deliver: 'agent', schedule: { frequency: 'interval', interval_seconds: 1, count: 1 } }, target, signal));
+  notify('second');
+  notify('third');
+  t.mock.timers.tick(Date.parse(registered.due) - Date.now());
+  await f.queue.pump(options);
+  assert.deepEqual(f.prompts, ['Notification first']);
+  const reopened = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(reset - Date.now() - 1);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 1);
+  t.mock.timers.tick(1);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 2);
+  assert.match(f.prompts[1], /service notice/);
+  assert.doesNotMatch(f.prompts[1], /Notification (first|second|third)|Read the answer/);
+  assert.equal(f.replies.length, 1, 'silent failed check');
+  f.succeed();
+  t.mock.timers.tick(15 * 60_000);
+  await reopened.pump(options);
+  assert.equal(f.prompts.length, 3);
+  assert.equal(f.prompts[2], f.prompts[1]);
+  for (let i = 0; i < 5; i++) await reopened.pump(options);
+  const delivered = f.prompts.slice(3);
+  assert.equal(delivered.length, 4);
+  for (const text of ['Notification first', 'Notification second', 'Notification third', 'Read the answer']) {
+    assert.equal(delivered.filter(prompt => prompt.includes(text)).length, 1);
+  }
+  assert.equal(f.replies.length, 1);
 });
 
 test('a watch recovers the observed result even if its status file changes', async t => {
@@ -275,6 +358,55 @@ test('Astra skips only the stopped fragment and resumes the same pass across res
   assert.equal(done.due, null);
   assert.equal(done.review.processed, 3);
   assert.deepEqual(done.review.notes, live.review.notes);
+});
+
+test('Astra retries the quota-interrupted unit on restart and finishes the remaining series', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = setup(t, 'claude', new UsageLimitError('Claude has reached its weekly limit.'));
+  f.queue.action({ action: 'astra_review', label: 'Check formatting', units: [{ file: 'first.ts' }, { file: 'second.ts' }] },
+    target, new AbortController().signal);
+  const due = f.saved().expires;
+  await f.queue.pump(f.options, due);
+  const original = f.saved().delivery;
+  const reopened = new BackgroundTasks(f.file, f.root);
+  await reopened.pump(f.options, due + 10000);
+  assert.equal(f.saved().delivery.id, original.id);
+  assert.equal(f.saved().delivery.attempts, 1);
+  assert.equal(f.saved().state, 'waiting');
+  assert.equal(f.saved().timer.review.cursor, 0);
+  assert.deepEqual(f.saved().timer.review.skipped, []);
+  f.succeed();
+  await reopened.pump(f.options, due + 20000);
+  assert.equal(f.prompts.length, 1, 'ticks alone do not retry a quota failure');
+  const resumed = new BackgroundTasks(f.file, f.root);
+  t.mock.timers.tick(15 * 60_000);
+  await resumed.pump(f.options, due + 20000);
+  assert.match(f.prompts[1], /service notice/);
+  await resumed.pump(f.options, due + 20000);
+  assert.match(f.prompts[2], /first\.ts/);
+  assert.equal(f.saved().timer.review.cursor, 1);
+  await resumed.pump(f.options, f.saved().expires);
+  assert.match(f.prompts[3], /second\.ts/);
+  assert.equal(f.saved().state, 'delivered');
+  await resumed.pump(f.options, due + 30000);
+  assert.equal(f.prompts.length, 4);
+});
+
+test('Astra clears a prior quota outcome before readmitting the unit', async t => {
+  const f = setup(t, 'claude', new UsageLimitError('Quota exhausted'));
+  f.queue.action({ action: 'astra_review', label: 'Check formatting', units: [{ file: 'first.ts' }] }, target, new AbortController().signal);
+  await f.queue.pump(f.options, f.saved().expires);
+  const resumed = new BackgroundTasks(f.file, f.root);
+  const crashSnapshot = join(f.root, 'admitted.json');
+  await resumed.pump({ ...f.options, deliver: async (_target, _message, admit) => {
+    admit();
+    writeFileSync(crashSnapshot, readFileSync(f.file));
+    return false;
+  } });
+  const restarted = new BackgroundTasks(crashSnapshot, f.root);
+  await restarted.pump(f.options, f.saved().expires);
+  assert.equal(JSON.parse(readFileSync(crashSnapshot, 'utf8')).watches[0].state, 'interrupted');
+  assert.equal(f.prompts.length, 1);
 });
 
 test('Astra closes on a final policy stop and never advances on a lookalike error', async t => {
