@@ -26,10 +26,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 if (args[0] === 'hold-output') {
+  process.on('SIGTERM', () => {});
+  fs.writeFileSync('descendant-ready', String(process.pid));
   const timer = setInterval(() => {
     if (fs.existsSync('hold-output')) return;
     clearInterval(timer);
-    if (args[1] !== 'reply') return;
+    if (args[1] !== 'reply') { fs.writeFileSync('post-cancel-write', ''); return; }
     console.log(JSON.stringify({ type: 'control_request', parent_tool_use_id: 'child-task', request_id: 'after-exit',
       request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'marker.txt' } } }));
     console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'abcdef'.repeat(20000) }));
@@ -388,6 +390,7 @@ for (const snapshot of [false, true]) test(`Claude refreshes system instructions
 
 test('new and resumed writable Claude sessions receive approval and delegation instructions', async t => {
   const f = setup(t);
+  f.config.claudeDelegationEnabled = true;
   await f.backend('claude', 'hello', 'key', signal(), '@owner:test');
   await f.backend('claude', 'continue', 'key', signal(), '@owner:test');
   const runs = f.calls().filter(call => call.args?.includes('--append-system-prompt'));
@@ -619,22 +622,25 @@ for (const decision of ['approve', 'deny']) test('a Matrix user answers a delega
   assert.equal(replies.at(-1), 'Claude answer');
 });
 
-test('Claude skill configuration defaults off and accepts only explicit boolean values', () => {
+test('Claude skill and delegation settings default off and accept only explicit boolean values', () => {
   const env = { MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: '@owner:test', RIFTJACK_WORKSPACE: process.cwd() };
   for (const setting of [undefined, '', 'false', ' true ']) {
+    assert.equal(loadConfig({ ...env, CLAUDE_DELEGATION_ENABLED: setting }).claudeDelegationEnabled, setting?.trim() === 'true');
     assert.equal(loadConfig({ ...env, CLAUDE_SKILLS_ENABLED: setting }).claudeSkillsEnabled, setting?.trim() === 'true');
   }
+  assert.throws(() => loadConfig({ ...env, CLAUDE_DELEGATION_ENABLED: 'yes' }), /CLAUDE_DELEGATION_ENABLED/);
   assert.throws(() => loadConfig({ ...env, CLAUDE_SKILLS_ENABLED: 'yes' }), /CLAUDE_SKILLS_ENABLED/);
 });
 
-for (const enabled of [false, true]) test(`new and resumed Claude sessions expose tools by sandbox with skills enabled=${enabled}`, t => {
+for (const delegated of [false, true]) for (const enabled of [false, true]) test(`new and resumed Claude sessions expose tools by sandbox with skills=${enabled}, delegation=${delegated}`, t => {
   const f = setup(t);
   const publication = { url: 'http://127.0.0.1:12345/mcp', headers: { Authorization: 'Bearer fixture' } };
   for (const session of [undefined, 'parent-session']) {
-    const config = { ...f.config, claudeSkillsEnabled: enabled };
-    const args = claudeArguments(config, session, true, undefined, publication);
+    const config = { ...f.config, claudeSkillsEnabled: enabled, claudeDelegationEnabled: delegated };
+    const args = claudeArguments(config, session, true, 'routing', publication);
+    assert.equal(args[args.indexOf('--append-system-prompt') + 1].includes('subagent'), delegated);
     const writableTools = args[args.indexOf('--tools') + 1].split(',');
-    assert.ok(writableTools.includes('Agent'));
+    assert.equal(writableTools.includes('Agent'), delegated);
     assert.equal(writableTools.includes('Skill'), enabled);
     assert.equal(args.includes('--disable-slash-commands'), !enabled);
     assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(','), ['mcp__riftjack_publish__prepare_publish']);
@@ -642,6 +648,17 @@ for (const enabled of [false, true]) test(`new and resumed Claude sessions expos
     assert.equal(readOnly[readOnly.indexOf('--tools') + 1], 'Read,Glob,Grep');
     assert.ok(readOnly.includes('--disable-slash-commands'));
   }
+});
+
+test('Claude quota checks keep delegation and skills disabled on an opted-in instance', async t => {
+  const f = setup(t);
+  f.config.claudeDelegationEnabled = true;
+  f.config.claudeSkillsEnabled = true;
+  await f.backend('claude', 'check', 'quota', signal(), '@owner:test', [], undefined, undefined, { quotaCheck: true });
+  const { args } = f.calls().find(call => call.args?.includes('--append-system-prompt'));
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  assert.ok(args.includes('--disable-slash-commands'));
+  assert.doesNotMatch(args[args.indexOf('--append-system-prompt') + 1], /wait for.*subagent/i);
 });
 
 test('Claude checks the skill-disable switch before starting a task that needs it', async t => {
@@ -1265,11 +1282,21 @@ for (const cancelFirst of [false, true]) test(`Claude cancellation releases the 
     await until(() => !!pending, 30_000);
     assert.equal(await f.backend.steer('continue', 'held-output', signal(), '@owner:test'), true);
     await until(() => f.calls().some(call => call.holdingOutput));
+    await until(() => existsSync(join(f.dir, 'descendant-ready')));
     if (cancelFirst) assert.equal(pending?.aborted, false);
     else await until(() => !!pending?.aborted);
     controller.abort(reason);
     await until(() => settled);
     assert.equal(await f.backend('claude', 'retry', 'held-output', signal(), '@owner:test'), 'Claude answer');
+    rmSync(held);
+    const pid = Number(readFileSync(join(f.dir, 'descendant-ready'), 'utf8'));
+    const marker = join(f.dir, 'post-cancel-write');
+    await until(() => {
+      if (existsSync(marker)) return true;
+      try { process.kill(pid, 0); return false; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true; throw error; }
+    });
+    assert.equal(existsSync(marker), false);
   } finally {
     controller.abort(reason);
     rmSync(held, { force: true });

@@ -153,7 +153,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
   started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0], submittingInput?: () => void): Promise<{ code: number; diagnostic: string }> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe' });
+    const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe', detached: process.platform !== 'win32' });
     const operation = args[0] === 'auth' ? 'auth' : args.includes('--help') ? 'help' : args[1] === '/usage' ? 'usage' : 'task';
     const diagnostic = new ClaudeDiagnostics(config.dataDir, operation, child.pid);
     let failure: unknown;
@@ -162,13 +162,18 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       child.stdout.destroy();
       child.stderr.destroy();
     };
+    const kill = (signal: NodeJS.Signals) => {
+      if (process.platform === 'win32' || !child.pid) { child.kill(signal); return; }
+      try { process.kill(-child.pid, signal); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal); }
+    };
     const stop = () => {
-      // On shutdown, an exited CLI's descendants must not keep this run waiting for EOF.
-      if (child.exitCode !== null || child.signalCode !== null) { closeOutput(); return; }
       if (killTimer) return;
-      child.once('exit', closeOutput);
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+      kill('SIGTERM');
+      killTimer = setTimeout(() => kill('SIGKILL'), 2000);
+      // A descendant can keep the pipes open after the CLI exits.
+      if (child.exitCode !== null || child.signalCode !== null) closeOutput();
+      else child.once('exit', closeOutput);
     };
     const abort = () => { failure = signal.reason; stop(); };
     signal.addEventListener('abort', abort, { once: true });
@@ -200,7 +205,10 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
     child.once('close', (code, killed) => {
       diagnostic.finish(code, killed);
       signal.removeEventListener('abort', abort);
-      if (killTimer) clearTimeout(killTimer);
+      if (killTimer) {
+        kill('SIGKILL'); // Stop remaining group members before releasing the conversation.
+        clearTimeout(killTimer);
+      }
       if (signal.aborted) reject(signal.reason);
       else if (failure) {
         if (failure instanceof PublicError && !(failure instanceof ProviderNotice)) failure.message += diagnostic.hint();
@@ -313,9 +321,11 @@ export function claudeArguments(config: Config, session?: string, interactive = 
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
   const skillsEnabled = !quotaCheck && claudeSkillsEnabled(config);
+  const delegationEnabled = !quotaCheck && !readOnly && config.claudeDelegationEnabled;
   const tools = ['Read', 'Glob', 'Grep'];
   const allowed = readOnly ? [...tools] : [];
-  if (!readOnly) tools.push('Edit', 'Write', 'Bash', 'Agent');
+  if (!readOnly) tools.push('Edit', 'Write', 'Bash');
+  if (delegationEnabled) tools.push('Agent');
   if (skillsEnabled) tools.push('Skill');
   const settings = {
     ...(config.claudeServiceTier !== undefined && { fastMode: config.claudeServiceTier === 'fast' }),
@@ -347,7 +357,7 @@ export function claudeArguments(config: Config, session?: string, interactive = 
   if (config.claudeReasoningEffort) args.push('--effort', config.claudeReasoningEffort);
   // Connector instructions belong in the system prompt, not in every user message of the history.
   if (instructions) {
-    const delegation = readOnly ? '' : '\nKeep delegated work in the foreground. Wait for each subagent to return its result before you give the final answer in this conversation. Give it a self-contained assignment and have it return its findings to you for delivery. For an independent review, start a fresh general-purpose subagent with only the review brief, without forking the conversation history.\n';
+    const delegation = !delegationEnabled ? '' : '\nKeep delegated work in the foreground. Wait for each subagent to return its result before you give the final answer in this conversation. Give it a self-contained assignment and have it return its findings to you for delivery. For an independent review, start a fresh general-purpose subagent with only the review brief, without forking the conversation history.\n';
     args.push('--append-system-prompt', instructions + delegation);
     // Newer CLI versions otherwise reuse the first system prompt even on resume.
     if (systemPromptSnapshot) args.push('--system-prompt-snapshot', 'off');

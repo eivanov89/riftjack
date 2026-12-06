@@ -47,6 +47,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   if (claudeApprovalPolicy !== 'on-request' && claudeApprovalPolicy !== 'never') throw new Error('CLAUDE_APPROVAL_POLICY must be on-request or never.');
   const claudeSkillsEnabled = env.CLAUDE_SKILLS_ENABLED?.trim() || 'false';
   if (!['true', 'false'].includes(claudeSkillsEnabled)) throw new Error('CLAUDE_SKILLS_ENABLED must be true or false.');
+  const claudeDelegationEnabled = env.CLAUDE_DELEGATION_ENABLED?.trim() || 'false';
+  if (!['true', 'false'].includes(claudeDelegationEnabled)) throw new Error('CLAUDE_DELEGATION_ENABLED must be true or false.');
   const claudeReasoningEffort = env.CLAUDE_REASONING_EFFORT?.trim() || undefined;
   if (claudeReasoningEffort && !['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeReasoningEffort)) throw new Error('CLAUDE_REASONING_EFFORT must be low, medium, high, xhigh, max or blank.');
   const claudeServiceTier = env.CLAUDE_SERVICE_TIER?.trim() || undefined;
@@ -95,6 +97,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     claudeModel: env.CLAUDE_MODEL?.trim() || undefined,
     claudeReasoningEffort,
     claudeServiceTier,
+    claudeDelegationEnabled: claudeDelegationEnabled === 'true',
     claudeSkillsEnabled: claudeSkillsEnabled === 'true',
     piReasoningEffort,
     piApprovalPolicy: piApprovalPolicy as 'on-request' | 'never',
