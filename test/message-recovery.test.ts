@@ -447,6 +447,35 @@ test('an offline routing lookup failure keeps the input and allows later rooms t
   assert.equal(second.state.recoverable(bot).length, 0);
 });
 
+test('a private room lookup failure can be recovered without restarting', async t => {
+  const { create } = fixture(t), offlineRoom = '!offline:example.com';
+  const first = create(), original = event('$lookup');
+  first.bridge.capture(offlineRoom, original);
+  first.bridge.capture(room, event('$next'));
+  const reports: unknown[] = [], failure = Error('room state temporarily unavailable');
+  let available = false;
+  const second = create({
+    report: error => reports.push(error),
+    isPrivateRoom: async candidate => {
+      if (candidate === offlineRoom && !available) throw failure;
+      return true;
+    },
+  });
+
+  await second.bridge.recoverMessages();
+  assert.deepEqual(reports, [failure]);
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.equal(second.state.recoverable(bot)[0].attempted, false);
+
+  available = true;
+  await second.bridge.handle(offlineRoom, event('$list', '!recover'));
+  assert.match(second.replies.at(-1)!, /!recover [0-9a-f]{12} .*\$lookup/);
+  await second.bridge.handle(offlineRoom, retry('$lookup'));
+  await second.bridge.handle(offlineRoom, original);
+  assert.deepEqual(second.prompts, ['$next', '$lookup']);
+  assert.equal(second.state.recoverable(bot).length, 0);
+});
+
 test('a stale cleanup command preserves inputs that failed after the list was shown', async t => {
   const { create } = fixture(t);
   const first = create({ run: async () => { throw Error('interrupted'); } });

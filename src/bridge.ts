@@ -287,7 +287,10 @@ export class Bridge {
           const result = await this.acceptMessage(message.room, message.event, false, undefined, true, [], admitted);
           if (result !== 'duplicate' && !this.retained.has(id)) o.state.completeMessages(o.botId, [id]);
         }
-        catch (error) { o.report(error); }
+        catch (error) {
+          if (canReplay()) this.delayedRecovery.set(id, route);
+          o.report(error);
+        }
         finally { this.replaying.delete(id); admitted(); }
       }
     } finally { this.draining = false; void this.drainQueued().catch(o.report); }
