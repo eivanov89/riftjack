@@ -409,20 +409,42 @@ test('a detached conversation does not prevent other rooms from recovering', asy
 test('an offline routing lookup failure keeps the input and allows later rooms to recover', async t => {
   const { create } = fixture(t), offlineRoom = '!offline:example.com';
   const first = create();
-  first.bridge.capture(offlineRoom, event('$lookup'));
+  const original = event('$lookup');
+  first.bridge.capture(offlineRoom, original);
   first.bridge.capture(room, event('$next'));
   const reports: unknown[] = [];
   const second = create({ report: error => reports.push(error) });
   const failure = Error('room state temporarily unavailable');
+  let routing = 'unavailable';
 
-  await second.bridge.recoverMessages(async candidate => {
-    if (candidate === offlineRoom) throw failure;
-    return true;
+  await second.bridge.recoverMessages(async (candidate, input) => {
+    if (candidate !== offlineRoom) return true;
+    assert.deepEqual(input, original);
+    if (routing === 'unavailable') throw failure;
+    return routing === 'allowed';
   });
 
   assert.deepEqual(reports, [failure]);
   assert.deepEqual(second.prompts, ['$next']);
   assert.deepEqual(second.state.recoverable(bot).map(message => message.event.event_id), ['$lookup']);
+
+  await second.bridge.handle(offlineRoom, event('$list', '!recover'));
+  assert.match(second.replies.at(-1)!, /!recover [0-9a-f]{12} .*\$lookup/);
+  await second.bridge.handle(room, retry('$lookup', '$wrongRoom'));
+  assert.match(second.replies.at(-1)!, /No matching unfinished message/);
+  routing = 'denied';
+  await second.bridge.handle(offlineRoom, retry('$lookup', '$denied'));
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.equal(second.state.recoverable(bot)[0].attempted, false);
+
+  routing = 'allowed';
+  await Promise.all([
+    second.bridge.handle(offlineRoom, retry('$lookup', '$retryOnce')),
+    second.bridge.handle(offlineRoom, retry('$lookup', '$retryAgain')),
+  ]);
+  await second.bridge.handle(offlineRoom, original);
+  assert.deepEqual(second.prompts, ['$next', '$lookup']);
+  assert.equal(second.state.recoverable(bot).length, 0);
 });
 
 test('a stale cleanup command preserves inputs that failed after the list was shown', async t => {
