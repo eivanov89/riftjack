@@ -166,6 +166,7 @@ Send these commands in the bot’s chat or thread:
 | `!answer Your answer` | Answer an agent’s question; the request shows the required format. |
 | `!usage` | Show the provider account’s usage limits. Owner only. |
 | `!restart` | Reload Riftjack and all bots when idle. Owner only. |
+| `!restart force` | Interrupt active turns and reload Riftjack and all bots. Owner only. |
 
 By default, bots respond in encrypted two-person rooms with authorized accounts. [Linked conversations](docs/shared-conversations.md) can continue an existing agent session across its private chat and an explicitly configured shared room. The initial owner manages access through Bot Manager. For example, `allow bot Builder for @friend:example.org` grants access to that bot and sends a private chat invitation.
 

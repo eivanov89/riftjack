@@ -37,8 +37,8 @@ export const MANAGER_HELP = [
   'Per-bot access grants access **only to the selected Codex, Claude, Pi or Grok bot**, without the manager or bot creation. Shared `allow` is not needed. To narrow existing shared access, first use `remove @user:server`, then grant per-bot access.',
   'Access changes apply immediately and survive restarts and renaming. Revoking per-bot access stops the user’s task only on that bot. The owner always has access.',
   '### Controls and restart',
-  '- `!help` — show help.\n- `!cancel` — cancel the current operation; completed changes remain.\n- `!restart` — restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
-  'Restarts are **owner only**, with no active tasks. The startup notice returns to the same chat.',
+  '- `!help` — show help.\n- `!cancel` — cancel the current operation; completed changes remain.\n- `!restart` — restart all bots when idle.\n- `!restart force` — interrupt active turns and restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
+  'Restarts are **owner only**. The startup notice returns to the same chat.',
   '---',
   '“Owner” means the initial connector owner. You can copy commands and examples directly from this message.',
 ].join('\n\n');

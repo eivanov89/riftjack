@@ -5,6 +5,10 @@ the running Git revision, so a later release cannot change an older notice.
 The revision comparison in an update notice shows the exact committed changes
 between the previous successful startup and the current one, including rollbacks.
 
+## Restart while bots are busy
+
+The initial owner can send `!restart force` from Matrix to interrupt active turns and restart the connector. Use `!recover` in the original conversation to inspect unfinished human messages after startup.
+
 ## Claude messages during a turn
 
 Claude’s ordinary text appears in Matrix as soon as the CLI emits it. If the

@@ -16,7 +16,7 @@ import { PublicError } from './accounts.js';
 import { formatQuotaTime } from './usage-table.js';
 import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
-import type { RestartScope } from './restart.js';
+import type { RestartMode } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { botHelp } from './bot-help.js';
 import { isMedia, type MediaContent, type IncomingAttachment, type OutgoingAttachment, type BackendReply } from './media.js';
@@ -61,7 +61,7 @@ type Options = {
   owner?: string;
   ownerDiagnostic?: (error: unknown, context: { room: string; sender: string; summary: string }) => Promise<boolean | void>;
   isStopping?: () => boolean;
-  restart?: (reply: (text: string) => Promise<void>, target: RestartTarget, scope: RestartScope) => Promise<void>;
+  restart?: (reply: (text: string) => Promise<void>, target: RestartTarget, mode: RestartMode) => Promise<void>;
   reply: (room: string, event: MatrixEvent, text: string, markdown?: boolean, msgtype?: 'm.text' | 'm.notice', mentions?: string[], sent?: (eventId: string) => void, replyTo?: string) => Promise<void>;
   turnStarted?: () => Promise<void>;
   turnCompleted?: (room: string, eventId: string, sender: string) => Promise<void>;
@@ -406,12 +406,14 @@ export class Bridge {
     }
     // Attachments never execute conversation controls. Manager avatar captions are allowed explicitly below.
     const publishCommand = !media && /^!publish(?:\s|$)/.test(prompt);
-    const restartSupervisor = !media && /^!restart\s+supervisor$/.test(prompt);
+    const restartOption = !media && /^!restart\s+(\S+)$/.exec(prompt)?.[1];
+    const restartMode = restartOption === 'force' || restartOption === 'supervisor' ? restartOption : undefined;
     const tasksCommand = !media && /^!tasks(?:\s|$)/.test(prompt);
-    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartSupervisor ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks|pending)$/.exec(prompt)?.[1]) || o.kind;
+    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartMode ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks|pending)$/.exec(prompt)?.[1]) || o.kind;
     // All local bots share State. Claim this connector-wide command once,
     // after authorization but before even the stopping/busy reply. Persisting
     // the claim also silences delayed copies received after the restart.
+    if (verb === 'restart' && (background || feedback || event.content?.[NOTICE] || event.content?.[AGENT_TRIGGER] || event.content?.[SERVICE])) return;
     if (verb === 'restart' && event.sender === o.owner &&
       !o.state.claim(JSON.stringify(['connector-restart', room, event.event_id]))) return;
     const key = sessionKey(room, event);
@@ -522,7 +524,7 @@ export class Bridge {
         if (!o.restart) throw new PublicError('Restart is not configured for this connector.');
         const relation = event.content?.['m.relates_to'];
         await o.restart(reply, { botId: o.botId, roomId: room, sender: event.sender, eventId: event.event_id,
-          threadId: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, restartSupervisor ? 'supervisor' : 'connector');
+          threadId: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, restartMode ?? 'connector');
       } catch (error) {
         o.report(error);
         if (error instanceof PublicError) await reply(error.message);

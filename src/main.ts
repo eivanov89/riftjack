@@ -211,7 +211,7 @@ async function main() {
     });
   }, 5000);
   diagnosticTimer.unref();
-  const shutdown = (code: number) => {
+  const shutdown = (code: number, interruptTurns = false) => {
     if (stopping) return;
     stopping = true;
     clearInterval(restartNoticeTimer);
@@ -228,18 +228,22 @@ async function main() {
         catch { /* A logging failure must not interrupt the remaining cleanup. */ }
       }
     };
+    // Active coding backends escalate termination after two seconds. Keep the
+    // process alive long enough for those timers when interrupting a turn.
+    const shutdownGraceMs = interruptTurns ? 3000 : 1500;
     const cleanup = [...clients].flatMap(([bot, { client, bridge }]) => [
       stop(`bridge for ${bot}`, () => bridge.stop()), stop(`client for ${bot}`, () => client.stop()),
     ]);
     void Promise.all([...cleanup, stop('SSH tunnel', () => tunnel?.stop()),
       stop('Matrix transport', () => transport.destroy()), stop('worker', () => workerServer.stop()),
-      new Promise(resolve => setTimeout(resolve, 1500))])
+      new Promise(resolve => setTimeout(resolve, shutdownGraceMs))])
       .then(() => process.exit(failed ? 1 : code));
   };
   const restart = new RestartController({
     supported: process.env.MATRIX_CONNECTOR_SUPERVISED === '1',
     supervisorSupported: process.env.MATRIX_CONNECTOR_SUPERVISOR_RESTART === '1',
-    busy: () => starting || creating || stopping || notifyingRestart || [...clients.values()].some(({ bridge }) => bridge.busy),
+    transitioning: () => starting || creating || stopping || notifyingRestart,
+    busy: () => [...clients.values()].some(({ bridge }) => bridge.busy),
     shutdown, notice: restartNotice,
   });
   stopConnector = shutdown;
@@ -452,7 +456,7 @@ async function main() {
     } else bridge = new Bridge({
       journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
-      owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, scope) => restart.request(reply, target, scope),
+      owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
       ownerDiagnostic: async (error, { room, sender, summary }) => {
         const target = linkedAgent?.home ?? room;
@@ -545,6 +549,7 @@ async function main() {
       async run(mode, prompt, key, signal, sender, attachments, interact, publish, hooks) {
         // Coding bots never interpret account-management commands.
         if (account.kind !== 'manager' || mode !== 'manager') return backend(mode, prompt, key, signal, sender, attachments, interact, publish, hooks);
+        if (stopping || restart.pending) throw new PublicError('The connector is restarting or stopping. Retry the manager command after startup.');
         const profileRequest = parseProfileRequest(prompt);
         if (profileRequest) return updateBotProfile(profileRequest, {
           accounts, owner: access.owner, sender, signal, attachments: attachments ?? [], maxBytes: config.maxMediaBytes,

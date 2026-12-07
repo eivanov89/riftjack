@@ -66,6 +66,20 @@ test('busy and unsupervised connectors reject restart without acknowledging or e
   }
 });
 
+test('forced restart still requires supervision, a stable connector and successful acknowledgement', async t => {
+  const notice = new RestartNotice(join(directory(t), 'notice.json'));
+  const options = { supported: true, busy: () => true, notice, shutdown: () => assert.fail('must not exit') };
+  const offline = new RestartController({ ...options, supported: false });
+  const transition = new RestartController({ ...options, transitioning: () => true });
+  const noReply = async () => assert.fail('must not acknowledge');
+  await assert.rejects(offline.request(noReply, target, 'force'), /unavailable/);
+  await assert.rejects(transition.request(noReply, target, 'force'), /Retry/);
+  const ready = new RestartController(options);
+  await assert.rejects(ready.request(async () => { throw new Error('offline'); }, target, 'force'), /offline/);
+  assert.equal(ready.pending, false);
+  assert.equal(notice.read(), undefined);
+});
+
 test('restart persists its destination before acknowledgement and process shutdown', async t => {
   const file = join(directory(t), 'notice.json');
   const notice = new RestartNotice(file);
