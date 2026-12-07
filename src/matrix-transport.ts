@@ -48,8 +48,12 @@ export function installMatrixTransport(version: MatrixHttpVersion, origins: stri
   };
   const request: typeof originalRequest = (url, init) => {
     const parsed = new URL(typeof url === 'string' || url instanceof URL ? url : format(url));
-    const selected = dispatcher(parsed);
-    return observe(parsed, init?.method ?? 'GET', () => originalRequest(url, selected ? { ...init, dispatcher: selected } : init));
+    // A retry after a disconnect must not borrow another stale pooled socket.
+    const fresh = allowed.has(parsed.origin) && diagnosticContext()?.freshMatrixConnection
+      ? agent(version === '1.1' ? options : {}) : undefined;
+    const selected = fresh || dispatcher(parsed);
+    return observe(parsed, init?.method ?? 'GET', () => originalRequest(url, selected ? { ...init, dispatcher: selected } : init))
+      .finally(() => { if (fresh) void fresh.close().catch(() => {}); });
   };
   const fetcher: typeof fetch = (input, init) => {
     const selected = dispatcher(new URL(input instanceof Request ? input.url : input));

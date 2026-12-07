@@ -10,6 +10,7 @@ export type DiagnosticContext = {
   operation: string;
   // Internal ownership of HTTP errors; deliberately absent from emitted records.
   reportsMatrixErrors?: boolean;
+  freshMatrixConnection?: boolean;
   trace?: string;
   span?: string;
   parentSpan?: string;

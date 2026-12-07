@@ -165,11 +165,9 @@ test('history pagination failure stops before checkpoint; recovery events use SD
   const heads: Record<string, string> = { [room]: '$1' }, delivered: string[] = [];
   client.history = { since: 0, heads: () => ({ ...heads }), save: value => Object.assign(heads, value) };
   client.inbox = async (_room, e) => { delivered.push(e.event_id); };
-  let failed = false;
-  client.on('worker.inbox_failure', () => { failed = true; });
   client.doRequest = async () => { throw new Error('offline'); };
   const raw = () => ({ rooms: { join: { [room]: { timeline: { limited: true, prev_batch: 'a', events: [event('$3')] } } } } });
-  await assert.rejects(client.process(raw())); assert.equal(failed, true); assert.equal(heads[room], '$1');
+  await assert.rejects(client.process(raw()), /offline/); assert.equal(heads[room], '$1');
   client.doRequest = (async () => ({ chunk: [event('$2'), event('$1')] })) as typeof client.doRequest;
   await client.process(raw());
   assert.deepEqual(delivered, ['$2', '$3']); assert.equal(heads[room], '$3');

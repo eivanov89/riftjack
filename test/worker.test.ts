@@ -226,6 +226,86 @@ test('worker sync checkpoints only after inbox commit and retains the old checkp
   }
 });
 
+test('only the disconnected bot replays its uncommitted sync batch', { timeout: 5000 }, async t => {
+  const dir = directory(t), room = '!dm:test';
+  const queue = new WorkerQueue(join(dir, 'queue.sqlite'));
+  t.after(() => queue.close());
+  let backoffStarted!: () => void, resume!: () => void;
+  const backingOff = new Promise<void>(resolve => { backoffStarted = resolve; });
+  const released = new Promise<void>(resolve => { resume = resolve; });
+  class Client extends WorkerMatrixClient {
+    tokens: string[] = [];
+    events = [event('$first'), event('$second')];
+    failuresLeft = 3;
+    run() { return this.startSyncInternal(); }
+    protected override async doSync(token: string) {
+      this.tokens.push(token);
+      return { next_batch: 'next', rooms: { join: { [room]: { timeline: { events: this.events } } } } };
+    }
+    protected override async requestOnce() {
+      if (this.failuresLeft-- > 0) throw Object.assign(new Error('timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+      return [];
+    }
+    protected override async waitForRetry(ms: number) {
+      if (ms >= 5000) { backoffStarted(); await released; }
+    }
+  }
+  const openStore = (name: string) => {
+    const storage = new SimpleFsStorageProvider(join(dir, name));
+    storage.setSyncToken('previous');
+    return storage;
+  };
+  const storage = openStore('first.json'), otherStorage = openStore('other.json');
+  const client = new Client('https://matrix.test', 'fixture', storage);
+  const other = new Client('https://matrix.test', 'fixture', otherStorage);
+  const fatal: unknown[] = [], reports: unknown[] = [];
+  for (const bot of [client, other]) bot.on('worker.inbox_failure', error => fatal.push(error));
+  client.diagnosticReport = error => { reports.push(error); };
+  client.inbox = async (room, e) => {
+    if (e.event_id === '$second') {
+      try { await client.getRoomState(room); }
+      catch (cause) { throw new Error('Room state unavailable', { cause }); }
+    }
+    queue.enqueue(room, e, 'conversation');
+    if (e.event_id === '$second') client.stop();
+  };
+  await client.run();
+  await backingOff;
+  try {
+    assert.equal(storage.getSyncToken(), 'previous');
+    assert.deepEqual(queue.list().map(t => t.event.event_id), ['$first']);
+    other.events = [event('$other')];
+    other.inbox = async () => { other.stop(); };
+    await other.run();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(otherStorage.getSyncToken(), 'next');
+  } finally { resume(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(client.tokens, ['previous', 'previous']);
+  assert.deepEqual(queue.list().map(t => t.event.event_id), ['$first', '$second']);
+  assert.equal(storage.getSyncToken(), 'next');
+  assert.equal(reports.length, 1);
+  assert.deepEqual(fatal, []);
+});
+
+test('a timeout from checkpoint storage stays fatal and retains the durable cursor', async t => {
+  const storage = new SimpleFsStorageProvider(join(directory(t), 'matrix.json'));
+  storage.setSyncToken('previous');
+  const failure = Object.assign(new Error('checkpoint write failed'), { code: 'ETIMEDOUT' });
+  storage.setSyncToken = () => { throw failure; };
+  class Client extends WorkerMatrixClient {
+    run() { return this.startSyncInternal(); }
+    protected override async doSync() { return { next_batch: 'next' }; }
+  }
+  const client = new Client('https://matrix.test', 'fixture', storage);
+  const errors: unknown[] = [];
+  client.on('worker.inbox_failure', error => errors.push(error));
+  await client.run();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(errors, [failure]);
+  assert.equal(storage.getSyncToken(), 'previous');
+});
+
 test('Grok provisioning syntax and disabled-by-default worker port are explicit', () => {
   assert.deepEqual(parseManagerRequest('create a Grok bot called Research'), { action: 'create', kind: 'grok', name: 'Research' });
   const env = { MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: '@alice:test', RIFTJACK_WORKSPACE: process.cwd() };

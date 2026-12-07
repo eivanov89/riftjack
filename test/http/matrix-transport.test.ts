@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { Agent, request, getGlobalDispatcher } from 'undici';
 import { getRequestFn, MatrixClient } from '@vector-im/matrix-bot-sdk';
 import { installMatrixTransport } from '../../src/matrix-transport.js';
+import { RateLimitedMatrixClient } from '../../src/rate-limited-matrix-client.js';
 import { matrixTyping } from '../../src/matrix-typing.js';
 
 // Public, test-only self-signed identity. No TLS verification is disabled.
@@ -104,4 +105,22 @@ test('timed-out or dropped connections recover without replaying writes; fetch r
   assert.equal(writes, 1);
   await assert.rejects(transport.fetch(origin + '/stall', { signal: AbortSignal.timeout(100) }), { name: 'TimeoutError' });
   assert.deepEqual(await (await transport.fetch(origin + '/healthy')).json(), { ok: true });
+});
+
+test('an interrupted SDK read recovers over a fresh connection without an error report', { timeout: 10_000 }, async t => {
+  const sockets = new Set();
+  let calls = 0;
+  const origin = await server(t, (req, res) => {
+    sockets.add(req.socket);
+    if (++calls === 1) { req.socket.destroy(); return; }
+    res.end('{"ok":true}');
+  });
+  install(t, origin);
+  const client = new RateLimitedMatrixClient(origin, 'fixture');
+  const errors: unknown[] = [];
+  client.diagnosticReport = error => { errors.push(error); };
+  assert.deepEqual(await client.doRequest('GET', '/state'), { ok: true });
+  assert.equal(calls, 2);
+  assert.equal(sockets.size, 2);
+  assert.deepEqual(errors, []);
 });

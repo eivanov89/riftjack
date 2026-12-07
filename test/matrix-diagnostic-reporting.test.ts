@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ConsoleLogger, LogService, MatrixError, getRequestFn, setRequestFn } from '@vector-im/matrix-bot-sdk';
+import { ConsoleLogger, LogService, MatrixClient, MatrixError, getRequestFn, setRequestFn } from '@vector-im/matrix-bot-sdk';
 import { diagnosticOperation, diagnosticRecord } from '../src/diagnostics.js';
 import { matrixSdkLogger } from '../src/matrix-sdk-logger.js';
 import { installMatrixTransport } from '../src/matrix-transport.js';
@@ -89,7 +89,7 @@ for (const stage of ['headers', 'body', 'status'] as const) {
       assert.equal(records.length, attempt + 1);
       const record = records[attempt];
       assert.equal(record.operation, 'matrix.request');
-      assert.equal(record.endpoint, 'sync'); assert.equal(record.attempt, 1);
+      assert.equal(record.endpoint, 'sync'); assert.equal(record.attempt, stage === 'status' ? 1 : 3);
       assert.ok(record.bot); assert.equal(typeof record.elapsedMs, 'number');
       assert.match(record.error, stage === 'status' ? /M_UNKNOWN/ : new RegExp(error.code));
       assert.doesNotMatch(JSON.stringify(record), /private/);
@@ -111,7 +111,7 @@ test('unowned requests and unrelated SDK errors keep their diagnostics', async t
   LogService.setLogger(logger);
   const transport = installMatrixTransport('auto', ['https://matrix.example'], undefined, report);
   t.after(async () => { await transport.destroy(); setRequestFn(original); LogService.setLogger(new ConsoleLogger()); });
-  const client = new RateLimitedMatrixClient('https://matrix.example', 'private-token');
+  const client = new MatrixClient('https://matrix.example', 'private-token');
   await assert.rejects(client.doRequest('GET', '/_matrix/client/v3/sync'), e => e === failure);
   assert.deepEqual(records.map(r => r.operation), ['matrix.http', 'matrix.sdk.http']);
   records.length = 0;

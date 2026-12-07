@@ -13,7 +13,6 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
   protocol?: (room: string, event: any) => Promise<void>;
   private decrypted = new WeakSet<object>();
   private failures?: FailedDecryption[];
-  private inboxFailureReported = false;
 
   private async failedDecryptions() {
     if (this.failures) return this.failures;
@@ -88,44 +87,65 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
 
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
     const emit = emitFn ?? (async (type: string, ...args: any[]) => { this.emit(type, ...args); });
-    try {
-      const pendingBefore = (await this.failedDecryptions()).length;
-      let retried = false;
-      const retry = async () => {
-        if (retried) return;
-        retried = true;
-        await this.retryFailedDecryptions(emit);
-      };
-      await super.processSync(raw, async (type, ...args) => {
-        if (type === 'room.failed_decryption') await this.rememberFailedDecryption(args[0], args[1], retry);
-        await emit(type, ...args);
-      });
-      // The SDK processes to-device room keys before room timelines. Also retry
-      // on the first sync after restart, when the key may already be stored.
-      if (pendingBefore || raw?.to_device?.events?.length) await retry();
-    } catch (error) { this.stopForInboxFailure(error); throw error; }
+    const pendingBefore = (await this.failedDecryptions()).length;
+    let retried = false;
+    const retry = async () => {
+      if (retried) return;
+      retried = true;
+      await this.retryFailedDecryptions(emit);
+    };
+    await super.processSync(raw, async (type, ...args) => {
+      if (type === 'room.failed_decryption') await this.rememberFailedDecryption(args[0], args[1], retry);
+      await emit(type, ...args);
+    });
+    // The SDK processes to-device room keys before room timelines. Also retry
+    // on the first sync after restart, when the key may already be stored.
+    if (pendingBefore || raw?.to_device?.events?.length) await retry();
   }
 
-  protected stopForInboxFailure(error: unknown): void {
-    // Nested sync processing can catch the same failure again. One stopped
-    // client must request shutdown only once, with its original failure.
-    if (this.inboxFailureReported) return;
-    this.inboxFailureReported = true;
-    this.stop(); this.emit('worker.inbox_failure', error);
-  }
   protected override async startSyncInternal() {
-    this.persistTokenAfterSync = true;
-    return this.startSync(async (type, ...args) => {
-      if (type === 'room.decrypted_event' && args[1] && typeof args[1] === 'object') this.decrypted.add(args[1]);
-      if (type === 'room.message' || (type === 'room.event' && args[1]?.type !== 'm.room.message')) {
-        try {
-          // Run outside the SDK's decryption try/catch, before routing a message.
-          // A failed durable discovery write must not advance the sync checkpoint.
-          if (this.decrypted.has(args[1])) await this.protocol?.(args[0], args[1]);
-          if (type === 'room.message' || args[1]?.type === 'm.reaction') await this.inbox?.(args[0], args[1]);
-        } catch (error) { this.stopForInboxFailure(error); throw error; }
-      }
-      this.emit(type, ...args);
+    // The SDK advances its in-memory token before processing the timeline. Keep
+    // our cursor at the last durable batch until admission and checkpointing finish.
+    void this.syncInbox().catch(error => {
+      if (this.syncStopped && (error as Error)?.name === 'AbortError') return;
+      this.stop();
+      this.emit('worker.inbox_failure', error);
     });
+  }
+
+  private async syncInbox() {
+    let token = await this.storageProvider.getSyncToken();
+    while (!this.syncStopped) {
+      let batch;
+      try {
+        batch = await this.doSync(token ?? '');
+      } catch {
+        // Request diagnostics are emitted at the HTTP boundary. A failed poll
+        // supplied no events. Preserve the SDK's backoff for server errors too.
+        if (this.syncStopped) return;
+        await this.waitForRetry(5000 + Math.random() * 10000);
+        continue;
+      }
+      if (this.syncStopped) return;
+      try {
+        await this.processSync(batch, (type, ...args) => this.admit(type, ...args));
+      } catch (error) {
+        if (!this.isDisconnectedRead(error)) throw error;
+        if (this.syncStopped) return;
+        await this.waitForRetry(5000 + Math.random() * 10000);
+        continue;
+      }
+      await this.storageProvider.setSyncToken(batch.next_batch);
+      token = batch.next_batch;
+    }
+  }
+
+  private async admit(type: string, ...args: any[]) {
+    if (type === 'room.decrypted_event' && args[1] && typeof args[1] === 'object') this.decrypted.add(args[1]);
+    if (type === 'room.message' || (type === 'room.event' && args[1]?.type !== 'm.room.message')) {
+      if (this.decrypted.has(args[1])) await this.protocol?.(args[0], args[1]);
+      if (type === 'room.message' || args[1]?.type === 'm.reaction') await this.inbox?.(args[0], args[1]);
+    }
+    this.emit(type, ...args);
   }
 }

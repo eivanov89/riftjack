@@ -501,7 +501,7 @@ async function main() {
         },
       });
       (client as WorkerMatrixClient).inbox = (room, event) => bridge.handle(room, event);
-      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.persist', account.userId); shutdown(1); });
+      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
       journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
@@ -751,7 +751,7 @@ async function main() {
     };
     if (client instanceof MessageMatrixClient && bridge instanceof Bridge) {
       client.inbox = async (room, event) => { await inbox(room, event); };
-      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.persist', account.userId); shutdown(1); });
+      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
     } else if (account.kind !== 'grok') client.on('room.message', (room, event) => { void inbox(room, event).catch(report); });
     if (linkedAgent && client instanceof MessageMatrixClient) {
       const discovery = new PeerDiscovery(links, account.userId, {

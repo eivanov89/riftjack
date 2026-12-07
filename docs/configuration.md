@@ -189,6 +189,13 @@ Other HTTP clients and the global dispatcher are unchanged.
 In `1.1` mode, long-running `/sync` requests have a separate connection pool so
 they cannot exhaust the pool used for messages. Idle keep-alive is 10 seconds,
 capped at 30 seconds by the client; these are not deadlines for active requests.
-Existing request timeouts and cancellation still apply. The transport does not
-replay failed writes automatically. This is a proxy workaround, not a diagnosis
-of every timeout or of failures from the separate `gh` process.
+
+Ordinary Matrix SDK requests default to 15 seconds. A 30-second sync poll allows
+45 seconds for the response. The initial full sync retains its longer SDK timeout.
+After a connection reset or transport timeout, Riftjack retries a GET twice on
+fresh connections, waiting one second and then two seconds. A third consecutive
+failure produces a request diagnostic. If a room-state or history read interrupts
+inbox processing, the affected bot resumes from its last committed sync token.
+Other bots continue polling. A failed inbox or checkpoint write still stops the
+connector so its supervisor can recover the durable state. Riftjack does not
+automatically repeat a Matrix write after a lost response.
