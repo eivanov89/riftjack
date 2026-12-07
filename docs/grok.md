@@ -147,6 +147,8 @@ In the Grok DM, `!status` shows queued work, active leases and pending replies. 
 `!reset` also assigns a new conversation ID. Replies from cancelled leases are
 rejected. The remote worker must cooperate by observing lease renewal failures;
 Riftjack cannot kill a process on another computer or undo completed actions.
+If the Grok bot fails to start, Riftjack retries its Matrix connection after 30 seconds, even on a Grok-only instance. Once the bot is online, the worker can poll with its existing token and resume the saved queue.
+
 Use `!restart` in Bot Manager. Queued tasks, leases and accepted responses survive
 connector restarts. `TASK_TIMEOUT_SECONDS` applies to locally managed Codex and
 Claude tasks; worker tasks use leases and explicit cancellation instead.

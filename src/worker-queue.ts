@@ -28,8 +28,13 @@ export class WorkerQueue {
   constructor(file: string, private now = Date.now, readonly leaseMs = 300_000) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
-    chmodSync(file, 0o600);
-    this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)');
+    try {
+      chmodSync(file, 0o600);
+      this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL); CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status)');
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
   close() { this.db.close(); }
   private save(task: WorkerTask) {
