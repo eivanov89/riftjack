@@ -200,6 +200,21 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   }
   if (prompt.includes('[fail]')) { output({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-session-1' }); return; }
   if (prompt.includes('[no-result]')) return;
+  if (prompt.includes('[wait-for-delivery]')) {
+    const text = 'Checking the source.';
+    output({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+    const timer = setInterval(() => {
+      if (!fs.existsSync(path.join(__dirname, 'delivered'))) return;
+      clearInterval(timer);
+      finish(prompt.includes('[changed]') ? 'Checks passed.' : text);
+    }, 10);
+    return;
+  }
+  if (prompt.includes('[quiet]') || prompt.includes('[mention]')) {
+    const text = prompt.includes('[quiet]') ? 'NO_REPLY' : 'Hello\\n~~~matrix-mentions\\n{"to":["@peer:test"]}\\n~~~';
+    output({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+    finish(text); return;
+  }
   if (prompt.includes('[progress]')) {
     output({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Not user-facing' }, { type: 'text', text: 'Checking the files.' }, { type: 'tool_use', name: 'Read', input: {} }] } });
     output({ type: 'assistant', message: { content: [{ type: 'text', text: 'Running the checks.' }] } });
@@ -731,6 +746,46 @@ test('Claude sends progress around tool use without duplicating final text or ex
     { progress: async text => { updates.push(text); } });
   assert.deepEqual(updates, ['Checking the files.', 'Running the checks.']);
   assert.equal(typeof result === 'string' ? result : result.text, 'Claude answer');
+});
+
+for (const changed of [false, true]) {
+  test(`Matrix receives plain Claude text before the result (changed=${changed})`, async t => {
+    const f = setup(t);
+    const replies: string[] = [];
+    const bridge = new Bridge({
+      botId: '@claude:test', kind: 'claude', since: 0, timeoutMs: 5000, state: f.state,
+      isAuthorized: user => user === '@owner:test', isPrivateRoom: async () => true,
+      run: f.backend,
+      reply: async (_room, _event, text) => {
+        replies.push(text);
+        if (text === 'Checking the source.') writeFileSync(join(f.dir, 'delivered'), '');
+      },
+      report: error => assert.fail(String(error)),
+    });
+    await bridge.handle('!dm:test', { type: 'm.room.message', event_id: '$task', sender: '@owner:test',
+      origin_server_ts: 2000, content: { msgtype: 'm.text', body: '[wait-for-delivery]' + (changed ? '[changed]' : '') } });
+    assert.deepEqual(replies, changed ? ['Checking the source.', 'Checks passed.'] : ['Checking the source.']);
+  });
+}
+
+test('Claude leaves quiet replies, mentions and attachments for final routing', async t => {
+  const f = setup(t);
+  const updates: string[] = [];
+  const hooks = { streamAssistantText: true, progress: async (text: string) => { updates.push(text); } };
+  const run = (prompt: string) => f.backend('claude', prompt, 'routing', signal(), '@owner:test', [], undefined, undefined, hooks);
+  assert.equal(await run('[quiet]'), 'NO_REPLY');
+  assert.match(await run('[mention]') as string, /~~~matrix-mentions/);
+  const reply = await run('[attachment]') as BackendReply;
+  assert.equal(reply.text, 'Here is the file.');
+  assert.equal(reply.attachments.length, 1);
+  assert.deepEqual(updates, []);
+});
+
+test('Claude reports a failed Matrix send even when its result repeats the text', async t => {
+  const f = setup(t);
+  const failure = new Error('Matrix send failed');
+  await assert.rejects(f.backend('claude', 'hello', 'failure', signal(), '@owner:test', [], undefined, undefined,
+    { streamAssistantText: true, progress: async () => { throw failure; } }), error => error instanceof Error && error.cause === failure);
 });
 
 for (const fallback of [false, true]) {

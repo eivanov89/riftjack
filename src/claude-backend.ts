@@ -16,6 +16,7 @@ import { attachmentDelivery } from './attachment-delivery.js';
 import { startAttachmentMcp, ATTACHMENT_SERVER, ATTACHMENT_TOOL } from './attachment-mcp.js';
 import { startRoomMessageMcp, ROOM_MESSAGE_SERVER, ROOM_MESSAGE_TOOL } from './room-message-mcp.js';
 import { startFetchMcp, FETCH_SERVER, FETCH_TOOL } from './fetch-mcp.js';
+import { Marked } from 'marked';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -35,6 +36,15 @@ import { startPublishMcp, PUBLISH_SERVER, PUBLISH_TOOL, type PublishConnection }
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 // How long a finished turn waits for the echo of an update written just before its result.
 const UPDATE_GRACE_MS = 5000;
+
+// Keep final-only routing and attachments out of progress. Fenced examples
+// nested in a list, quote or longer code block remain ordinary message text.
+function canStreamText(text: string): boolean {
+  if (!text.trim() || text.trim() === 'NO_REPLY') return false;
+  if (!text.includes('matrix-mentions') && !text.includes('matrix-attachments')) return true;
+  return !new Marked().lexer(text).some(token => token.type === 'code' &&
+    ['matrix-mentions', 'matrix-attachments'].includes(token.lang?.trim() ?? ''));
+}
 
 // Answers of extra turns started by updates are parsed separately and appended;
 // their attachments are merged without duplicates, within the per-reply limit.
@@ -398,17 +408,17 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     let rejectedWindow: { resetsAt?: unknown; rateLimitType?: unknown } | undefined;
     let assistantText = '';
     let lastAssistantWasSynthetic = false;
+    const streamText = hooks?.streamAssistantText && !!hooks.progress;
+    let streamedText = '';
+    let receivedResult = false;
     let pendingProgress = '';
     let progress = Promise.resolve();
     const compactions = compactionNotices(hooks?.compaction);
     let compactId = 0, compacting = false;
-    const flushProgress = () => {
-      if (pendingProgress && hooks?.progress) {
-        const text = pendingProgress;
-        progress = progress.then(() => hooks.progress!(text));
-        void progress.catch(() => {});
-      }
-      pendingProgress = '';
+    const sendProgress = (text: string) => {
+      if (!text || !hooks?.progress) return;
+      progress = progress.then(() => hooks.progress!(text));
+      void progress.catch(() => {});
     };
     let sessionId: string | undefined;
     const interactive = !!interact && claudeApprovals(config);
@@ -508,7 +518,8 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'control_request') {
-        flushProgress();
+        sendProgress(pendingProgress);
+        pendingProgress = '';
         if (!interactive) throw new PublicError('Claude requested interactive permission. Configure its permissions on the host; the connector does not bypass approval checks.');
         const requestId = message.request_id;
         if (typeof requestId !== 'string' || !requestId || pending.has(requestId)) throw new PublicError('Claude Code sent an invalid permission request.');
@@ -554,19 +565,31 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
           checkpointSender?.flush();
         }
         lastAssistantWasSynthetic = false;
-        flushProgress();
+        sendProgress(pendingProgress);
+        pendingProgress = '';
         assistantText = message.message.content.filter((block: any) => block.type === 'text' && typeof block.text === 'string').map((block: any) => block.text).join('\n');
-        pendingProgress = assistantText;
-        if (message.message.content.some((block: any) => block.type === 'tool_use')) flushProgress();
+        // Routing and attachment directives belong to the final reply handler.
+        if (streamText) {
+          if (canStreamText(assistantText)) {
+            streamedText = assistantText;
+            sendProgress(assistantText);
+          }
+        } else if (message.message.content.some((block: any) => block.type === 'tool_use')) {
+          sendProgress(assistantText);
+        } else {
+          pendingProgress = assistantText;
+        }
       }
       if (message.type === 'result') {
         if (lastAssistantWasSynthetic) throw new PublicError('Claude Code ended with a service message instead of a model response.');
         if (message.is_error || message.subtype !== 'success') throw new PublicError('Claude could not complete the task.');
         if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
         checkpoint?.claudeCapacity(message.modelUsage);
-        results.push(typeof message.result === 'string' ? message.result : assistantText);
-        // This turn's answer is retained for final delivery. A later assistant
-        // event in the same process must not flush it again as progress.
+        const finalText = typeof message.result === 'string' ? message.result : assistantText;
+        receivedResult = true;
+        if (!streamedText || finalText !== streamedText) results.push(finalText);
+        streamedText = '';
+        assistantText = '';
         pendingProgress = '';
         accepting = false;
         // An update written just before the result may still start one more
@@ -584,9 +607,11 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
       await checkpointSender?.settled();
     }
     signal.throwIfAborted();
-    if (!results.length || !sessionId) throw new PublicError('Claude exited without a complete result and session ID. Please retry after checking its installed version.');
+    if (!receivedResult || !sessionId) throw new PublicError('Claude exited without a complete result and session ID. Please retry after checking its installed version.');
     // A confirmed update that started one more turn adds that turn's answer.
     stage('output preparation');
+    // Every queued send has succeeded before a result can be marked delivered.
+    if (!results.length) return { text: '', attachments: [], textDelivered: true } satisfies BackendReply;
     const reply = combineReplies(results.map(text => parseMediaReply(text, outbox)));
     return delivery ? delivery.final(reply) : reply;
   };

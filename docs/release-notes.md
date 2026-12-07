@@ -5,6 +5,11 @@ the running Git revision, so a later release cannot change an older notice.
 The revision comparison in an update notice shows the exact committed changes
 between the previous successful startup and the current one, including rollbacks.
 
+## Claude messages during a turn
+
+Claude’s ordinary text appears in Matrix as soon as the CLI emits it. If the
+final answer repeats the last delivered text, the chat shows it once.
+
 ## Unfinished human messages
 
 - After restart, bots list previously attempted messages in the original chat or
