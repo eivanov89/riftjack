@@ -118,8 +118,12 @@ without Git metadata still serve their bundled notes with a null revision.
 
 The notice also identifies the code revision captured from the source checkout
 at process startup. `data/startup-version.json` records the last successful
-connector startup. When the revision differs, the notice includes both revisions,
-a comparison link and [release notes](release-notes.md) pinned to the new revision.
+connector startup. When the revision differs, the notice includes both revisions
+and links to the [release notes](release-notes.md). A revision link is pinned when
+the commit is present in the locally tracked main branch of the official origin.
+Otherwise the link is labelled as the public project's notes. Ask a bot for its
+startup snapshot to read the exact installed notes, including local edits. A
+comparison link appears when both commits are known to be on the official main.
 The first tracked startup reports an unknown baseline and links the current notes;
 it does not claim an update occurred. Local edits are labelled, since revision
 links describe committed code only. Missing Git metadata does not block startup

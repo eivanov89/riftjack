@@ -1,9 +1,8 @@
 # Release notes
 
-These notes describe user-visible changes. Startup notices link to this file at
-the running Git revision, so a later release cannot change an older notice.
-The revision comparison in an update notice shows the exact committed changes
-between the previous successful startup and the current one, including rollbacks.
+These notes describe user-visible changes. Restart notices link to the running revision's notes
+when that revision is known to be on the public main branch. Other builds link
+to the public project's notes and explain how to read the installed copy.
 
 ## Retry offline bots
 
