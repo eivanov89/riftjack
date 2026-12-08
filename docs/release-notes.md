@@ -1,9 +1,33 @@
 # Release notes
 
-These notes describe user-visible changes. Startup notices link to this file at
-the running Git revision, so a later release cannot change an older notice.
-The revision comparison in an update notice shows the exact committed changes
-between the previous successful startup and the current one, including rollbacks.
+These notes describe user-visible changes. Restart notices link to the running revision's notes
+when that revision is known to be on the public main branch. Other builds link
+to the public project's notes and explain how to read the installed copy.
+
+## Connector error reports
+
+Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
+owner receives a summary with the affected operations, failed request count,
+and time when sync resumed after the failures. When several bots
+lost sync, the summary waits for each to sync again. An incident still open
+after five minutes can also send an ongoing notice. Individual errors stay in
+the host journal.
+
+When GitHub explicitly denies a push and identifies the account and repository,
+the publication result includes both names.
+
+## Retry offline bots
+
+If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.
+
+## Restart while bots are busy
+
+The initial owner can send `!restart force` from Matrix to interrupt active turns and restart the connector. Use `!recover` in the original conversation to inspect unfinished human messages after startup.
+
+## Claude messages during a turn
+
+Claude’s ordinary text appears in Matrix as soon as the CLI emits it. If the
+final answer repeats the last delivered text, the chat shows it once.
 
 ## Unfinished human messages
 

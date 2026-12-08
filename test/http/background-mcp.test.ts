@@ -1,3 +1,4 @@
+import { claudeHelp } from '../fixtures/claude-help.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
@@ -121,7 +122,7 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind} registers through
   writeFileSync(cli, `#!/usr/bin/env node
 const args=process.argv.slice(2);
 const send=v=>console.log(JSON.stringify(v));
-if (args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume'); process.exit(); }
+if (args.includes('--help')) { console.log(${JSON.stringify(claudeHelp)}); process.exit(); }
 if (args[0]==='auth') { send({loggedIn:true,authMethod:'claude.ai'}); process.exit(); }
 let connection, resumed=false;
 async function work(prompt) {

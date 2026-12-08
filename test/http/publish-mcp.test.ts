@@ -1,3 +1,4 @@
+import { claudeHelp } from '../fixtures/claude-help.js';
 import { PublicationJobs } from '../../src/publication-jobs.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -124,7 +125,7 @@ async function invoke() {
   const result = await request('tools/call', 3, { name: 'prepare_publish', arguments: { repository: 'repo', remote: 'origin', branch: 'main' } });
   return result.content[0].text;
 }
-if (args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume --mcp-config'); process.exit(); }
+if (args.includes('--help')) { console.log(${JSON.stringify(claudeHelp + ' --mcp-config')}); process.exit(); }
 if (args[0] === 'auth') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(); }
 if (args.includes('--print')) {
   connection = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.riftjack_publish;

@@ -9,20 +9,20 @@ export type RunRequest = { action: 'run'; id: string; argv: string[]; cwd: strin
 export type Request = RunRequest | { action: 'status' | 'cancel' | 'log'; id: string };
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 export const validId = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(v);
-const argv = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.length <= 128 &&
+export const validExecutorArgv = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.length <= 128 &&
   v.every(x => typeof x === 'string' && x.length <= 8192 && !x.includes('\0')) && isAbsolute(v[0]);
 export function executorPolicy(value: unknown): ExecutorPolicy {
   if (!record(value) || Object.keys(value).some(k => !['workspace', 'mode', 'senders', 'rooms', 'sudoActions'].includes(k)) ||
     typeof value.workspace !== 'string' || !isAbsolute(value.workspace) || !['limited', 'full'].includes(String(value.mode)) ||
     !Array.isArray(value.senders) || !value.senders.length || !value.senders.every(x => typeof x === 'string' && /^@[^\s:]+:\S+$/.test(x)) ||
     !Array.isArray(value.rooms) || !value.rooms.length || !value.rooms.every(x => typeof x === 'string' && /^![^\s:]+:\S+$/.test(x)) ||
-    (value.sudoActions !== undefined && (!record(value.sudoActions) || !Object.entries(value.sudoActions).every(([k, v]) => validId(k) && argv(v))))) {
+    (value.sudoActions !== undefined && (!record(value.sudoActions) || !Object.entries(value.sudoActions).every(([k, v]) => validId(k) && validExecutorArgv(v))))) {
     throw new Error('Invalid executor policy: supply workspace, mode, senders, rooms and optional fixed sudoActions.');
   }
   return { workspace: realpathSync(value.workspace), mode: value.mode as ExecutorPolicy['mode'],
     senders: value.senders as string[], rooms: value.rooms as string[], sudoActions: value.sudoActions as Record<string, string[]> ?? {} };
 }
-export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy): Request | undefined {
+export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy, accepted?: RunRequest): Request | undefined {
   const prefix = `!exec ${bot} `;
   if (!body.startsWith(prefix)) return;
   if (body.length > 16_000) throw new Error('Executor request exceeds 16000 characters.');
@@ -39,7 +39,10 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
   const timeoutSeconds = v.timeoutSeconds ?? 3600;
   if (!Number.isInteger(timeoutSeconds) || (timeoutSeconds as number) < 1 || (timeoutSeconds as number) > 86400) throw new Error('timeoutSeconds must be 1–86400.');
   if (v.cwd !== undefined && typeof v.cwd !== 'string') throw new Error('cwd must be a workspace directory.');
-  const cwd = realpathSync(resolve(policy.workspace, v.cwd as string ?? '.'));
+  const path = resolve(policy.workspace, v.cwd as string ?? '.');
+  // Older receipts kept only the canonical cwd. An exact match can compare
+  // the saved run even after that directory disappears. New runs always resolve it.
+  const cwd = accepted?.id === v.id && accepted.cwd === path ? accepted.cwd : realpathSync(path);
   const rel = relative(policy.workspace, cwd);
   if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new Error('cwd must be inside the workspace.');
   let command: string[];
@@ -47,7 +50,7 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
     if (typeof v.sudoAction !== 'string' || !Object.hasOwn(policy.sudoActions, v.sudoAction) || v.argv !== undefined || v.sudo !== undefined) throw new Error('Use an owner-configured sudoAction without argv or sudo.');
     command = ['/usr/bin/sudo', '-n', '--', ...policy.sudoActions[v.sudoAction]];
   } else {
-    if (!argv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new Error('argv must start with an absolute executable path.');
+    if (!validExecutorArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new Error('argv must start with an absolute executable path.');
     if (v.sudo && policy.mode !== 'full') throw new Error('Arbitrary sudo is disabled by the owner.');
     command = v.sudo ? ['/usr/bin/sudo', '-n', '--', ...v.argv] : v.argv;
   }
@@ -59,4 +62,21 @@ export function executorRoomAllowed(state: any[], bot: string, sender: string, p
   return policy.senders.includes(sender) && get('m.room.encryption')?.algorithm === 'm.megolm.v1.aes-sha2' &&
     get('m.room.join_rules')?.join_rule === 'invite' && get('m.room.history_visibility')?.history_visibility === 'joined' &&
     [bot, sender].every(id => state.some(e => e.type === 'm.room.member' && e.state_key === id && e.content?.membership === 'join'));
+}
+
+export type ExecutorOperation = { jobId: string; token: string; action: Request['action'] };
+export type ExecutorObservation = ExecutorOperation & { request: string; originalRequest?: string; sequence: number; state: string; code?: number | null; signal?: string | null; tail?: string; detail?: string };
+export function executorOperation(v: unknown): v is ExecutorOperation {
+  return record(v) && validId(v.jobId) && validId(v.token) && typeof v.action === 'string' && ['run', 'status', 'log', 'cancel'].includes(v.action);
+}
+export const executorTerminal = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit', 'rejected']);
+
+export function executorObservation(v: unknown): v is ExecutorObservation {
+  if (!record(v)) return false;
+  return typeof v.request === 'string' && v.request.length > 0 &&
+    (v.originalRequest === undefined || (v.action === 'run' && typeof v.originalRequest === 'string' && v.originalRequest.length > 0)) &&
+    typeof v.sequence === 'number' && Number.isSafeInteger(v.sequence) && v.sequence > 0 &&
+    typeof v.state === 'string' && (executorTerminal.has(v.state) || ['queued', 'starting', 'running', 'uncertain'].includes(v.state)) &&
+    (v.tail === undefined || typeof v.tail === 'string') && (v.detail === undefined || typeof v.detail === 'string') &&
+    (v.code == null || Number.isSafeInteger(v.code)) && (v.signal == null || typeof v.signal === 'string') && executorOperation(v);
 }

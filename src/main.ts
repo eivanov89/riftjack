@@ -1,3 +1,5 @@
+import { ExecutorJobs } from './executor-jobs.js';
+import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, transportConfiguration } from './diagnostics.js';
 import { linkedToolConversation } from './tool-conversation.js';
@@ -65,7 +67,7 @@ import { formatClaudeUsage } from './claude-usage.js';
 import { codexUsage } from './codex-usage.js';
 import { SshTunnel } from './ssh-tunnel.js';
 import { ensureDeviceIdentity } from './device-identity.js';
-import { configForWorkspace, creationWorkspace } from './workspace.js';
+import { configForWorkspace, creationWorkspace, resolveWorkspace } from './workspace.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { resolveProfileTarget, parseProfileRequest, updateBotProfile } from './bot-profile.js';
 import type { SupervisorMessage } from './supervisor.js';
@@ -90,9 +92,24 @@ async function main() {
     return;
   }
   let config: Config;
+  let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
+    const accountFile = join(config.dataDir, 'accounts.json');
+    if (config.executorClientsFile && existsSync(accountFile)) {
+      for (const account of new Accounts(accountFile).list()) {
+        if (!account.workspace) continue;
+        let workspace: string;
+        try { workspace = resolveWorkspace(account.workspace, config.workspace); }
+        catch (error) {
+          if (!(error instanceof PublicError)) throw error;
+          continue; // An unavailable workspace is reported when this account starts.
+        }
+        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+      }
+    }
+    executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
@@ -162,6 +179,7 @@ async function main() {
   const state = new State(join(config.dataDir, 'sessions.json'));
   const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
+  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
@@ -188,9 +206,15 @@ async function main() {
   let stopping = false;
   let creating = false;
   let starting = true;
+  let markFirstOnline!: () => void;
+  const firstOnline = new Promise<void>(resolve => { markFirstOnline = resolve; });
+  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  type StartupResources = { client?: MatrixClient; bridge?: Bridge | WorkerBridge; queue?: WorkerQueue };
+  const startingAccounts = new Map<string, StartupResources>();
   const diagnosticDelivery = new DiagnosticDelivery();
   if (config.ownerDiagnosticSummaries) {
-    configureOwnerDiagnostics((error, context) => diagnosticDelivery.record(error, context));
+    configureOwnerDiagnostics((error, context) => diagnosticDelivery.record(error, context),
+      (error, context) => diagnosticDelivery.observeDeliveryRequest(error, context));
   }
   const diagnosticTimer = setInterval(() => {
     if (stopping || starting) return;
@@ -211,9 +235,11 @@ async function main() {
     });
   }, 5000);
   diagnosticTimer.unref();
-  const shutdown = (code: number) => {
+  const shutdown = (code: number, interruptTurns = false) => {
     if (stopping) return;
     stopping = true;
+    for (const timer of retryTimers) clearTimeout(timer);
+    retryTimers.clear();
     clearInterval(restartNoticeTimer);
     clearInterval(diagnosticTimer);
     configureOwnerDiagnostics(undefined);
@@ -228,27 +254,71 @@ async function main() {
         catch { /* A logging failure must not interrupt the remaining cleanup. */ }
       }
     };
-    const cleanup = [...clients].flatMap(([bot, { client, bridge }]) => [
-      stop(`bridge for ${bot}`, () => bridge.stop()), stop(`client for ${bot}`, () => client.stop()),
+    // Active coding backends escalate termination after two seconds. Keep the
+    // process alive long enough for those timers when interrupting a turn.
+    const shutdownGraceMs = interruptTurns ? 3000 : 1500;
+    const cleanup = [...clients, ...startingAccounts].flatMap(([bot, { client, bridge }]) => [
+      stop(`bridge for ${bot}`, () => bridge?.stop()), stop(`client for ${bot}`, () => client?.stop()),
     ]);
     void Promise.all([...cleanup, stop('SSH tunnel', () => tunnel?.stop()),
       stop('Matrix transport', () => transport.destroy()), stop('worker', () => workerServer.stop()),
-      new Promise(resolve => setTimeout(resolve, 1500))])
+      new Promise(resolve => setTimeout(resolve, shutdownGraceMs))])
       .then(() => process.exit(failed ? 1 : code));
   };
   const restart = new RestartController({
     supported: process.env.MATRIX_CONNECTOR_SUPERVISED === '1',
     supervisorSupported: process.env.MATRIX_CONNECTOR_SUPERVISOR_RESTART === '1',
-    busy: () => starting || creating || stopping || notifyingRestart || [...clients.values()].some(({ bridge }) => bridge.busy),
+    transitioning: () => starting || startingAccounts.size > 0 || creating || stopping || notifyingRestart,
+    busy: () => [...clients.values()].some(({ bridge }) => bridge.busy),
     shutdown, notice: restartNotice,
   });
   stopConnector = shutdown;
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown(0));
   tunnel?.start();
 
+  function retryStart(userId: string) {
+    if (stopping) return;
+    // Keep this timer referenced even when every bot is offline.
+    const timer = setTimeout(async () => {
+      retryTimers.delete(timer);
+      if (stopping) return;
+      if (restart.pending) { retryStart(userId); return; }
+      const account = accounts.list().find(item => item.userId === userId);
+      if (!account) return;
+      await startAccount(account);
+    }, 30_000);
+    retryTimers.add(timer);
+  }
+
   async function startAccount(account: Account) {
-    if (clients.has(account.userId)) return;
-    if (stopping) throw new PublicError('Connector is shutting down. Restart it to bring the new bot online.');
+    if (clients.has(account.userId) || startingAccounts.has(account.userId)) return;
+    if (stopping) return { error: new PublicError('Connector is shutting down.') };
+    const resources: StartupResources = {};
+    startingAccounts.set(account.userId, resources);
+    try {
+      await diagnosticOperation({ operation: 'bot.start', bot: account.userId }, () => connectAccount(account, resources));
+      markFirstOnline();
+    } catch (error) {
+      clients.delete(account.userId); discoveries.delete(account.userId);
+      githubPumps.delete(account.userId); backgroundPumps.delete(account.userId); backlogPumps.delete(account.userId);
+      workers.delete(account.userId); workerServer.remove(account.userId);
+      const cleanup = (component: string, stop: () => void) => {
+        try { stop(); }
+        catch (cause) {
+          try { diagnostics(new PublicError(`Could not stop ${component} after startup failure for ${account.userId}.`, { cause })); }
+          catch { /* Preserve the original startup error even if logging fails. */ }
+        }
+      };
+      cleanup('bridge', () => resources.bridge?.stop());
+      cleanup('client', () => resources.client?.stop());
+      cleanup('worker queue', () => resources.queue?.close());
+      retryStart(account.userId);
+      diagnostics(error, 'bot.start', account.userId);
+      return { error };
+    } finally { startingAccounts.delete(account.userId); }
+  }
+
+  async function connectAccount(account: Account, resources: StartupResources) {
     // Startup phase durations, logged once the bot is online.
     const startedAt = performance.now(), phases: Record<string, number> = {};
     let phaseStart = startedAt;
@@ -275,7 +345,9 @@ async function main() {
     const recoverMessages = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi';
     const client = recoverMessages || account.kind === 'grok' ? new MessageMatrixClient(config.homeserver, account.accessToken, storage, crypto)
       : new RateLimitedMatrixClient(config.homeserver, account.accessToken, storage, crypto);
+    resources.client = client;
     client.diagnosticBot = account.userId;
+    client.syncSucceeded = () => diagnosticDelivery.syncSucceeded(account.userId);
     client.diagnosticReport = reportDiagnostic;
     const report = (error: unknown) => diagnostics(error, 'bot.operation', account.userId);
     const media = new MatrixMedia(client, { workspace: botConfig.workspace, homeserver: config.homeserver,
@@ -302,9 +374,23 @@ async function main() {
     const since = recoverMessages || account.kind === 'grok' ? state.messageSince(account.userId, Date.now()) : Date.now();
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
-    const privateRoom = async (room: string, sender: string) => linkedAgent
+    const policy = executorPolicies.get(account.userId);
+    const executorFile = join(dir, 'executor-jobs.json');
+    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
+      ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
+        authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
+        stopping: () => stopping || restart.pending,
+        dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
+        roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
+        encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
+        send: async (room, txn, ciphertext) => (await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
+          + '/send/m.room.encrypted/' + encodeURIComponent(txn), null, ciphertext)).event_id,
+        notify: (id, target, text) => background.notify(id, target, text, { group: id, progress: false }),
+      }) : undefined;
+    const executionRoom = (room: string) => executionRooms.has(room) || !!executor?.executionRoom(room);
+    const privateRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
-      : isPrivateRoom(client, room, account.userId, sender, authorized);
+      : isPrivateRoom(client, room, account.userId, sender, authorized));
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -368,9 +454,11 @@ async function main() {
         return permitted && !stopping && !restart.pending && idle();
       });
     let bridge: Bridge | WorkerBridge;
+    let worker: { token: string; service: WorkerService } | undefined;
     if (account.kind === 'grok') {
       const workerDir = join(dir, 'worker');
       const queue = new WorkerQueue(join(workerDir, 'queue.sqlite'));
+      resources.queue = queue;
       const tokenFile = join(workerDir, 'token');
       if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
       const token = readFileSync(tokenFile, 'utf8').trim();
@@ -439,7 +527,7 @@ async function main() {
           () => !queue.list().some(task => ['queued', 'leased', 'replied'].includes(task.status))),
         report,
       });
-      workers.set(account.userId, service); workerServer.add(account.userId, token, service);
+      worker = { token, service };
       bridge = new WorkerBridge({ botId: account.userId, authorized, privateRoom, queue, service, state, reactionTarget, links: workerLinks, since,
         reply: async (room, event, text) => {
           if (!(await privateRoom(room, event.sender!))) throw new PublicError('Worker control reply withheld.');
@@ -447,12 +535,12 @@ async function main() {
         },
       });
       (client as WorkerMatrixClient).inbox = (room, event) => bridge.handle(room, event);
-      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.persist', account.userId); shutdown(1); });
+      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
-      journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
+      executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
-      owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, scope) => restart.request(reply, target, scope),
+      owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
       ownerDiagnostic: async (error, { room, sender, summary }) => {
         const target = linkedAgent?.home ?? room;
@@ -545,6 +633,7 @@ async function main() {
       async run(mode, prompt, key, signal, sender, attachments, interact, publish, hooks) {
         // Coding bots never interpret account-management commands.
         if (account.kind !== 'manager' || mode !== 'manager') return backend(mode, prompt, key, signal, sender, attachments, interact, publish, hooks);
+        if (stopping || restart.pending) throw new PublicError('The connector is restarting or stopping. Retry the manager command after startup.');
         const profileRequest = parseProfileRequest(prompt);
         if (profileRequest) return updateBotProfile(profileRequest, {
           accounts, owner: access.owner, sender, signal, attachments: attachments ?? [], maxBytes: config.maxMediaBytes,
@@ -605,9 +694,9 @@ async function main() {
           if (workspace !== undefined) created.workspace = workspace;
           created.inviteUserId = sender;
           accounts.add(created);
-          try { await startAccount(created); } catch (error) {
-            diagnostics(error, 'bot.create', account.userId);
-            return '**Bot created, but startup failed:** ' + inlineCode(created.userId) + '\nCredentials saved. ' + markdownText(errorMessage(error, 'Bot startup failed')) + '\nCheck the server connection and restart the connector.';
+          const failure = await startAccount(created);
+          if (failure) {
+            return '**Bot created, but startup failed:** ' + inlineCode(created.userId) + '\nCredentials saved. ' + markdownText(errorMessage(failure.error, 'Bot startup failed')) + '\nStartup will be retried automatically in 30 seconds.';
           }
           return '**Bot created:** ' + markdownText(created.name) + '\n\n' + managerBotList([created], requestedConfig.workspace) + '\n\nAccept the encrypted DM invitation and send a task.';
         } finally { creating = false; }
@@ -659,8 +748,10 @@ async function main() {
         }
       },
     });
+    resources.bridge = bridge;
     let incoming = Promise.resolve();
     const routeIncoming = async (room: string, event: MatrixEvent): Promise<boolean> => {
+      if (executionRoom(room)) return false;
       const shared = links.room(account.userId, room);
       if (shared) {
         if (!Number.isFinite(event.origin_server_ts) || event.origin_server_ts! < since || !(await privateRoom(room, shared.owner))) return false;
@@ -692,6 +783,7 @@ async function main() {
       void diagnosticOperation({ operation: 'message.handle', bot: account.userId }, () => bridge.handle(room, event)).catch(report);
     };
     const inbox = (room: string, event: MatrixEvent) => {
+      if (executionRoom(room)) return Promise.resolve();
       // Capture before the first await, including before room routing checks.
       if (bridge instanceof Bridge) bridge.capture(room, event);
       incoming = incoming.catch(() => {}).then(() => diagnosticOperation({ operation: 'message.admit', bot: account.userId }, () => prepareIncoming(room, event)));
@@ -699,8 +791,9 @@ async function main() {
     };
     if (client instanceof MessageMatrixClient && bridge instanceof Bridge) {
       client.inbox = async (room, event) => { await inbox(room, event); };
-      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.persist', account.userId); shutdown(1); });
+      client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
     } else if (account.kind !== 'grok') client.on('room.message', (room, event) => { void inbox(room, event).catch(report); });
+    if (executor && client instanceof MessageMatrixClient) client.protocol = (room, event) => executor.receive(room, event);
     if (linkedAgent && client instanceof MessageMatrixClient) {
       const discovery = new PeerDiscovery(links, account.userId, {
         allowed: privateRoom, stopping: () => stopping || restart.pending || !clients.has(account.userId),
@@ -718,7 +811,6 @@ async function main() {
     });
     client.on('room.failed_decryption', () => console.warn(account.name + ': message could not be decrypted. Check device trust and key sharing in Element.'));
     let online = false;
-    clients.set(account.userId, { client, bridge, privateRoom, ownerDiagnostics });
     if (linkedAgent) backlogPumps.set(account.userId, new SharedBacklog(links, account.userId, {
       idle: () => online && !starting && !stopping && !restart.pending && clients.has(account.userId) &&
         !bridge.busy && !bridge.pendingTurns && state.quotaRetryReady(account.userId),
@@ -738,13 +830,14 @@ async function main() {
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         void diagnosticOperation({ operation: 'message.drain', bot: account.userId }, () => codingBridge.drainQueued()).catch(report);
+        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, () => executor.pump()).catch(report);
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);
         await background.pump({
           quotaRetryReady: () => state.quotaRetryReady(account.userId),
           quotaExhausted: () => state.quotaExhausted(account.userId),
-          valid: target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
+          valid: target => (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
           deliver: (target, event, admitted, ready, completed) => codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed),
           // A room timer is the bot's own message: no turn, mentions or human origin.
           post: async (target, text, admitted, ready) => {
@@ -763,77 +856,67 @@ async function main() {
         await codingBridge.resumeRestart();
       });
     }
-    try {
-      if (!account.roomId) {
-        const recipient = account.inviteUserId || config.owner;
-        if (!authorized(recipient)) throw new PublicError('The account that requested this bot no longer has access.');
-        const roomId = await client.createRoom({
-          is_direct: true, visibility: 'private', preset: 'private_chat', invite: [recipient],
-          initial_state: [
-            { type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } },
-            { type: 'm.room.history_visibility', state_key: '', content: { history_visibility: 'joined' } },
-          ],
-          power_level_content_override: { users: { [account.userId]: 100, [recipient]: 50 }, invite: 100 },
-        });
-        accounts.setRoom(account.userId, roomId);
-      }
-      phase('setup');
-      await client.crypto.prepare();
-      phase('cryptoPrepare');
-      try {
-        await ensureDeviceIdentity(client, account.userId, join(dir, 'device-recovery.json'));
-        console.log(account.name + ': device cross-signing verified.');
-      } catch (error) {
-        console.warn(account.name + ': device verification incomplete; encrypted messaging remains available.');
-        diagnostics(error, 'crypto.verify', account.userId);
-      }
-      phase('deviceIdentity');
-      // Reserve the bridge before sync admits new input. Recovery runs without
-      // blocking Matrix controls or startup of the other accounts.
-      if (recoverMessages || bridge instanceof WorkerBridge) {
-        const home = linkedAgent?.home ?? account.roomId;
-        const sender = linkedAgent?.owner ?? account.inviteUserId ?? config.owner;
-        if (home) {
-          const key = sessionKey(home, { sender, content: linkedAgent?.thread
-            ? { 'm.relates_to': { rel_type: 'm.thread', event_id: linkedAgent.thread } } : undefined });
-          const session = state.session(key)[account.kind as 'codex' | 'claude' | 'pi' | 'grok'];
-          if (session && (!linkedAgent || session === linkedAgent.session)) {
-            await bridge.scheduleRestart(startupId, home, sender, session, linkedAgent?.thread, startupVersion.notice(bridge instanceof WorkerBridge));
-          }
-        }
-        void diagnosticOperation({ operation: 'message.recover', bot: account.userId }, () => bridge instanceof Bridge ? bridge.recoverMessages(routeIncoming) : Promise.resolve()).catch(report);
-      }
-      await client.start();
-      // start() launches the sync loop without waiting for the first /sync response.
-      phase('clientStart');
-      online = true;
-      void diagnosticOperation({ operation: 'discovery.pump', bot: account.userId }, async () => { await discoveries.get(account.userId)?.pump(); }).catch(report);
-      console.log(account.name + ' (' + account.kind + ') online: ' + account.userId);
-      console.log(JSON.stringify({ time: new Date().toISOString(), event: 'bot-startup', bot: account.userId,
-        totalMs: Math.round(performance.now() - startedAt), phases }));
-    } catch (error) {
-      const worker = workers.get(account.userId);
-      clients.delete(account.userId); discoveries.delete(account.userId);
-      githubPumps.delete(account.userId); backgroundPumps.delete(account.userId); backlogPumps.delete(account.userId);
-      workers.delete(account.userId); workerServer.remove(account.userId);
-      const cleanup = (component: string, stop: () => void) => {
-        try { stop(); }
-        catch (cause) {
-          try { diagnostics(new PublicError(`Could not stop ${component} after startup failure for ${account.userId}.`, { cause })); }
-          catch { /* Preserve the original startup error even if logging fails. */ }
-        }
-      };
-      cleanup('bridge', () => bridge.stop());
-      cleanup('client', () => client.stop());
-      cleanup('worker', () => worker?.stop());
-      throw error;
+    if (!account.roomId) {
+      const recipient = account.inviteUserId || config.owner;
+      if (!authorized(recipient)) throw new PublicError('The account that requested this bot no longer has access.');
+      const roomId = await client.createRoom({
+        is_direct: true, visibility: 'private', preset: 'private_chat', invite: [recipient],
+        initial_state: [
+          { type: 'm.room.encryption', state_key: '', content: { algorithm: 'm.megolm.v1.aes-sha2' } },
+          { type: 'm.room.history_visibility', state_key: '', content: { history_visibility: 'joined' } },
+        ],
+        power_level_content_override: { users: { [account.userId]: 100, [recipient]: 50 }, invite: 100 },
+      });
+      accounts.setRoom(account.userId, roomId);
+      account.roomId = roomId;
     }
+    phase('setup');
+    await client.crypto.prepare();
+    phase('cryptoPrepare');
+    try {
+      await ensureDeviceIdentity(client, account.userId, join(dir, 'device-recovery.json'));
+      console.log(account.name + ': device cross-signing verified.');
+    } catch (error) {
+      console.warn(account.name + ': device verification incomplete; encrypted messaging remains available.');
+      diagnostics(error, 'crypto.verify', account.userId);
+    }
+    phase('deviceIdentity');
+    // Reserve the bridge before sync admits new input. Recovery runs without
+    // blocking Matrix controls or startup of the other accounts.
+    if (recoverMessages || bridge instanceof WorkerBridge) {
+      const home = linkedAgent?.home ?? account.roomId;
+      const sender = linkedAgent?.owner ?? account.inviteUserId ?? config.owner;
+      if (home) {
+        const key = sessionKey(home, { sender, content: linkedAgent?.thread
+          ? { 'm.relates_to': { rel_type: 'm.thread', event_id: linkedAgent.thread } } : undefined });
+        const session = state.session(key)[account.kind as 'codex' | 'claude' | 'pi' | 'grok'];
+        if (session && (!linkedAgent || session === linkedAgent.session)) {
+          await bridge.scheduleRestart(startupId, home, sender, session, linkedAgent?.thread, startupVersion.notice(bridge instanceof WorkerBridge));
+        }
+      }
+      void diagnosticOperation({ operation: 'message.recover', bot: account.userId }, () => bridge instanceof Bridge ? bridge.recoverMessages(routeIncoming) : Promise.resolve()).catch(report);
+    }
+    await client.start();
+    // start() launches the sync loop without waiting for the first /sync response.
+    phase('clientStart');
+    if (stopping) throw new PublicError('Connector is shutting down.');
+    online = true;
+    clients.set(account.userId, { client, bridge, privateRoom, ownerDiagnostics });
+    if (worker) {
+      workers.set(account.userId, worker.service);
+      workerServer.add(account.userId, worker.token, worker.service);
+    }
+    void diagnosticOperation({ operation: 'discovery.pump', bot: account.userId }, async () => { await discoveries.get(account.userId)?.pump(); }).catch(report);
+    console.log(account.name + ' (' + account.kind + ') online: ' + account.userId);
+    console.log(JSON.stringify({ time: new Date().toISOString(), event: 'bot-startup', bot: account.userId,
+      totalMs: Math.round(performance.now() - startedAt), phases }));
   }
   for (const account of accounts.list()) {
-    try { await diagnosticOperation({ operation: 'bot.start', bot: account.userId }, () => startAccount(account)); } catch (error) { diagnostics(error, 'bot.start', account.userId); }
+    await startAccount(account);
   }
+  await firstOnline;
+  if (stopping) return;
   starting = false;
-  if (!clients.size) throw new PublicError('No bots could start. Check credentials, encryption support, and homeserver connectivity.');
   if (config.workerPort) await workerServer.start(config.workerPort);
   try { startupVersion.ready(); } catch (error) { diagnostics(error, 'startup.version.save'); }
   // Time since process start, including module loading.
@@ -865,7 +948,7 @@ async function main() {
           return manager && { botId: manager.userId, roomId: manager.roomId!, sender: access.owner };
         },
         body: `Connector restarted. This bot is online and ready. Bots online: ${clients.size}/${accounts.list().length}.` +
-          (clients.size < accounts.list().length ? ' Some bots failed to start; check the connector log.' : '') + '\n' + startupVersion.summary,
+          (clients.size < accounts.list().length ? ' Offline bots retry startup automatically; check the connector log.' : '') + '\n' + startupVersion.summary,
         client: botId => {
           const started = clients.get(botId);
           if (!started) return;

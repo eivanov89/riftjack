@@ -99,6 +99,8 @@ These are host settings, not per-bot model commands.
 | `CODEX_APPROVALS_REVIEWER` | `user` (Matrix review), `auto_review` (Codex automatic review / “Approve for me”) | `user` |
 | `CLAUDE_PERMISSION_MODE` | `acceptEdits` (default edits + Matrix permissions), `auto` (Claude classifier) | `acceptEdits` |
 | `CLAUDE_APPROVAL_POLICY` | `on-request` (Matrix permissions in writable mode), `never` (deny requests beyond existing sandbox/edit permissions) | `on-request` |
+| `CLAUDE_DELEGATION_ENABLED` | `true` enables the native Agent tool for writable Claude bots, including host, plugin and workspace agent definitions. | `false` |
+| `CLAUDE_SKILLS_ENABLED` | `true` enables installed Claude Code skills and custom slash commands for writable bots, including those from the workspace. Read-only bots always have skills disabled. | `false` |
 | `PI_APPROVAL_POLICY` | `on-request` (Matrix confirmation for shell/file writes), `never` (disable those tools) | `on-request` |
 | `CODEX_NETWORK_ALLOW` | Up to 32 exact public DNS hostnames, separated by whitespace; no URLs, IPs, wildcards or ports; normalized to lowercase | Sandbox command network disabled |
 
@@ -167,6 +169,7 @@ a verified host key. Tunnel sub-options are unused when target is blank.
 | `FETCH_AUTH` | Whitespace-separated `prefix\|token-file` entries; prefix must be inside an allowed prefix and cannot use a wildcard; file contains a nonempty bearer token without whitespace | No attached bearer tokens |
 | `FETCH_PYTHON` | Python 3 executable path, outside the workspace, with `dir_fd` support; use an absolute path | Find `python3` on PATH |
 | `FETCH_MAX_BYTES` | Integer 65536–268435456 bytes | `20971520` (20 MiB) |
+| `EXECUTOR_CLIENTS_FILE` | Owner-managed JSON file outside every agent workspace. [Fixed execution rooms and human grants](executor.md#build-from-independent-bot-dms) | Executor jobs disabled |
 | `GITHUB_SUBSCRIPTIONS_CONFIG` | Owner-managed policy JSON path, outside all agent workspaces | GitHub subscription tools disabled |
 | `DRAWIO_PATH` | Absolute draw.io Desktop 32.5.5+ executable path outside all agent workspaces; macOS/Linux | Diagram tool disabled |
 
@@ -189,6 +192,13 @@ Other HTTP clients and the global dispatcher are unchanged.
 In `1.1` mode, long-running `/sync` requests have a separate connection pool so
 they cannot exhaust the pool used for messages. Idle keep-alive is 10 seconds,
 capped at 30 seconds by the client; these are not deadlines for active requests.
-Existing request timeouts and cancellation still apply. The transport does not
-replay failed writes automatically. This is a proxy workaround, not a diagnosis
-of every timeout or of failures from the separate `gh` process.
+
+Ordinary Matrix SDK requests default to 15 seconds. A 30-second sync poll allows
+45 seconds for the response. The initial full sync retains its longer SDK timeout.
+After a connection reset or transport timeout, Riftjack retries a GET twice on
+fresh connections, waiting one second and then two seconds. A third consecutive
+failure produces a request diagnostic. If a room-state or history read interrupts
+inbox processing, the affected bot resumes from its last committed sync token.
+Other bots continue polling. A failed inbox or checkpoint write still stops the
+connector so its supervisor can recover the durable state. Riftjack does not
+automatically repeat a Matrix write after a lost response.

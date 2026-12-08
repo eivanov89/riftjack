@@ -65,6 +65,21 @@ New subscriptions deliver to the selected conversation; existing records stay
 in their original conversation. Select that original conversation to list or
 cancel them. See [shared conversations](shared-conversations.md).
 
+### Inspect the REST quota
+
+`{"action":"rate_limit"}` queries GitHub's `GET /rate_limit` for the configured
+account. The `core` field reports the primary REST quota used by PR polling and
+reads, including its limit, used and remaining requests, and UTC reset time when
+available. An exhausted core budget in that response pauses both polling and
+manual reads. Exhaustion of unrelated resources such as search does not pause them.
+
+During a known pause the same action returns immediately from memory
+(`source: "cached"`), without sending another request. Check `paused` and
+`last_throttle` for the reason, HTTP status, observation time and UTC retry time.
+A secondary limit can apply even with primary requests remaining. GitHub provides
+no endpoint to query the remaining secondary allowance. A null `core` means
+GitHub has not yet supplied core quota figures to this process.
+
 ### Read PRs and discussions
 
 Read the current PR without creating a subscription:
@@ -157,10 +172,12 @@ Polling is serialized per bot. Requests sharing a credentials directory wait for
 the preceding response and start at least one second apart. GitHub rate-limit
 headers delay all subsequent requests, including those already queued by other
 bots. Cancelling a queued request does not release later requests early. Different
-credentials directories have independent queues. Secondary rate limits (HTTP 429,
+credentials directories have independent queues within each connector process. Secondary rate limits (HTTP 429,
 or HTTP 403 identifying a secondary rate limit or abuse detection) pause that
-shared queue for at least one minute, doubling on repeated throttling up to one
-hour. A longer `Retry-After` or primary-limit reset takes precedence. A successful
+shared queue until GitHub's `Retry-After` deadline. With an exhausted primary
+budget, the connector also observes its reset time and uses the later deadline.
+Without a deadline, it waits one minute, doubling on repeated throttling up to
+one hour. A successful
 response resets the secondary backoff. Ordinary permission errors do not trigger
 this shared cooldown. Rate-limit errors report the shared pause deadline without
 including the API response body. Queue deadlines are in memory and reset when

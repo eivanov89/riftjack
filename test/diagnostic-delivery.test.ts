@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DiagnosticDelivery } from '../src/diagnostic-delivery.js';
 import { loadConfig } from '../src/config.js';
-import { configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic } from '../src/diagnostics.js';
+import { configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, withoutOwnerDiagnostics } from '../src/diagnostics.js';
 import { OwnerDiagnosticDelivery, type OwnerReport } from '../src/owner-diagnostics.js';
 
 test('owner diagnostic summaries are enabled by default and support an explicit opt-out', () => {
@@ -105,4 +105,102 @@ test('background batches update the existing report counter without more attachm
   await queue.flush(send); assert.equal(events.length, 1); assert.equal(reactions.length, 0);
   now = 100; await queue.flush(send);
   assert.equal(events.length, 1); assert.deepEqual(reactions, ['+10']);
+});
+
+test('one Matrix report covers server errors across bots and ends after successful sync', async () => {
+  let now = 0;
+  const queue = new DiagnosticDelivery(() => now);
+  const sent: OwnerReport[] = [];
+  const send = async (r: OwnerReport) => { sent.push(r); return true; };
+  const request = { operation: 'matrix.request', destination: 'homeserver' as const, bot: 'a', endpoint: 'sync' };
+  queue.record({ statusCode: 502 }, request);
+  queue.record(new AggregateError(['Error handling sync [object Object]']), { bot: 'sdk-context', operation: 'matrix.sdk.client' });
+  queue.record({ statusCode: 502 }, { ...request, bot: 'b' });
+  queue.record({ code: 'ECONNRESET' }, { ...request, endpoint: 'room-history' });
+  const failure = { status: 500 };
+  queue.record(failure, { ...request, endpoint: 'room-state' });
+  queue.record(failure, { ...request, operation: 'diagnostics.access', endpoint: 'room-state' });
+  now = 20_000;
+  queue.syncSucceeded('a');
+  await queue.flush(send);
+  assert.equal(sent.length, 0);
+  now = 21_000;
+  queue.syncSucceeded('b');
+  await queue.flush(send);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].summary, /4 failed requests/);
+  assert.match(sent[0].summary, /room-history, room-state, sync/);
+  assert.match(sent[0].summary, /00:00:21\.000Z \(21s/);
+  queue.record({ statusCode: 502 }, { ...request, destination: 'admin' });
+  await queue.flush(send);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].details, /"destination": "admin"/);
+});
+
+test('unreachable Matrix target receives the recovered summary instead of a stale outage alert', async () => {
+  let now = 0;
+  const queue = new DiagnosticDelivery(() => now);
+  const request = { operation: 'matrix.request', destination: 'homeserver' as const, bot: 'a', endpoint: 'sync' };
+  queue.record({ statusCode: 503 }, request);
+  now = 300_000;
+  await queue.flush(async report => { assert.match(report.summary, /No sustained recovery/); return false; });
+  now += 1000;
+  queue.syncSucceeded('a');
+  const sent: OwnerReport[] = [];
+  const send = async (report: OwnerReport) => { sent.push(report); return true; };
+  await queue.flush(send);
+  now += 300_000;
+  await queue.flush(send);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].summary, /Sync succeeded/);
+});
+
+test('diagnostic delivery can add failed requests to an open incident without starting another', async t => {
+  t.mock.method(console, 'error', () => {});
+  let now = 0;
+  const queue = new DiagnosticDelivery(() => now);
+  configureOwnerDiagnostics((err, ctx) => queue.record(err, ctx),
+    (err, ctx) => queue.observeDeliveryRequest(err, ctx));
+  t.after(() => configureOwnerDiagnostics(undefined));
+  const request = { operation: 'matrix.request', destination: 'homeserver' as const, endpoint: 'room-state' };
+  const failedDelivery = () => withoutOwnerDiagnostics(() => reportDiagnostic({ status: 502 }, request));
+  failedDelivery();
+  await queue.flush(async () => assert.fail('diagnostics must not start their own outage'));
+  reportDiagnostic({ status: 503 }, { ...request, endpoint: 'sync', bot: 'a' });
+  failedDelivery();
+  now = 20_000;
+  queue.syncSucceeded('a');
+  const sent: OwnerReport[] = [];
+  await queue.flush(async report => { sent.push(report); failedDelivery(); return true; });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].summary, /2 failed requests/);
+  assert.match(sent[0].summary, /room-state, sync/);
+  now += 300_000;
+  await queue.flush(async () => assert.fail('no feedback report'));
+});
+
+test('an ongoing Matrix alert closes once and a later incident has its own report', async () => {
+  let now = 0;
+  const queue = new DiagnosticDelivery(() => now);
+  const reports: OwnerReport[] = [];
+  const send = async (r: OwnerReport) => { reports.push(r); return true; };
+  const fail = () => queue.record({ status: 502 }, { operation: 'matrix.request', destination: 'homeserver', endpoint: 'sync', bot: 'a' });
+  fail();
+  now = 300_000;
+  await queue.flush(send);
+  now += 1000;
+  fail();
+  queue.syncSucceeded('a');
+  await queue.flush(send);
+  assert.equal(reports.length, 1);
+  now += 15_000;
+  await queue.flush(send);
+  assert.match(reports[1].summary, /2 failed requests/);
+  now += 100;
+  fail();
+  queue.syncSucceeded('a');
+  now += 15_000;
+  await queue.flush(send);
+  assert.equal(reports.length, 3);
+  assert.equal(new Set(reports.map(r => r.key)).size, 3);
 });

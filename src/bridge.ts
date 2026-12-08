@@ -16,7 +16,7 @@ import { PublicError } from './accounts.js';
 import { formatQuotaTime } from './usage-table.js';
 import { CodexCyberPolicyError, ProviderNotice, UsageLimitError, compactErrorMessage, errorMessage } from './errors.js';
 import type { RestartTarget } from './restart-notice.js';
-import type { RestartScope } from './restart.js';
+import type { RestartMode } from './restart.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { botHelp } from './bot-help.js';
 import { isMedia, type MediaContent, type IncomingAttachment, type OutgoingAttachment, type BackendReply } from './media.js';
@@ -40,13 +40,14 @@ export type MatrixEvent = {
   type?: string; event_id?: string; sender?: string; origin_server_ts?: number; room_id?: string;
   content?: MediaContent & { 'm.mentions'?: { user_ids?: string[] }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
     'riftjack.peer'?: unknown;
+    'riftjack.executor_observation'?: unknown;
     'riftjack.executor_result'?: { jobId?: string; reason?: string; request?: string };
     [AGENT_TRIGGER]?: { agent: string; event: string; events?: string[] }; [SERVICE]?: unknown; [REPLY]?: unknown; [GRANT]?: unknown; [NOTICE]?: Notice };
 };
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).
 export type Mentions = { text: string; mentions: string[]; replyTo?: string; error?: string };
 export type Mode = 'codex' | 'claude' | 'pi' | 'grok' | 'manager';
-export type BackendHooks = { quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
+export type BackendHooks = { executorJobs?: BackgroundAction; quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; streamAssistantText?: boolean; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
 
 export type Backend = (mode: Mode, prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[], interact?: Interact, publish?: PublishAction, hooks?: BackendHooks) => Promise<string | BackendReply>;
 export type Steer = (prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[]) => Promise<boolean>;
@@ -61,7 +62,7 @@ type Options = {
   owner?: string;
   ownerDiagnostic?: (error: unknown, context: { room: string; sender: string; summary: string }) => Promise<boolean | void>;
   isStopping?: () => boolean;
-  restart?: (reply: (text: string) => Promise<void>, target: RestartTarget, scope: RestartScope) => Promise<void>;
+  restart?: (reply: (text: string) => Promise<void>, target: RestartTarget, mode: RestartMode) => Promise<void>;
   reply: (room: string, event: MatrixEvent, text: string, markdown?: boolean, msgtype?: 'm.text' | 'm.notice', mentions?: string[], sent?: (eventId: string) => void, replyTo?: string) => Promise<void>;
   turnStarted?: () => Promise<void>;
   turnCompleted?: (room: string, eventId: string, sender: string) => Promise<void>;
@@ -87,6 +88,7 @@ type Options = {
   publish?: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) => Promise<string>;
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
+  executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
   // Account usage and limits of the engine.
   usage?: (signal: AbortSignal) => Promise<string>;
@@ -478,12 +480,14 @@ export class Bridge {
     }
     // Attachments never execute conversation controls. Manager avatar captions are allowed explicitly below.
     const publishCommand = !media && /^!publish(?:\s|$)/.test(prompt);
-    const restartSupervisor = !media && /^!restart\s+supervisor$/.test(prompt);
+    const restartOption = !media && /^!restart\s+(\S+)$/.exec(prompt)?.[1];
+    const restartMode = restartOption === 'force' || restartOption === 'supervisor' ? restartOption : undefined;
     const tasksCommand = !media && /^!tasks(?:\s|$)/.test(prompt);
-    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartSupervisor ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks|pending)$/.exec(prompt)?.[1]) || o.kind;
+    const verb = tasksCommand ? 'tasks' : publishCommand ? 'publish' : restartMode ? 'restart' : (!media && /^!(help|reset|cancel|restart|usage|status|tasks|pending)$/.exec(prompt)?.[1]) || o.kind;
     // All local bots share State. Claim this connector-wide command once,
     // after authorization but before even the stopping/busy reply. Persisting
     // the claim also silences delayed copies received after the restart.
+    if (verb === 'restart' && (background || feedback || event.content?.[NOTICE] || event.content?.[AGENT_TRIGGER] || event.content?.[SERVICE])) return;
     if (verb === 'restart' && event.sender === o.owner &&
       !o.state.claim(JSON.stringify(['connector-restart', room, event.event_id]))) return;
     const key = sessionKey(room, event);
@@ -622,7 +626,7 @@ export class Bridge {
         if (!o.restart) throw new PublicError('Restart is not configured for this connector.');
         const relation = event.content?.['m.relates_to'];
         await o.restart(reply, { botId: o.botId, roomId: room, sender: event.sender, eventId: event.event_id,
-          threadId: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, restartSupervisor ? 'supervisor' : 'connector');
+          threadId: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, restartMode ?? 'connector');
       } catch (error) {
         o.report(error);
         if (error instanceof PublicError) await reply(error.message);
@@ -758,9 +762,11 @@ export class Bridge {
       controller.abort();
     }, o.timeoutMs);
     try {
+      // Commit the reserved background turn before any asynchronous startup work.
+      // Shared backlog readiness includes an idle check that becomes false once reserved.
+      background?.admitted();
       try { await o.turnStarted?.(); } catch (error) { o.report(error); }
       runId = o.journal?.begin(key, event.event_id);
-      background?.admitted();
       if (verb === 'publish') await reply('Preparing the complete publication review…');
       const attachments: IncomingAttachment[] = [];
       for (const input of batch.length ? batch : [event]) attachments.push(...await this.receive(room, input, current));
@@ -852,6 +858,14 @@ export class Bridge {
           beforeInputRetry: () => this.authorize(room, current),
           releaseNotes: o.releaseNotes,
           deliveryReceipts: receipts ? () => receipts('attachments') : undefined,
+          executorJobs: o.executorJobs?.permitted(current.sender) && !o.linkedSession ? async (input, callSignal) => {
+            const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
+            await this.authorize(room, current);
+            signal.throwIfAborted();
+            const target = this.publicationTarget(room, requestEvent, backendKey);
+            if (!target || !requestEvent.event_id) throw new PublicError('The native session is not ready for executor jobs.');
+            return o.executorJobs!.call(input, { ...target, event: requestEvent.event_id });
+          } : undefined,
           detached: o.detached ? async (input, callSignal) => {
             const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
             const selected = await selectConversation(input, signal);
@@ -925,6 +939,7 @@ export class Bridge {
             const selected = await selectConversation(input, signal);
             return o.background!(selected.input, selected.context, signal);
           } : undefined,
+          streamAssistantText: !next.prompt.startsWith('!'),
           progress: async text => {
             turnLifetime.signal.throwIfAborted();
             await this.authorize(room, current);
@@ -1012,7 +1027,7 @@ export class Bridge {
           const respond = (body: string) => this.reply(room, responseEvent, body, !command, command ? 'm.notice' : 'm.text', mentions, sentHere, replyTo);
           // A declined reply sends no text and wakes nobody.
           if (!quiet && (text || mentions)) await respond(text);
-          else if (!quiet && !files.length) await respond(typeof result === 'string' ? 'The task completed without a text response.' : 'The task completed without a response.');
+          else if (!quiet && !files.length && !(typeof result === 'object' && result.textDelivered)) await respond(typeof result === 'string' ? 'The task completed without a text response.' : 'The task completed without a response.');
           if (!mentions) await sendFiles();
           if (!quiet && mention?.error) await this.reply(room, responseEvent, mention.error);
         }

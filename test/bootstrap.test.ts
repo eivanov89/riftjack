@@ -1,3 +1,4 @@
+import { claudeHelp } from './fixtures/claude-help.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -28,7 +29,7 @@ for (const engine of ['codex', 'claude', 'grok']) test(`${engine} bootstrap crea
   const claude = join(root, 'claude');
   writeFileSync(claude, `#!/usr/bin/env node
     if (process.argv.includes('--help')) {
-      console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume');
+      console.log(${JSON.stringify(claudeHelp)});
     } else if (process.argv[2] === 'auth') {
       console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }));
     } else { process.exitCode = 1; }

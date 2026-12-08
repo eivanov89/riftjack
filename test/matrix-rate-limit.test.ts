@@ -32,7 +32,8 @@ test('diagnostics distinguish sync from worker authorization and do not change r
   await assert.rejects(diagnosticOperation({ operation: 'worker.authorize', task: 'private-task' },
     () => client.doRequest('GET', '/_matrix/client/v3/rooms/private-room/state')), e => e === error);
   await assert.rejects(client.doRequest('GET', '/_matrix/client/v3/sync'), e => e === error);
-  assert.equal(client.calls.length, 2, 'ambiguous failures are never retried');
+  assert.equal(client.calls.length, 6);
+  assert.deepEqual(records.map(record => record.attempt), [3, 3]);
   assert.equal(records[0].endpoint, 'room-state');
   assert.deepEqual(records[0].operations, ['worker.authorize', 'matrix.request']);
   assert.equal(records[1].endpoint, 'sync');
@@ -46,6 +47,25 @@ test('diagnostics distinguish sync from worker authorization and do not change r
   client.respond = async () => { if (records.length < 2) throw rateLimit; return 'recovered'; };
   assert.equal(await client.doRequest('GET', '/state'), 'recovered');
   assert.deepEqual(records.map(record => record.attempt), [1, 2]);
+});
+
+test('room state has a short timeout and sync allows the full server wait', async () => {
+  const client = new Client();
+  let syncs = 0;
+  client.syncSucceeded = () => { syncs++; };
+  client.respond = async () => [];
+  await client.getRoomState('!room:test');
+  await client.doRequest('GET', '/_matrix/client/v3/sync', { timeout: 30_000 }, null, 40_000);
+  await client.doRequest('GET', '/_matrix/client/v3/sync', { timeout: 30_000 }, null, 600_000);
+  assert.deepEqual(client.calls.map(args => args[4]), [15_000, 45_000, 600_000]);
+  assert.equal(syncs, 2);
+});
+
+test('a connection reset after submitting an event does not repeat the write', async () => {
+  const client = new Client(), failure = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+  client.respond = async () => { throw failure; };
+  await assert.rejects(client.sendRawEvent('!room:test', 'm.room.message', {}), e => e === failure);
+  assert.equal(client.calls.length, 1);
 });
 
 test('rate limit delays honor SDK/header/body hints with bounded fallback', () => {
@@ -169,7 +189,7 @@ test('persistent 429 terminates, preserves its cause, and releases the event que
   assert.equal(client.waits.length, before, 'never retry earlier than requested by server');
 });
 
-test('network errors, forbidden responses, sync and typing are not retried', async () => {
+test('unknown errors, forbidden responses and rate-limited sync or typing do not retry here', async () => {
   for (const error of [new Error('offline'), { statusCode: 403 }, { statusCode: 500 }]) {
     const client = new Client();
     client.respond = async () => { throw error; };

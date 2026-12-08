@@ -6,6 +6,8 @@ Restart the connector from Matrix, understand what survives a restart, and recov
 
 The initial owner (`MATRIX_OWNER_ID`) can send **`!restart`** in an encrypted DM with a Codex bot, Claude bot, or the manager, or in an explicitly linked encrypted shared room. This restarts the entire connector and all bots, preserving accounts, encryption keys, files, and conversation pointers. Added accounts cannot restart it. The command is handled locally, without calling a model or changing its permissions. In a shared room, the first authorized local bot to handle the event claims it for the whole connector: only that bot acknowledges or refuses the command. Copies received by other bots, including after a restart, are ignored. If the command is refused or its acknowledgement fails, send a new command to retry.
 
+The initial owner can send **`!restart force`** in the same rooms to interrupt active turns and restart this connector and its bots. Shutdown begins after Matrix accepts the acknowledgement. Work already performed may have taken effect. After startup, use `!recover` in the original coding-bot conversation to inspect saved unfinished human messages before retrying them. Detached jobs may continue running.
+
 ## Starting or replacing an instance
 
 Run `npm --prefix riftjack start` from the instance directory. On macOS, `riftjack/scripts/start-connector.sh` starts the supervisor in the background and writes its output to `data/connector-supervisor.log`. It uses the current instance directory or `RIFTJACK_HOME`, and respects `DATA_DIR`. A Finder `.command` launcher can delegate to this script after changing into the instance directory.
@@ -24,7 +26,7 @@ Use **`!restart supervisor`** to explicitly reload the supervisor as well, even 
 
 ## Restart sequence
 
-`npm --prefix riftjack start` runs a small supervisor. After the restart acknowledgement is successfully sent to Matrix, the connector stops; the supervisor waits for the old process to exit and then starts a new one. The replacement reloads source files and `.env` (environment variables inherited from the launching shell still take precedence). New tasks are blocked once the restart is accepted. If any bot is working or an account is being started/created, restart is refused: wait, or send `!cancel` in the active conversation and retry after it stops. Ordinary human messages to Codex and Claude during the restart gap are recovered by Matrix synchronization; previously attempted human inputs await selection with `!recover`. See [message recovery](chat.md).
+`npm --prefix riftjack start` runs a small supervisor. After the restart acknowledgement is successfully sent to Matrix, the connector stops; the supervisor waits for the old process to exit and then starts a new one. The replacement reloads source files and `.env` (environment variables inherited from the launching shell still take precedence). New tasks are blocked once the restart is accepted. If a bot is busy, `!restart` asks the owner to retry when the bots are idle. All restart commands require startup, account creation and any startup notice delivery to finish first. Ordinary human messages to Codex and Claude during the restart gap are recovered by Matrix synchronization; previously attempted human inputs await selection with `!recover`. See [message recovery](chat.md).
 
 Before acknowledging `!restart`, the connector saves the requesting bot, owner, room and message/thread in `data/restart-notice.json` (under `DATA_DIR` when customized). After startup completes, that same bot sends an encrypted “Connector restarted” reply there, including the number of bots online. Pending notices survive process replacement. Network failures are retried every 30 seconds using the same Matrix transaction ID to prevent duplicate messages; the notice is removed after delivery. If the requesting bot fails to start, the notice remains for a later successful startup. Access and encrypted room membership are checked again before sending. An ordinary start with no pending restart sends no notice.
 
@@ -65,7 +67,16 @@ on the next five-second tick. Matching operation/bot/endpoint/error/source group
 are collected for five minutes between updates, with an occurrence count and
 first/last times. A batch adds its occurrence count to the reaction. Up to 50
 groups are kept in memory; overflow is counted in the next report. Reports from
-different bots or error categories are kept separate.
+different bots or error categories are normally kept separate.
+
+Homeserver connection failures and HTTP 5xx responses share one incident per
+connector. The summary counts failed requests across bots and names the affected
+operations. Once every bot that lost sync has completed a successful sync
+request (or any bot completes one if only other operations failed), the connector
+reports that time after 15 seconds without another matching failure. An incident
+lasting five minutes can send one ongoing notice first. If that notice is still
+waiting for an available target, the recovery summary replaces it. The complete
+host journal retains individual errors, including failures while sending reports.
 
 Room privacy and owner access are checked before upload, message delivery,
 reaction creation and reaction removal. Diagnostic text is encrypted before
@@ -116,8 +127,12 @@ without Git metadata still serve their bundled notes with a null revision.
 
 The notice also identifies the code revision captured from the source checkout
 at process startup. `data/startup-version.json` records the last successful
-connector startup. When the revision differs, the notice includes both revisions,
-a comparison link and [release notes](release-notes.md) pinned to the new revision.
+connector startup. When the revision differs, the notice includes both revisions
+and links to the [release notes](release-notes.md). A revision link is pinned when
+the commit is present in the locally tracked main branch of the official origin.
+Otherwise the link is labelled as the public project's notes. Ask a bot for its
+startup snapshot to read the exact installed notes, including local edits. A
+comparison link appears when both commits are known to be on the official main.
 The first tracked startup reports an unknown baseline and links the current notes;
 it does not claim an update occurred. Local edits are labelled, since revision
 links describe committed code only. Missing Git metadata does not block startup

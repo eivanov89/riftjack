@@ -77,6 +77,25 @@ test('three agents retain separate sessions and routing permissions when another
   assert.throws(f.load, /explicit session link/);
 });
 
+test('a strict roster pauses linked room access while an unlisted participant is active', async t => {
+  const f = fixture(t);
+  const observer = '@observer:test';
+  const configured = { ...f.config.rooms[0], observers: [observer], strictRoster: true };
+  writeFileSync(f.path, JSON.stringify({ ...f.config, rooms: [configured] }));
+  const links = f.load();
+  const state = [...roomState(), { type: 'm.room.member', state_key: observer, content: { membership: 'join' } }];
+  assert.equal(await links.allowed(bots[0], room, owner, async () => state), true);
+  assert.equal(await links.allowed(bots[0], room, owner, async () => roomState()), false);
+  for (const membership of ['join', 'invite', 'knock', 'leave', 'ban']) {
+    const expanded = [...state, { type: 'm.room.member', state_key: '@extra:test', content: { membership } }];
+    const allowed = membership === 'leave' || membership === 'ban';
+    assert.equal(await links.allowed(bots[0], room, owner, async () => expanded), allowed);
+  }
+  assert.equal(await links.allowed(bots[0], room, owner, async () => state), true);
+  writeFileSync(f.path, JSON.stringify({ ...f.config, rooms: [{ ...configured, strictRoster: 'true' }] }));
+  assert.throws(f.load, /strictRoster must be true or false/);
+});
+
 const textAddresses = { [bots[0]]: ['Builder', 'Build Bot'], [bots[1]]: ['Reviewer', 'Ревьюер'], [bots[2]]: ['Tester', 'B(ot)+'] };
 
 test('optional leading aliases select owner recipients with explicit mention precedence', t => {

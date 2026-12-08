@@ -77,6 +77,27 @@ test('durable admission deduplicates events and job IDs; ignores strangers, wron
   assert.ok(f.saved().outbox.some((p: ExecutorPost) => p.body.includes('different request')));
 });
 
+test('a saved operation receipt requires the same sender, room, token and body', async t => {
+  const f = fixture(t), other = '@other:test', otherRoom = '!other:test';
+  const queue = new ExecutorQueue(f.dir, bot, { ...f.policy, rooms: [room, otherRoom], senders: [sender, other] }, () => {});
+  const submit = (body = f.run(), token = 'original', owner = sender, target = room) => {
+    const event = f.event(body);
+    return queue.receive(target, { ...event, sender: owner, content: { ...event.content,
+      'riftjack.executor_request': { jobId: body.id, action: 'run', token } } }, f.transport.allowed);
+  };
+  await submit();
+  await submit(f.run(), 'different');
+  await submit(f.run('one', 'different'));
+  await submit(f.run(), 'original', other);
+  await submit(f.run(), 'original', sender, otherRoom);
+  await submit();
+  const observations = f.saved().outbox.map((post: ExecutorPost) => post.observation!);
+  assert.deepEqual(observations.map((observation: { state: string }) => observation.state),
+    ['queued', 'rejected', 'rejected', 'rejected', 'rejected', 'queued']);
+  assert.equal(observations.at(-1).originalRequest, observations[0].request);
+  assert.equal(f.saved().jobs.length, 1);
+});
+
 test('outbox reuses the same encrypted event and transaction after uncertain delivery and restart', async t => {
   const f = fixture(t), q = new ExecutorQueue(f.dir, bot, f.policy, () => {});
   await q.receive(room, f.event(f.run()), f.transport.allowed);
@@ -292,4 +313,31 @@ test('failed journal write during final delivery authorization prevents sending'
   const recovered = new ExecutorQueue(f.dir, bot, f.policy);
   await recovered.tick(f.transport);
   assert.equal(f.posts.length, 1);
+});
+
+test('the executor terminates a foreground job at the configured 8 MiB capture boundary', async t => {
+  const f = fixture(t), queue = new ExecutorQueue(f.dir, bot, f.policy);
+  await queue.receive(room, f.event(f.run('limit', 'process.stdout.write(Buffer.alloc(9 * 1024 * 1024)); setInterval(() => {}, 1000)')), f.transport.allowed);
+  await queue.tick(f.transport);
+  const job = f.saved().jobs[0];
+  const result = join(job.dir, 'result.json');
+  for (let i = 0; i < 160; i++) {
+    await pause();
+    if (existsSync(result) && JSON.parse(readFileSync(result, 'utf8')).status === 'output_limit') break;
+  }
+  assert.equal(JSON.parse(readFileSync(result, 'utf8')).status, 'output_limit');
+  assert.equal(readFileSync(join(job.dir, 'output.log')).length, 8 * 1024 * 1024);
+});
+
+test('structured admissions, launches and output recheck the dedicated execution room', async t => {
+  const f = fixture(t), queue = new ExecutorQueue(f.dir, bot, f.policy, () => assert.fail('Membership changed before launch'));
+  const e = f.event(f.run());
+  const content = { ...e.content, 'riftjack.executor_request': { token: 'operation', action: 'run', jobId: 'one' } };
+  let dedicated = false;
+  await queue.receive(room, { ...e, content }, async (_room, _sender, strict) => { dedicated = !!strict; return dedicated; });
+  assert.equal(dedicated, true);
+  assert.equal(f.saved().jobs.length, 1);
+  await queue.tick({ ...f.transport, allowed: async (_room, _sender, strict) => !strict });
+  assert.equal(f.saved().jobs[0].state, 'cancelled');
+  assert.equal(f.posts.length, 0);
 });

@@ -12,28 +12,22 @@ export class MessageMatrixClient extends WorkerMatrixClient {
   history?: MessageHistory;
 
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
-    try {
-      const heads = this.history?.heads() ?? {};
-      for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
-        const timeline = data.timeline;
-        if (!Array.isArray(timeline?.events)) continue;
-        if (timeline.limited && this.history) {
-          timeline.events = await fillTimeline(timeline, heads[room], this.history.since, from =>
-            this.doRequest('GET', '/_matrix/client/v3/rooms/' + encodeURIComponent(room) + '/messages',
-              { from, dir: 'b', limit: 100 }));
-        }
+    const heads = this.history?.heads() ?? {};
+    for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
+      const timeline = data.timeline;
+      if (!Array.isArray(timeline?.events)) continue;
+      if (timeline.limited && this.history) {
+        timeline.events = await fillTimeline(timeline, heads[room], this.history.since, from =>
+          this.doRequest('GET', '/_matrix/client/v3/rooms/' + encodeURIComponent(room) + '/messages',
+            { from, dir: 'b', limit: 100 }));
       }
-      await super.processSync(raw, emitFn);
-      for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
-        const id = data.timeline?.events?.at(-1)?.event_id;
-        if (typeof id === 'string') heads[room] = id;
-      }
-      this.history?.save(heads);
-    } catch (error) {
-      // The SDK otherwise continues with the new in-memory sync token even
-      // when processing fails. Stop so a restart reuses the saved checkpoint.
-      this.stopForInboxFailure(error); throw error;
     }
+    await super.processSync(raw, emitFn);
+    for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
+      const id = data.timeline?.events?.at(-1)?.event_id;
+      if (typeof id === 'string') heads[room] = id;
+    }
+    this.history?.save(heads);
   }
 }
 

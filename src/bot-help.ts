@@ -33,7 +33,7 @@ export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok'): string {
     '### Reviewed publication',
     '- `!publish {"repository":".","remote":"origin","branch":"main"}` — receive an HTML review, then confirm publishing the shown commits. The bot must be idle and writable. Paths are relative to its workspace.',
     '### Restart · owner only',
-    '- `!restart` — restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
+    '- `!restart` — restart all bots when idle.\n- `!restart force` — interrupt active turns and restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
     'All active tasks must finish first. The startup notice returns to the same chat or thread.',
     '### Background tasks',
     '`!tasks` — list active watches, reminders and unfinished notifications for this chat/thread, including while busy. `!tasks history` shows retained finished and cancelled registrations. Add a page number, for example `!tasks history 2`. Delivery state is not proof of task success.',

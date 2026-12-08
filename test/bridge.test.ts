@@ -211,6 +211,8 @@ test('journal summaries stay in the exact room, sender and thread even for linke
   await f.bridge.handle('!dm:test', event());
   await f.bridge.handle('!dm:test', event('!status', '$status1'));
   assert.match(f.replies.at(-1)!, /Recent connector runs/);
+  const [run] = JSON.parse(readFileSync(base.file + '.runs', 'utf8')).entries;
+  assert.ok(!f.replies.at(-1)!.includes(run.id));
   for (const [room, e] of [
     ['!other:test', event('!status', '$status2')],
     ['!dm:test', { ...event('!status', '$status3'), sender: '@other:test' }],
@@ -789,7 +791,7 @@ for (const kind of ['codex', 'claude', 'manager'] as const) test(kind + ' handle
   assert.equal(restarts, 1); assert.deepEqual(f.calls, []); assert.deepEqual(f.replies, ['Restarting']);
 });
 
-for (const command of ['!restart', '!restart supervisor']) for (const reverse of [false, true])
+for (const command of ['!restart', '!restart supervisor', '!restart force']) for (const reverse of [false, true])
 test(`${command} is claimed across bots before acknowledgement, stopping replies and process replacement (reverse=${reverse})`, async t => {
   const base = fixture(t), ready = gate(), release = gate();
   const replies: string[] = [], exits: number[] = [];
@@ -873,15 +875,20 @@ test('restart forwards the exact requesting bot, room, event, owner and thread',
   assert.deepEqual(f.replies, ['Restarting']);
 });
 
-for (const kind of ['codex', 'claude', 'manager'] as const) test(kind + ' routes explicit supervisor restart locally, owner-only and once', async t => {
+for (const kind of ['codex', 'claude', 'pi', 'manager'] as const) for (const mode of ['supervisor', 'force'] as const)
+test(kind + ' routes !restart ' + mode + ' locally, owner-only and once', async t => {
   let restarts = 0;
   const f = fixture(t, kind, undefined, true, { isAuthorized: () => true, restart: async (reply, target, scope) => {
-    assert.equal(scope, 'supervisor'); assert.equal(target.sender, '@owner:test');
-    restarts++; await reply('Restarting supervisor');
+    assert.equal(scope, mode); assert.equal(target.sender, '@owner:test');
+    restarts++; await reply('Restarting');
   } });
-  await f.bridge.handle('!dm:test', { ...event('!restart supervisor', '$guest'), sender: '@guest:test' });
+  await f.bridge.handle('!dm:test', { ...event('!restart ' + mode, '$guest'), sender: '@guest:test' });
   assert.equal(restarts, 0);
-  const incoming = event('!restart supervisor', '$owner');
+  const trigger = event('!restart ' + mode, '$peer');
+  trigger.content![AGENT_TRIGGER] = { agent: '@peer:test', event: '$mention' };
+  await f.bridge.handle('!dm:test', trigger);
+  assert.equal(restarts, 0);
+  const incoming = event('!restart ' + mode, '$owner');
   await f.bridge.handle('!dm:test', incoming);
   await f.bridge.handle('!dm:test', incoming);
   assert.equal(restarts, 1); assert.deepEqual(f.calls, []);
@@ -937,6 +944,40 @@ test('owner restart refuses an active task and succeeds after it finishes withou
   await f.bridge.handle('!dm:test', event('!restart', '$restart-idle'));
   assert.deepEqual(exits, [RESTART_EXIT_CODE]);
   assert.equal(f.state.session(sessionKey('!dm:test', event())).codex, 'preserved-thread');
+});
+
+test('force restart interrupts an active turn only after acknowledgement and preserves the original input', async t => {
+  const started = gate(), acknowledging = gate(), release = gate();
+  let taskSignal!: AbortSignal;
+  const exits: number[] = [];
+  const restart = new RestartController({ supported: true, busy: () => f.bridge.busy,
+    shutdown: (code, interruptTurns) => { assert.equal(interruptTurns, true); exits.push(code); f.bridge.stop(); } });
+  const f = fixture(t, 'claude', async (_mode, _prompt, _key, signal) => {
+    taskSignal = signal;
+    started.release();
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    signal.throwIfAborted();
+    return 'done';
+  }, true, { recoverMessages: true, isStopping: () => restart.pending,
+    restart: (reply, target, mode) => restart.request(reply, target, mode),
+    reply: async (_room, request, text) => {
+      if (request.event_id !== '$restart') return;
+      assert.match(text, /interrupt/i);
+      acknowledging.release(); await release.promise;
+    } });
+  const input = event('Build it', '$build');
+  f.bridge.capture('!dm:test', input);
+  const task = f.bridge.handle('!dm:test', input);
+  await started.promise;
+  const command = f.bridge.handle('!dm:test', event('!restart force', '$restart'));
+  await acknowledging.promise;
+  assert.equal(taskSignal.aborted, false);
+  release.release();
+  await Promise.all([command, task]);
+  assert.equal(taskSignal.aborted, true);
+  assert.deepEqual(exits, [RESTART_EXIT_CODE]);
+  const saved = new State(f.file).recoverable('@bot:test');
+  assert.deepEqual(saved.map(item => [item.event.event_id, item.attempted]), [['$build', true]]);
 });
 
 function gate() {
