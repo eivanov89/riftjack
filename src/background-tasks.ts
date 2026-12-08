@@ -1,3 +1,4 @@
+import type { ExecutorRoute } from './executor-clients.js';
 import { describeConditions, prepareConditions, validWatchConditions, observeConditions, watchInterval, conditionKey, probeProcess, type WatchConditions, type ProcessProbe, type Observation } from './watch-conditions.js';
 import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +9,7 @@ import { NOTICE, type MatrixEvent, type BackgroundCompletion } from './bridge.js
 import { nextReminder, validSchedule, validStart, intervalMilliseconds, occurrenceInWindow, remainingOccurrences, scheduleDescription, type ReminderSchedule } from './reminder-schedule.js';
 
 export type BackgroundAction = (input: unknown, signal: AbortSignal) => Promise<string>;
-export type BackgroundTarget = { room: string; sender: string; thread?: string; key: string; session: string };
+export type BackgroundTarget = { executorRoute?: ExecutorRoute; room: string; sender: string; thread?: string; key: string; session: string };
 // A file watch waits for a terminal status; a timer is due at `expires` and
 // either resumes the agent with its message or posts the message to the room.
 type Watch = BackgroundTarget & { id: string; label: string; file: string; field: string; terminal: string[];
@@ -50,6 +51,10 @@ const pidState = (pid: number): 'exists' | 'missing' | 'unknown' => {
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const short = (value: unknown, max = 160): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\x00-\x1f]/.test(value);
 const timerMessage = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 4000 && !/[\x00-\x08\x0b-\x1f]/.test(value);
+
+export class NotificationQueueFullError extends Error {
+  constructor() { super('Completion notification queue full.'); }
+}
 
 // A small durable inbox of completion watches, not a process runner. Tasks keep
 // running independently; cancelling a watch never kills the watched process.
@@ -162,7 +167,7 @@ export class BackgroundTasks {
     const pending = this.watches.filter(w => w.notification?.group === notification.group && w.notification.progress &&
       this.visible(w, target) && w.state === 'waiting' && !w.delivery);
     const count = this.watches.filter(w => w.state === 'waiting' || w.state === 'dispatching' || !!w.delivery).length;
-    if (count - pending.length >= 100) throw new Error('Completion notification queue full.');
+    if (count - pending.length >= 100) throw new NotificationQueueFullError();
     // Commit admission to disk before changing deduplication or superseding progress.
     // A failed save must leave the same id retryable, including after restart.
     const candidates = this.watches.map(w => pending.includes(w) ? { ...w, state: 'cancelled' as const } : w);
