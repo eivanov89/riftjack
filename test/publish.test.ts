@@ -5,7 +5,21 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, renameSync
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { preparePublish, pushReviewed, requestPublish, publishInput } from '../src/publish.js';
+import { preparePublish, pushReviewed, requestPublish, publishInput, pushFailure } from '../src/publish.js';
+
+import { PublicError } from '../src/errors.js';
+
+test('only an explicit GitHub denial matching the reviewed destination names the repository and account', () => {
+  const url = 'https://github.com/example/project.git';
+  const failure = (stderr: string) => new PublicError('Git failed', { cause: { stderr } });
+  const denied = failure('remote: Permission to example/project.git denied to demo-user.\nfatal: HTTP 403\n');
+  assert.equal(pushFailure(url, denied, 'uncertain').message, 'GitHub denied write access to example/project for account demo-user.');
+  assert.match(pushFailure('git@github.com:example/project.git', denied, 'uncertain').message, /demo-user/);
+  for (const other of ['https://github.com/example/other', 'https://mirror.example/example/project.git']) {
+    assert.equal(pushFailure(other, denied, 'uncertain').message, 'uncertain');
+  }
+  assert.equal(pushFailure(url, failure('fatal: HTTP 403'), 'uncertain').message, 'uncertain');
+});
 
 function setup(t: { after(fn: () => void): void }, existing = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'publish-test-')));

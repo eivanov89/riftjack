@@ -195,7 +195,8 @@ async function main() {
   const startingAccounts = new Map<string, StartupResources>();
   const diagnosticDelivery = new DiagnosticDelivery();
   if (config.ownerDiagnosticSummaries) {
-    configureOwnerDiagnostics((error, context) => diagnosticDelivery.record(error, context));
+    configureOwnerDiagnostics((error, context) => diagnosticDelivery.record(error, context),
+      (error, context) => diagnosticDelivery.observeDeliveryRequest(error, context));
   }
   const diagnosticTimer = setInterval(() => {
     if (stopping || starting) return;
@@ -328,6 +329,7 @@ async function main() {
       : new RateLimitedMatrixClient(config.homeserver, account.accessToken, storage, crypto);
     resources.client = client;
     client.diagnosticBot = account.userId;
+    client.syncSucceeded = () => diagnosticDelivery.syncSucceeded(account.userId);
     client.diagnosticReport = reportDiagnostic;
     const report = (error: unknown) => diagnostics(error, 'bot.operation', account.userId);
     const media = new MatrixMedia(client, { workspace: botConfig.workspace, homeserver: config.homeserver,

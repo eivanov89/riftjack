@@ -4,6 +4,18 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Connector error reports
+
+Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
+owner receives a summary with the affected operations, failed request count,
+and time when sync resumed after the failures. When several bots
+lost sync, the summary waits for each to sync again. An incident still open
+after five minutes can also send an ongoing notice. Individual errors stay in
+the host journal.
+
+When GitHub explicitly denies a push and identifies the account and repository,
+the publication result includes both names.
+
 ## Retry offline bots
 
 If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.

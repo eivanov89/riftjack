@@ -51,11 +51,14 @@ test('diagnostics distinguish sync from worker authorization and do not change r
 
 test('room state has a short timeout and sync allows the full server wait', async () => {
   const client = new Client();
+  let syncs = 0;
+  client.syncSucceeded = () => { syncs++; };
   client.respond = async () => [];
   await client.getRoomState('!room:test');
   await client.doRequest('GET', '/_matrix/client/v3/sync', { timeout: 30_000 }, null, 40_000);
   await client.doRequest('GET', '/_matrix/client/v3/sync', { timeout: 30_000 }, null, 600_000);
   assert.deepEqual(client.calls.map(args => args[4]), [15_000, 45_000, 600_000]);
+  assert.equal(syncs, 2);
 });
 
 test('a connection reset after submitting an event does not repeat the write', async () => {

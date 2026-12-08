@@ -18,7 +18,7 @@ function hasCause(error: unknown, matches: (failure: RequestFailure) => boolean)
   return false;
 }
 
-function matrixDisconnected(error: unknown): error is object {
+export function matrixDisconnected(error: unknown): error is object {
   return hasCause(error, failure => disconnectCodes.has(failure.code ?? ''));
 }
 
@@ -26,6 +26,7 @@ function matrixDisconnected(error: unknown): error is object {
 // a new transaction ID (and may encrypt again). Never retry ambiguous failures.
 export class RateLimitedMatrixClient extends MatrixClient {
   diagnosticBot?: string;
+  syncSucceeded?: () => void;
   diagnosticReport?: typeof reportDiagnostic;
   private readonly retryController = new AbortController();
   private readonly disconnectedReads = new WeakSet<object>();
@@ -96,7 +97,13 @@ export class RateLimitedMatrixClient extends MatrixClient {
     let waited = 0, disconnects = 0;
     for (let attempt = 0; ; attempt++) {
       this.retryController.signal.throwIfAborted();
-      try { return await this.requestAttempt(args, attempt + 1, disconnects); }
+      try {
+        const result = await this.requestAttempt(args, attempt + 1, disconnects);
+        if (sync) {
+          try { this.syncSucceeded?.(); } catch { /* Diagnostic observers must not interrupt sync. */ }
+        }
+        return result;
+      }
       catch (error) {
         if (args[0] === 'GET' && matrixDisconnected(error)) {
           if (++disconnects >= 3) {

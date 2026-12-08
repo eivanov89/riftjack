@@ -67,7 +67,16 @@ on the next five-second tick. Matching operation/bot/endpoint/error/source group
 are collected for five minutes between updates, with an occurrence count and
 first/last times. A batch adds its occurrence count to the reaction. Up to 50
 groups are kept in memory; overflow is counted in the next report. Reports from
-different bots or error categories are kept separate.
+different bots or error categories are normally kept separate.
+
+Homeserver connection failures and HTTP 5xx responses share one incident per
+connector. The summary counts failed requests across bots and names the affected
+operations. Once every bot that lost sync has completed a successful sync
+request (or any bot completes one if only other operations failed), the connector
+reports that time after 15 seconds without another matching failure. An incident
+lasting five minutes can send one ongoing notice first. If that notice is still
+waiting for an available target, the recovery summary replaces it. The complete
+host journal retains individual errors, including failures while sending reports.
 
 Room privacy and owner access are checked before upload, message delivery,
 reaction creation and reaction removal. Diagnostic text is encrypted before

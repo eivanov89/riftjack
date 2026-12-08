@@ -125,7 +125,11 @@ export function diagnosticRecord(error: unknown, details: DiagnosticContext) {
 
 const ownerSuppressed = new AsyncLocalStorage<boolean>();
 let ownerSink: ((error: unknown, details: DiagnosticContext) => void) | undefined;
-export function configureOwnerDiagnostics(sink: typeof ownerSink): void { ownerSink = sink; }
+let suppressedRequestObserver: typeof ownerSink;
+export function configureOwnerDiagnostics(sink: typeof ownerSink, observeSuppressedRequest?: typeof ownerSink): void {
+  ownerSink = sink;
+  suppressedRequestObserver = observeSuppressedRequest;
+}
 export function withoutOwnerDiagnostics<T>(run: () => T): T { return ownerSuppressed.run(true, run); }
 export function ownerDiagnosticContext(error: unknown, details: DiagnosticContext): DiagnosticContext {
   return { ...resolvedContext(error, details).current, operation: details.operation };
@@ -156,7 +160,13 @@ export function reportDiagnostic(error: unknown, details: DiagnosticContext): vo
   }
   // The transport and the bot can both observe the same typing deadline.
   // The bot reports consecutive timeouts once per attempt; the journal retains both observations.
-  if (!ownerSuppressed.getStore()) try {
+  try {
+    if (ownerSuppressed.getStore()) {
+      if (details.operation === 'matrix.request' || details.operation === 'matrix.http') {
+        suppressedRequestObserver?.(error, ownerDiagnosticContext(error, details));
+      }
+      return;
+    }
     if (error instanceof TypingUpdateTimeout && (!error.repeated || details.operation === 'matrix.http')) return;
     ownerSink?.(error, ownerDiagnosticContext(error, details));
   }

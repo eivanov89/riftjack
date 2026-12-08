@@ -94,6 +94,21 @@ async function git(repo: string, args: string[], signal: AbortSignal, input?: st
   }
 }
 
+// Only promote GitHub's explicit repository/account denial into the chat result.
+// Other push failures can have an uncertain remote outcome.
+export function pushFailure(url: string, cause: unknown, fallback: string): PublicError {
+  const remote = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9-]+\/[a-z0-9_.-]+?)\/?$/i.exec(url);
+  const stderr = cause instanceof PublicError ? (cause.cause as { stderr?: unknown } | undefined)?.stderr : undefined;
+  if (remote && typeof stderr === 'string') {
+    const denial = /^(?:remote: |ERROR: )(?:ERROR: )?Permission to ([a-z0-9-]+\/[a-z0-9_.-]+) denied to ([a-z0-9-]+(?:\[bot\])?)\.\r?$/im.exec(stderr);
+    const repository = remote[1].replace(/\.git$/i, '');
+    if (denial && denial[1].replace(/\.git$/i, '').toLowerCase() === repository.toLowerCase()) {
+      return new PublicError(`GitHub denied write access to ${repository} for account ${denial[2]}.`, { cause });
+    }
+  }
+  return new PublicError(fallback, { cause });
+}
+
 async function destination(repo: string, remote: string, signal: AbortSignal) {
   const urls = (await git(repo, ['remote', 'get-url', '--push', '--all', remote], signal)).trim().split('\n');
   if (urls.length !== 1 || !urls[0]) throw new PublicError('Publication requires exactly one push URL.');
@@ -304,7 +319,7 @@ export async function pushReviewedBatch(review: PublishBatchReview, signal: Abor
       ...review.branches.map(b => '--force-with-lease=refs/heads/' + b.branch + ':' + (b.base ?? '')),
       '--', review.url, ...review.branches.map(b => b.head + ':refs/heads/' + b.branch)], signal);
   } catch (cause) {
-    throw new PublicError('Atomic publication was not confirmed. No non-atomic fallback or automatic retry was attempted. An interrupted push may have completed; check all destination branches before retrying. The server must support atomic push.', { cause });
+    throw pushFailure(review.url, cause, 'Atomic publication was not confirmed. No non-atomic fallback or automatic retry was attempted. An interrupted push may have completed; check all destination branches before retrying. The server must support atomic push.');
   }
 }
 
@@ -326,7 +341,7 @@ export async function pushReviewed(review: PublishReview, signal: AbortSignal, a
     await git(review.repository, ['-c', 'push.followTags=false', 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
       '--force-with-lease=refs/heads/' + review.branch + ':' + (review.base ?? ''), '--', review.url, review.head + ':refs/heads/' + review.branch], signal);
   } catch (cause) {
-    throw new PublicError('Publication was not confirmed. It may have reached the remote; check the destination before retrying. Nothing was retried automatically.', { cause });
+    throw pushFailure(review.url, cause, 'Publication was not confirmed. It may have reached the remote; check the destination before retrying. Nothing was retried automatically.');
   }
 }
 
