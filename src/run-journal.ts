@@ -51,7 +51,7 @@ export class RunJournal {
     const items = this.entries.filter(e => e.key === key).slice(-5).reverse();
     if (!items.length) return '';
     return '\n\nRecent connector runs (latest 5):\n' + items.map(e =>
-      `${e.id}: ${e.outcome ?? 'active'}; last stage: ${e.stage}; updated: ${new Date(e.updated).toISOString()}`).join('\n') +
+      `${e.outcome ?? 'active'}; last stage: ${e.stage}; updated: ${new Date(e.updated).toISOString()}`).join('\n') +
       '\nCompleted means the connector finished handling the run, not that the task succeeded. Interrupted, failed or cancelled runs may have made changes or sent messages. Inspect results before retrying; runs are never replayed from this journal.';
   }
 }

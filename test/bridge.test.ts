@@ -211,6 +211,8 @@ test('journal summaries stay in the exact room, sender and thread even for linke
   await f.bridge.handle('!dm:test', event());
   await f.bridge.handle('!dm:test', event('!status', '$status1'));
   assert.match(f.replies.at(-1)!, /Recent connector runs/);
+  const [run] = JSON.parse(readFileSync(base.file + '.runs', 'utf8')).entries;
+  assert.ok(!f.replies.at(-1)!.includes(run.id));
   for (const [room, e] of [
     ['!other:test', event('!status', '$status2')],
     ['!dm:test', { ...event('!status', '$status3'), sender: '@other:test' }],
