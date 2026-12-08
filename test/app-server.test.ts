@@ -34,6 +34,7 @@ test('RPC timeouts identify the operation without revealing parameters or unknow
   for (const method of ['thread/resume', 'private-method-secret']) {
     await assert.rejects(server.request(method, { token: 'private-parameter-secret' }, 10), error => {
       const message = errorMessage(error);
+      assert.equal((error as Error).name, 'TimeoutError');
       assert.match(message, /timed out waiting for/);
       assert.match(message, method === 'thread/resume' ? /thread\/resume/ : /for request/);
       assert.doesNotMatch(message, /private|Task failed: Error/);

@@ -1,3 +1,4 @@
+import { AppServer } from '../src/app-server.js';
 import { routingInstructions } from '../src/routing-instructions.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,7 +14,7 @@ import { configForWorkspace } from '../src/workspace.js';
 import { codexUsage } from '../src/codex-usage.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 import { codexModelOptions } from '../src/codex-models.js';
-import { CodexCyberPolicyError, ProviderNotice, UsageLimitError } from '../src/errors.js';
+import { CodexCyberPolicyError, ProviderNotice, PublicTimeoutError, UsageLimitError } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 
 function setup(t: { after(fn: () => void): void }, accountType = 'chatgpt') {
@@ -995,6 +996,39 @@ test('failed plugin installation reports uncertain state without retrying or cla
   assert.doesNotMatch(f.replies.at(-1)!, /Secret diagnostic/);
 });
 
+
+test('a transient error after plugin approval never starts another consent or install', async t => {
+  const f = setup(t);
+  const request = AppServer.prototype.request;
+  let installs = 0, decisions = 0;
+  t.mock.method(AppServer.prototype, 'request', function (this: AppServer, method: string, ...args: unknown[]) {
+    if (method !== 'plugin/install') return Reflect.apply(request, this, [method, ...args]);
+    installs++;
+    return Promise.reject(Object.assign(Error('lost plugin install response'), { code: 'EPIPE' }));
+  });
+  await assert.rejects(f.backend('codex', '!plugin install github', 'dm', signal(), '@owner:test', [],
+    async approval => {
+      assert.ok(approval.approve);
+      decisions++;
+      return approval.approve;
+    }), /installation was not confirmed/);
+  assert.equal(decisions, 1);
+  assert.equal(installs, 1);
+  assert.equal(f.calls().filter(call => call.method === 'plugin/read').length, 1);
+});
+
+test('a Codex initialization timeout retries before sending input once', async t => {
+  const f = setup(t);
+  const initialize = AppServer.prototype.initialize;
+  let starts = 0;
+  t.mock.method(AppServer.prototype, 'initialize', async function (this: AppServer) {
+    if (++starts === 1) throw new PublicTimeoutError('Codex initialization timed out');
+    await initialize.call(this);
+  });
+  await f.backend('codex', 'hello', 'dm', signal(), '@owner:test');
+  assert.equal(starts, 2);
+  assert.equal(f.calls().filter(call => call.method === 'turn/start').length, 1);
+});
 
 test('busy Codex conversations explain the conflict without resetting history or starting a turn', async t => {
   const f = setup(t);

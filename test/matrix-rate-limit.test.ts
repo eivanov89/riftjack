@@ -110,6 +110,72 @@ test('event cooldown queues other sends but allows authorization reads', async (
   assert.equal(sends, 3);
 });
 
+for (const phase of ['queued', 'retry', 'authorization'] as const) {
+  test(`resolved confirmation suppresses an encrypted reminder at ${phase}`, async () => {
+    const client = new Client();
+    const waiting = gate(), release = gate(), encrypted = gate();
+    Object.defineProperty(client, 'crypto', { value: {
+      encryptRoomEvent: async () => { encrypted.resolve(); return { ciphertext: 'sealed' }; },
+    } });
+    client.onWait = async () => { waiting.resolve(); await release.promise; };
+    let sends = 0, authorizations = 0, pending = true;
+    client.respond = async ([method]) => {
+      if (method === 'PUT' && ++sends === 1 && phase !== 'authorization') throw limited();
+      return { event_id: '$event' };
+    };
+    const blocker = phase === 'queued' ? client.sendRawEvent('!room:example.org', 'm.reaction', {}) : undefined;
+    if (blocker) await waiting.promise;
+    const reminder = client.sendGuardedEncryptedMessage('!room:example.org', { body: 'Still awaiting your response.' }, {
+      authorize: async () => {
+        await client.doRequest('GET', '/_matrix/client/v3/rooms/room/state');
+        if (++authorizations === 2 && phase === 'authorization') {
+          waiting.resolve();
+          await release.promise;
+        }
+      },
+      stillPending: () => pending,
+    });
+    await (phase === 'queued' ? encrypted.promise : waiting.promise);
+    pending = false;
+    release.resolve();
+    assert.equal(await reminder, false);
+    await blocker;
+    assert.equal(client.calls.filter(([, endpoint]) => endpoint.includes('/send/m.room.encrypted/')).length,
+      phase === 'retry' ? 1 : 0);
+    assert.equal(authorizations, phase === 'queued' ? 1 : 2);
+    assert.equal(await client.sendRawEvent('!room:example.org', 'm.reaction', {}), '$event');
+  });
+}
+
+test('still-pending encrypted reminder rechecks room authorization on retry', async () => {
+  const client = new Client();
+  const ciphertext = { ciphertext: 'sealed' };
+  Object.defineProperty(client, 'crypto', { value: { encryptRoomEvent: async () => ciphertext } });
+  let sends = 0, permitted = true;
+  client.respond = async ([method]) => {
+    if (method === 'PUT' && ++sends % 2 === 1) throw limited();
+    return { event_id: '$event' };
+  };
+  const withheld = new Error('Room access changed');
+  const remind = () => client.sendGuardedEncryptedMessage('!room:example.org', { body: 'Still awaiting your response.' }, {
+    authorize: async () => {
+      await client.doRequest('GET', '/_matrix/client/v3/rooms/room/state');
+      if (!permitted) throw withheld;
+    },
+    stillPending: () => true,
+  });
+  assert.equal(await remind(), true);
+  const sent = client.calls.filter(([method]) => method === 'PUT');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0][1], sent[1][1], 'retry must keep the encrypted transaction ID');
+  assert.match(sent[0][1], /\/send\/m\.room\.encrypted\//);
+  assert.equal(sent[0][3], ciphertext);
+  assert.equal(sent[1][3], ciphertext);
+  client.onWait = async () => { permitted = false; };
+  await assert.rejects(remind(), error => error === withheld);
+  assert.equal(sends, 3);
+});
+
 test('persistent 429 terminates, preserves its cause, and releases the event queue', async () => {
   const client = new Client(), error = limited();
   client.respond = async () => { throw error; };

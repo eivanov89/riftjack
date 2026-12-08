@@ -130,6 +130,15 @@ export function sessionKey(room: string, event: MatrixEvent) {
   return JSON.stringify([room, event.sender, relation?.rel_type === 'm.thread' ? relation.event_id : null]);
 }
 
+const RECOVERY_PAGE_SIZE = 25;
+type RecoveryRoute = (room: string, event: MatrixEvent) => Promise<boolean>;
+
+function recoveryPage(events: MatrixEvent[], requestedPage: number) {
+  const pages = Math.max(1, Math.ceil(events.length / RECOVERY_PAGE_SIZE));
+  const page = Math.min(requestedPage, pages);
+  return { page, pages, events: events.slice((page - 1) * RECOVERY_PAGE_SIZE, page * RECOVERY_PAGE_SIZE) };
+}
+
 export class Bridge {
   private active?: Active;
   private quotaCheck?: { controller: AbortController; key: string; sender: string };
@@ -137,23 +146,41 @@ export class Bridge {
   private draining = false;
   private retained = new Set<string>();
   private replaying = new Set<string>();
+  private delayedRecovery = new Map<string, RecoveryRoute>();
+  private recoveryOwns(eventId: string | undefined): boolean {
+    const o = this.options;
+    return eventId !== undefined && (this.replaying.has(eventId) ||
+      (!!o.recoverMessages && o.state.admittedMessage(o.botId, eventId)));
+  }
   private recoveryCode(event: MatrixEvent): string {
     return createHash('sha256').update(JSON.stringify([this.options.botId, event.event_id])).digest('hex').slice(0, 12);
   }
   private pausedMessages(key: string) {
-    return this.options.state.recoverable(this.options.botId).filter(m => m.attempted && !m.event.content?.[AGENT_TRIGGER] && !m.event.content?.[NOTICE] &&
+    return this.options.state.recoverable(this.options.botId).filter(m =>
+      (m.attempted || (!m.quota && this.delayedRecovery.has(m.event.event_id!))) &&
+      !m.event.content?.[AGENT_TRIGGER] && !m.event.content?.[NOTICE] &&
       sessionKey(m.room, m.event) === key && !this.active?.inputIds.includes(m.event.event_id!));
   }
-  private recoveryList(room: string, events: MatrixEvent[]): string {
+  private recoveryCleanupCode(key: string, page: number, ids: string[]): string {
+    return createHash('sha256').update(JSON.stringify([this.options.botId, key, page, [...ids].sort()])).digest('hex').slice(0, 12);
+  }
+  private recoveryList(room: string, key: string, events: MatrixEvent[], requestedPage = 1): string {
     if (!events.length) return 'No unfinished messages awaiting your choice in this conversation.';
+    const page = recoveryPage(events, requestedPage);
+    const navigation = [
+      ...(page.page > 1 ? ['!recover page ' + (page.page - 1)] : []),
+      ...(page.page < page.pages ? ['!recover page ' + (page.page + 1)] : []),
+    ];
     return ['These messages may already have produced replies or taken action. To retry one, send its command:',
-      ...events.map(e => {
+      ...(page.pages > 1 ? [`Page ${page.page} of ${page.pages}`] : []),
+      ...page.events.map(e => {
         const preview = this.options.shared?.(room)
           ? `https://matrix.to/#/${encodeURIComponent(room)}/${encodeURIComponent(e.event_id!)}`
           : (e.content?.body || e.content?.msgtype || '').replace(/\s+/g, ' ').trim().slice(0, 100);
         return `!recover ${this.recoveryCode(e)} — ${new Date(e.origin_server_ts!).toISOString().slice(0, 16).replace('T', ' ')} UTC — ${preview}`;
       }),
-      '', 'To dismiss all listed messages, send the command below.', '!recover cleanup'].join('\n');
+      ...navigation, '', 'To dismiss the messages on this page, send the command below.',
+      `!recover cleanup ${page.page} ${this.recoveryCleanupCode(key, page.page, page.events.map(e => e.event_id!))}`].join('\n');
   }
   private restartNotice?: { room: string; event: MatrixEvent; key: string; session: string };
   private admission = Promise.resolve();
@@ -211,7 +238,7 @@ export class Bridge {
         (!isMedia(event.content?.msgtype) && event.content?.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '').trim().startsWith('!'))) return;
     o.state.rememberMessage(o.botId, { room, event, feedback: false });
   }
-  async recoverMessages(route: (room: string, event: MatrixEvent) => Promise<boolean> = async () => true): Promise<void> {
+  async recoverMessages(route: RecoveryRoute = async () => true): Promise<void> {
     if (!this.options.recoverMessages || this.active || this.draining) return;
     const o = this.options, pending = o.state.recoverable(o.botId);
     this.draining = true;
@@ -222,30 +249,51 @@ export class Bridge {
         if (this.stopped || o.isStopping?.()) return;
         const { room, event } = message, key = sessionKey(room, event);
         o.state.removePending(o.botId, [event.event_id!]);
-        if (this.restartNotice?.key === (o.linkedSession?.(room, event) ?? key)) this.restartNotice = undefined;
         if (notified.has(key) || !event.sender || !o.isAuthorized(event.sender)) continue;
+        notified.add(key);
         try {
+          const linkedKey = o.linkedSession?.(room, event) ?? key;
+          if (this.restartNotice?.key === linkedKey) this.restartNotice = undefined;
           if (!(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) continue;
           const events = this.pausedMessages(key).map(m => m.event);
-          if (events.length) await this.reply(room, event, this.recoveryList(room, events));
-          notified.add(key);
-        } catch (error) { o.report(error); notified.add(key); }
+          if (events.length) await this.reply(room, event, this.recoveryList(room, key, events));
+        } catch (error) { o.report(error); }
       }
       for (const message of pending.filter(m => !m.attempted && !m.quota)) {
         if (this.stopped || o.isStopping?.()) break;
         const id = message.event.event_id!;
-        if (!o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted)) continue;
-        if (!message.event.sender || !o.isAuthorized(message.event.sender) || !(await route(message.room, message.event))) {
-          o.state.completeMessages(o.botId, [id]); continue;
-        }
-        o.state.removePending(o.botId, [id]);
-        this.replaying.add(id);
+        const canReplay = () => o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted && !m.quota);
+        if (!canReplay()) continue;
+        let routed: boolean;
         try {
-          await this.handleMessage(message.room, message.event, false, undefined, true);
-          if (!this.retained.has(id)) o.state.completeMessages(o.botId, [id]);
+          routed = !!message.event.sender && o.isAuthorized(message.event.sender) && await route(message.room, message.event);
+        } catch (error) {
+          o.report(error);
+          this.delayedRecovery.set(id, route);
+          o.state.removePending(o.botId, [id]);
+          continue;
         }
-        catch (error) { o.report(error); }
-        finally { this.replaying.delete(id); }
+        if (!routed) {
+          o.state.discardUnroutedMessage(o.botId, id);
+          // Keep accepted work in the journal for a later authorized recovery.
+          o.state.removePending(o.botId, [id]);
+          continue;
+        }
+        const { previous, admitted } = this.reserveAdmission();
+        this.replaying.add(id);
+        await previous;
+        try {
+          if (this.stopped || o.isStopping?.()) break;
+          if (!canReplay()) continue;
+          o.state.removePending(o.botId, [id]);
+          const result = await this.acceptMessage(message.room, message.event, false, undefined, true, [], admitted);
+          if (result !== 'duplicate' && !this.retained.has(id)) o.state.completeMessages(o.botId, [id]);
+        }
+        catch (error) {
+          if (canReplay()) this.delayedRecovery.set(id, route);
+          o.report(error);
+        }
+        finally { this.replaying.delete(id); admitted(); }
       }
     } finally { this.draining = false; void this.drainQueued().catch(o.report); }
   }
@@ -254,11 +302,12 @@ export class Bridge {
     // Locally created turns are never accepted from Matrix.
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE]) return;
     if (event.type === 'm.reaction') { await this.handleReaction(room, event); return; }
-    if (this.replaying.has(event.event_id!) ||
-        (o.recoverMessages && o.state.recoverable(o.botId).some(m => (m.attempted || m.quota) && m.event.event_id === event.event_id))) return;
+    if (this.recoveryOwns(event.event_id)) return;
     this.capture(room, event);
-    await this.handleMessage(room, event);
-    if (o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) o.state.completeMessages(o.botId, [event.event_id]);
+    const result = await this.handleMessage(room, event);
+    if (result !== 'duplicate' && o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) {
+      o.state.completeMessages(o.botId, [event.event_id]);
+    }
   }
 
   // A budgeted peer mention prepared by the conversation links. It runs in the
@@ -318,41 +367,55 @@ export class Bridge {
   }
 
   async drainQueued(): Promise<void> {
-    if ((!this.options.linkedSession && !this.options.recoverMessages) || this.draining || this.active || this.quotaCheck || this.stopped || this.options.isStopping?.()) return;
+    const o = this.options;
+    const hasWork = () => o.state.queued(o.botId) > 0 || !!o.state.nextQuotaMessage(o.botId);
+    const canDrain = () => !this.active && !this.quotaCheck && !this.stopped && !o.isStopping?.();
+    if ((!o.linkedSession && !o.recoverMessages) || this.draining || !canDrain() || !hasWork()) return;
     this.draining = true;
     try {
-      while (!this.active && !this.quotaCheck && !this.stopped && !this.options.isStopping?.()) {
-        const batch = this.options.state.dequeueBatch(this.options.botId);
-        const next = batch[0];
-        if (!next) {
-          const held = this.options.state.nextQuotaMessage(this.options.botId);
+      while (canDrain() && hasWork()) {
+        const { previous, admitted } = this.reserveAdmission();
+        await previous;
+        try {
+          if (!canDrain()) break;
+          // An earlier cancellation can remove queued messages before we take them.
+          const batch = o.state.dequeueBatch(o.botId);
+          const next = batch[0];
+          if (next) {
+            try { await this.acceptMessage(next.room, next.event, next.feedback, undefined, true, batch.map(m => m.event), admitted); }
+            catch (error) { o.report(error); }
+            continue;
+          }
+          const held = o.state.nextQuotaMessage(o.botId);
           if (!held?.quota) break;
-          const checking = this.options.state.quotaExhausted(this.options.botId);
-          await this.handleMessage(held.room, held.event, held.feedback, undefined, held.quota);
+          const checking = o.state.quotaExhausted(o.botId);
+          await this.acceptMessage(held.room, held.event, held.feedback, undefined, held.quota, [], admitted);
           // A concurrent stop or renewed quota failure leaves the event on disk.
-          if (this.options.state.nextQuotaMessage(this.options.botId) === held && (!checking || this.options.state.quotaExhausted(this.options.botId))) break;
-          continue;
-        }
-        try { await this.handleMessage(next.room, next.event, next.feedback, undefined, true, batch.map(m => m.event)); }
-        catch (error) { this.options.report(error); }
+          if (o.state.nextQuotaMessage(o.botId) === held && (!checking || o.state.quotaExhausted(o.botId))) break;
+        } finally { admitted(); }
       }
     } finally { this.draining = false; }
   }
 
-  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, fromQueue: boolean | QuotaScope = false, batch: MatrixEvent[] = []): Promise<void> {
-    // A watch is lower priority than a human message arriving during its
-    // privacy check. It must not reserve the human admission queue.
-    if (background) return this.acceptMessage(room, event, feedback, background, fromQueue, batch, () => {});
+  private reserveAdmission() {
     const previous = this.admission;
     let admitted!: () => void;
     this.admission = new Promise<void>(resolve => { admitted = resolve; });
+    return { previous, admitted };
+  }
+
+  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }): Promise<void | 'duplicate'> {
+    // A watch is lower priority than a human message arriving during its
+    // privacy check. It must not reserve the human admission queue.
+    if (background) return this.acceptMessage(room, event, feedback, background, false, [], () => {});
+    const { previous, admitted } = this.reserveAdmission();
     await previous;
-    try { await this.acceptMessage(room, event, feedback, background, fromQueue, batch, admitted); }
+    try { return await this.acceptMessage(room, event, feedback, undefined, false, [], admitted); }
     finally { admitted(); }
   }
 
   private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
-    fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, manualRetry = false): Promise<void> {
+    fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, retryMode?: 'attempted' | 'unrouted'): Promise<void | 'duplicate'> {
     const o = this.options;
     const quotaReplay = typeof fromQueue === 'object' ? fromQueue : undefined;
     const discardQuotaReplay = () => {
@@ -361,9 +424,11 @@ export class Bridge {
         this.retained.delete(event.event_id);
       }
     };
-    if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) {
-      discardQuotaReplay(); return;
-    }
+    const rejectedReplay = (): void | 'duplicate' => {
+      if (quotaReplay) discardQuotaReplay();
+      else if (fromQueue && o.recoverMessages && event.event_id && o.state.admittedMessage(o.botId, event.event_id)) return 'duplicate';
+    };
+    if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId) return rejectedReplay();
     const media = isMedia(event.content?.msgtype);
     if (event.type !== 'm.room.message' || (event.content?.msgtype !== 'm.text' && !media) || !event.event_id) return;
     if (!Number.isFinite(event.origin_server_ts) || (!fromQueue && !background && event.origin_server_ts! < o.since)) return;
@@ -371,9 +436,12 @@ export class Bridge {
     const body = !media && event.content?.['m.relates_to']?.['m.in_reply_to']
       ? event.content.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '') : event.content?.body;
     let prompt = body?.trim() || (media ? 'An attachment was sent. Describe what you can inspect, or ask what to do with it.' : '');
-    if (!prompt || !(await o.isPrivateRoom(room, event.sender)) || !o.isAuthorized(event.sender)) {
+    if (!prompt) {
       discardQuotaReplay(); return;
     }
+    const privateConversation = await o.isPrivateRoom(room, event.sender);
+    if (!fromQueue && !background && this.recoveryOwns(event.event_id)) return 'duplicate';
+    if (!privateConversation || !o.isAuthorized(event.sender)) return rejectedReplay();
     let previouslyAttempted = false;
     if (quotaReplay) {
       const held = o.state.nextQuotaMessage(o.botId);
@@ -390,11 +458,15 @@ export class Bridge {
       if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
     } else if (!fromQueue) {
-      if (!o.state.claim(JSON.stringify([o.botId, event.event_id]))) return;
+      if (!o.state.claimMessage(o.botId, event.event_id)) return 'duplicate';
       if (!feedback && !event.content?.[AGENT_TRIGGER] && !prompt.startsWith('!')) o.accepted?.(room, event);
     }
     const automatic = background || fromQueue || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE] === 'reaction';
-    if (automatic && !manualRetry && o.state.quotaExhausted(o.botId)) {
+    if (retryMode && (this.busy || this.stopped || o.isStopping?.())) {
+      admitted();
+      return this.reply(room, event, 'Wait until the bot is idle, then retry this command.');
+    }
+    if (automatic && retryMode !== 'attempted' && o.state.quotaExhausted(o.botId)) {
       const key = o.linkedSession?.(room, event) ?? sessionKey(room, event);
       if (!background && !quotaReplay) {
         const session = o.state.session(key)[o.kind as 'codex' | 'claude' | 'pi'];
@@ -421,24 +493,52 @@ export class Bridge {
     const key = sessionKey(room, event);
     const backendKey = o.linkedSession?.(room, event) ?? key;
     if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
-      const held = this.pausedMessages(key);
-      if (prompt === '!recover') return this.reply(room, event, this.recoveryList(room, held.map(m => m.event)));
-      if (prompt === '!recover cleanup') {
-        if (!held.length) return this.reply(room, event, this.recoveryList(room, []));
-        const ids = held.map(m => m.event.event_id!);
+      // Serialize recovery decisions, but let other commands proceed during delivery.
+      const replyToRecovery = (text: string) => {
+        admitted();
+        return this.reply(room, event, text);
+      };
+      const paused = this.pausedMessages(key);
+      const held = paused.map(m => m.event);
+      const navigation = /^!recover page ([1-9][0-9]{0,8})$/.exec(prompt);
+      if (prompt === '!recover' || navigation) {
+        return replyToRecovery(this.recoveryList(room, key, held, navigation ? Number(navigation[1]) : 1));
+      }
+      const cleanup = /^!recover cleanup(?: ([1-9][0-9]{0,8}) ([0-9a-f]{12}))?$/.exec(prompt);
+      if (cleanup) {
+        const page = recoveryPage(held, cleanup[1] ? Number(cleanup[1]) : 1);
+        const ids = page.events.map(event => event.event_id!);
+        if (!ids.length || cleanup[2] !== this.recoveryCleanupCode(key, page.page, ids)) {
+          return replyToRecovery(this.recoveryList(room, key, held, page.page));
+        }
         o.state.completeMessages(o.botId, ids);
-        for (const id of ids) this.retained.delete(id);
-        return this.reply(room, event, `Dismissed ${ids.length} unfinished message${ids.length === 1 ? '' : 's'} in this conversation.`);
+        for (const id of ids) {
+          this.retained.delete(id);
+          this.delayedRecovery.delete(id);
+        }
+        return replyToRecovery(`Dismissed ${ids.length} unfinished message${ids.length === 1 ? '' : 's'} in this conversation.`);
       }
       const code = /^!recover ([0-9a-f]{12})$/.exec(prompt)?.[1];
-      const matches = held.filter(m => this.recoveryCode(m.event) === code);
-      if (matches.length !== 1) return this.reply(room, event, 'No matching unfinished message. Send !recover in the original conversation.');
+      const matches = paused.filter(message => this.recoveryCode(message.event) === code);
+      if (matches.length !== 1) return replyToRecovery('No matching unfinished message. Send !recover in the original conversation.');
       // Keep the admission slot until the original input has reserved the bot.
       // Its own event carries the attachment, reply target and thread.
-      return this.acceptMessage(room, matches[0].event, false, undefined, true, [], admitted, true);
-    }
-    if (manualRetry && (this.busy || this.stopped || o.isStopping?.())) {
-      return this.reply(room, event, 'Wait until the bot is idle, then retry this command.');
+      const message = matches[0], id = message.event.event_id!;
+      const route = message.attempted ? undefined : this.delayedRecovery.get(id);
+      if (!route) return this.acceptMessage(room, message.event, false, undefined, true, [], admitted, 'attempted');
+      this.replaying.add(id);
+      try {
+        let routed = false;
+        try { routed = await route(room, message.event); }
+        catch (error) { o.report(error); }
+        if (!routed) return replyToRecovery('The original message cannot be routed right now. Send !recover to try again.');
+        return await this.acceptMessage(room, message.event, false, undefined, true, [], admitted, 'unrouted');
+      } finally {
+        this.replaying.delete(id);
+        if (!o.state.recoverable(o.botId).some(m => m.event.event_id === id && !m.attempted && !m.quota)) {
+          this.delayedRecovery.delete(id);
+        }
+      }
     }
     // Room-state requests may finish out of order. Preserve incoming admission
     // order, then release before any model work so controls/steering can proceed.
@@ -672,7 +772,7 @@ export class Bridge {
       for (const input of batch.length ? batch : [event]) attachments.push(...await this.receive(room, input, current));
       const initialPrompt = batch.length > 1 ? 'Queued messages from the same human in this conversation, in order:\n'
         + JSON.stringify(batch.map(e => ({ id: e.event_id, text: e.content?.body, type: e.content?.msgtype }))) : prompt;
-      let next: Followup | undefined = { prompt: manualRetry
+      let next: Followup | undefined = { prompt: retryMode === 'attempted'
         ? 'The sender selected this message for recovery. Its previous turn did not finish successfully. It may have performed actions or sent replies already. Inspect the existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original message follows:\n\n' + initialPrompt
         : previouslyAttempted ? 'Quota recovery: this input previously reached a provider limit. Check any actions or replies already made before continuing. Original input follows:\n\n' + initialPrompt
         : initialPrompt, event, attachments };
@@ -966,10 +1066,10 @@ export class Bridge {
         o.state.holdForQuota(o.botId, quotaFailure.scope, current.inputIds, quotaFailure.origin, quotaFailure.retryAt);
         if (newlyExhausted) await this.notifyQuotaWaiters(true);
       }
-      // The backend explicitly declined these updates. Deliver them as fresh
-      // turns even if their predecessor failed, without rerunning that input.
       if (o.recoverMessages && !current.cancelled && !this.stopped && !o.isStopping?.() && o.isAuthorized(current.sender)) {
-        o.state.requeueUnsent(o.botId, current.followups.map(f => f.event.event_id!));
+        const followups = current.followups.map(f => f.event.event_id!);
+        if (timedOut && !quotaFailure) o.state.setAttempted(o.botId, followups, true);
+        else o.state.requeueUnsent(o.botId, followups);
       }
       const plainNotice = error instanceof ProviderNotice;
       if (plainNotice || current.cancelled || current.sender === o.owner) withoutOwnerDiagnostics(() => o.report(error));

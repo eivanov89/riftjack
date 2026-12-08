@@ -7,7 +7,7 @@ import { AGENT_TRIGGER, NOTICE, type MatrixEvent } from './bridge.js';
 export type Session = { codex?: string; codexInstructionsHash?: string; pi?: string; piReport?: EngineReport; claude?: string; grok?: string; codexReport?: EngineReport; claudeReport?: EngineReport; codexCheckpoint?: CheckpointState; claudeCheckpoint?: CheckpointState };
 export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
 export type QuotaScope = { key: string; session?: string };
-type Recoverable = Pending & { attempted: boolean; quota?: QuotaScope; requestedQuotaCheck?: true };
+type Recoverable = Pending & { attempted: boolean; admitted?: boolean; quota?: QuotaScope; requestedQuotaCheck?: true };
 type TurnReactionState = { room: string; eventId: string };
 type Data = { quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
 
@@ -114,6 +114,24 @@ export class State {
     }
     this.save();
   }
+  admittedMessage(bot: string, id: string): boolean {
+    const saved = this.data.messages?.[bot]?.find(message => message.event.event_id === id);
+    // Older journals recorded admission in the seen cache and pending queue.
+    return !!(saved && (saved.admitted || saved.attempted || saved.quota ||
+      this.data.seen.includes(JSON.stringify([bot, id])) ||
+      this.data.pending?.[bot]?.some(message => message.event.event_id === id)));
+  }
+  claimMessage(bot: string, id: string): boolean {
+    const key = JSON.stringify([bot, id]);
+    if (this.data.seen.includes(key) || this.admittedMessage(bot, id)) return false;
+    const saved = this.data.messages?.[bot]?.find(message => message.event.event_id === id);
+    if (saved) saved.admitted = true;
+    return this.claim(key);
+  }
+  discardUnroutedMessage(bot: string, id: string): void {
+    if (this.admittedMessage(bot, id)) return;
+    this.completeMessages(bot, [id]);
+  }
   completeMessages(bot: string, ids: string[]) {
     if (this.data.messages?.[bot]) this.data.messages[bot] = this.data.messages[bot].filter(m => !ids.includes(m.event.event_id!));
     if (this.data.pending?.[bot]) this.data.pending[bot] = this.data.pending[bot].filter(m => !ids.includes(m.event.event_id!));
@@ -124,9 +142,19 @@ export class State {
     this.data.seen = this.data.seen.slice(-10_000); this.save();
   }
   removePending(bot: string, ids: string[]) {
-    if (!this.data.pending?.[bot]?.some(m => ids.includes(m.event.event_id!))) return;
-    this.data.pending[bot] = this.data.pending[bot].filter(m => !ids.includes(m.event.event_id!));
+    const queue = this.data.pending?.[bot];
+    const removed = queue?.filter(message => ids.includes(message.event.event_id!));
+    if (!queue || !removed?.length) return;
+    this.rememberPendingAdmission(bot, removed);
+    this.data.pending![bot] = queue.filter(message => !ids.includes(message.event.event_id!));
     this.save();
+  }
+  private rememberPendingAdmission(bot: string, pending: Pending[]) {
+    // Upgrade older records before removing their queue entry.
+    const ids = new Set(pending.map(message => message.event.event_id));
+    for (const message of this.data.messages?.[bot] ?? []) {
+      if (ids.has(message.event.event_id)) message.admitted = true;
+    }
   }
   cancelMessages(bot: string, room: string, sender: string, thread: string | null) {
     const ids = this.recoverable(bot).filter(m => {
@@ -173,6 +201,7 @@ export class State {
       if (batch.length && size + nextSize > 12_000) break;
       batch.push(queue.shift()!); size += nextSize;
     }
+    this.rememberPendingAdmission(bot, batch);
     this.save(); return batch;
   }
   queued(bot: string): number { return this.data.pending?.[bot]?.length ?? 0; }

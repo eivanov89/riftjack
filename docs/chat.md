@@ -192,7 +192,7 @@ Claude steers updates from the active conversation into the running task when it
 
 **Codex steering:** while a Codex bot is working, send another message in the same room/thread from the same Matrix account. The connector delivers it to the active task with Codex App Server's `turn/steer`; it does not cancel or restart the task. Text, images, files, and audio attachments can all accompany an update. You receive an acknowledgement after Codex accepts it. During startup, updates wait until the active turn is ready. If the task has already finished, the message runs as the next turn in the same conversation. At most 10 updates/follow-ups can await delivery at once; each text/caption is limited to 16,000 characters. Delivery is serialized, and duplicate Matrix events are ignored.
 
-Messages from a different account, room, thread, or bot cannot steer the current task. Different bots can run in parallel, but each bot has only one active task. Codex and Claude bots queue other-room messages for separate turns. `!reset` requires an idle bot; `!cancel` stops the current task and discards pending follow-ups. The task timeout covers steering and any immediate follow-ups; sending updates does not reset it. If the backend declines a live update before delivery, the bridge queues it for the next turn. If delivery is uncertain, the connector reports it immediately and offers a manual retry.
+Messages from a different account, room, thread, or bot cannot steer the current task. Different bots can run in parallel, but each bot has only one active task. Codex and Claude bots queue other-room messages for separate turns. `!reset` requires an idle bot; `!cancel` stops the current task and discards pending follow-ups. The task timeout covers steering and any immediate follow-ups; sending updates does not reset it. If the backend declines a live update before delivery, the bridge queues it for the next turn. If a task times out or delivery is uncertain, its unfinished follow-ups remain available for manual retry.
 
 The connector uses the Codex App Server JSONL protocol over private stdio pipes, including `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, and `turn/interrupt`. Existing Codex conversation IDs remain usable. This stdio transport opens no server port; connector MCP tools separately use authenticated loopback HTTP listeners during a task. The App Server account must report ChatGPT authentication before a turn can start.
 
@@ -255,9 +255,11 @@ messages are not imported.
 Messages remain recoverable until their turn and final reply delivery succeed.
 A deliberate `NO_REPLY` in a shared room also completes a message. After a failed or interrupted attempt, the original sender can send
 `!recover` in the same room and thread to see the saved messages and
-`!recover ID` to retry one while the bot is idle. To dismiss all messages on your
-list, send `!recover cleanup` in that conversation. It also works during a task
-and preserves the active turn and queued inputs. Restart lists the choices
+`!recover ID` to retry one while the bot is idle. Use `!recover page N` to browse
+the list. To dismiss the messages on a page, send the cleanup command shown
+for that page. If the page changes, the bot shows it again for confirmation.
+Cleanup works during a task and preserves the active turn and queued inputs.
+Restart lists the choices
 without submitting them to the agent. Known transient backend startup failures
 get one immediate retry before the prompt is submitted.
 `!cancel` discards unfinished messages in that conversation, including messages

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { retryUnsentInput } from '../src/input-delivery.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, type MatrixEvent } from '../src/bridge.js';
@@ -15,6 +15,11 @@ const event = (id: string, body = id): MatrixEvent => ({ type: 'm.room.message',
 function retry(id: string, commandId = '$retry') {
   const code = createHash('sha256').update(JSON.stringify([bot, id])).digest('hex').slice(0, 12);
   return event(commandId, '!recover ' + code);
+}
+function cleanupCommand(text: string): string {
+  const command = text.split('\n').at(-1)!;
+  assert.match(command, /^!recover cleanup [1-9][0-9]* [0-9a-f]{12}$/);
+  return command;
 }
 function gate() { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; }
 function fixture(t: { after(fn: () => void): void }) {
@@ -46,7 +51,7 @@ test('failed turn survives a fresh State and Bridge, waits for explicit retry in
   await second.bridge.recoverMessages();
   assert.deepEqual(second.prompts, [] as string[]);
   assert.match(second.replies[0], /!recover [a-f0-9]{12}.*Continue the change/);
-  assert.equal(second.replies[0].split('\n').at(-1), '!recover cleanup');
+  cleanupCommand(second.replies[0]);
   await second.bridge.handle(room, original); // A Matrix redelivery must leave the choice intact.
   await second.bridge.handle(room, retry('$1', '$wrongThread'));
   assert.equal(second.prompts.length, 0);
@@ -296,6 +301,46 @@ test('recovery is available immediately after failure without a restart; cancell
   assert.equal(calls, 2); assert.equal(f.state.recoverable(bot).length, 0);
 });
 
+test('a delayed recovery response does not block cancellation', async t => {
+  for (const action of ['list', 'confirmed cleanup']) {
+    await t.test(action, async t => {
+      const ready = gate(), responding = gate(), releaseReply = gate();
+      let active: AbortSignal | undefined, list = '';
+      const f = fixture(t).create({
+        run: async (_mode, _prompt, _key, signal) => {
+          active = signal;
+          ready.resolve();
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+          return 'done';
+        },
+        reply: async (_room, input, text) => {
+          if (input.event_id === '$list') list = text;
+          if (input.event_id === '$blockedReply') {
+            responding.resolve();
+            await releaseReply.promise;
+          }
+        },
+      });
+      f.bridge.capture(room, event('$held'));
+      f.state.setAttempted(bot, ['$held'], true);
+      await f.bridge.handle(room, event('$list', '!recover'));
+      const command = action === 'list' ? '!recover' : cleanupCommand(list);
+      const running = f.bridge.handle(room, event('$active'));
+      await ready.promise;
+      const recovering = f.bridge.handle(room, event('$blockedReply', command));
+      await responding.promise;
+      const cancelling = f.bridge.handle(room, event('$cancel', '!cancel'));
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(active?.aborted, true);
+      } finally {
+        releaseReply.resolve();
+        await Promise.all([recovering, cancelling, running]);
+      }
+    });
+  }
+});
+
 test('cleanup dismisses only listed messages and preserves active and offline inputs across restart', async t => {
   const { create } = fixture(t);
   const first = create({ isAuthorized: () => true, run: async () => { throw Error('interrupted'); } });
@@ -317,8 +362,8 @@ test('cleanup dismisses only listed messages and preserves active and offline in
   await current.bridge.handle(room, event('$queued'));
   current.bridge.capture(room, event('$offline'));
   await current.bridge.handle(room, event('$list', '!recover'));
-  assert.equal(current.replies.at(-1)!.split('\n').at(-1), '!recover cleanup');
-  await current.bridge.handle(room, event('$cleanup', '!recover cleanup'));
+  const cleanup = cleanupCommand(current.replies.at(-1)!);
+  await current.bridge.handle(room, event('$cleanup', cleanup));
   assert.match(current.replies.at(-1)!, /Dismissed 2/);
   assert.ok(current.bridge.busy);
   assert.deepEqual(current.state.recoverable(bot).map(m => m.event.event_id).sort(),
@@ -335,6 +380,182 @@ test('cleanup dismisses only listed messages and preserves active and offline in
     ['$otherRoom', '$otherSender', '$threadInput']);
   await restarted.bridge.handle(room, retry('$held1'));
   assert.match(restarted.replies.at(-1)!, /No matching unfinished message/);
+});
+
+test('a detached conversation does not prevent other rooms from recovering', async t => {
+  const { create } = fixture(t), offline = '!offline:example.com', removed = '!removed:example.com';
+  const first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(removed, event('$removed'));
+  await first.bridge.handle(room, event('$held'));
+  first.bridge.capture(offline, event('$offline'));
+  const reports: unknown[] = [];
+  const second = create({
+    linkedSession: candidate => {
+      if (candidate === removed) throw Error('This conversation is not linked');
+      return candidate;
+    },
+    report: error => reports.push(error),
+  });
+  await second.bridge.recoverMessages();
+  assert.equal(reports.length, 1);
+  assert.deepEqual(second.prompts, ['$offline']);
+  assert.match(second.replies[0], /\$held/);
+  assert.doesNotMatch(second.replies.join(''), /\$removed/);
+  assert.deepEqual(second.state.recoverable(bot).map(m => m.event.event_id), ['$removed', '$held']);
+});
+
+test('an offline routing lookup failure keeps the input and allows later rooms to recover', async t => {
+  const { create } = fixture(t), offlineRoom = '!offline:example.com';
+  const first = create();
+  const original = event('$lookup');
+  first.bridge.capture(offlineRoom, original);
+  first.bridge.capture(room, event('$next'));
+  const reports: unknown[] = [];
+  const second = create({ report: error => reports.push(error) });
+  const failure = Error('room state temporarily unavailable');
+  let routing = 'unavailable';
+
+  await second.bridge.recoverMessages(async (candidate, input) => {
+    if (candidate !== offlineRoom) return true;
+    assert.deepEqual(input, original);
+    if (routing === 'unavailable') throw failure;
+    return routing === 'allowed';
+  });
+
+  assert.deepEqual(reports, [failure]);
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.deepEqual(second.state.recoverable(bot).map(message => message.event.event_id), ['$lookup']);
+
+  await second.bridge.handle(offlineRoom, event('$list', '!recover'));
+  assert.match(second.replies.at(-1)!, /!recover [0-9a-f]{12} .*\$lookup/);
+  await second.bridge.handle(room, retry('$lookup', '$wrongRoom'));
+  assert.match(second.replies.at(-1)!, /No matching unfinished message/);
+  routing = 'denied';
+  await second.bridge.handle(offlineRoom, retry('$lookup', '$denied'));
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.equal(second.state.recoverable(bot)[0].attempted, false);
+
+  routing = 'allowed';
+  await Promise.all([
+    second.bridge.handle(offlineRoom, retry('$lookup', '$retryOnce')),
+    second.bridge.handle(offlineRoom, retry('$lookup', '$retryAgain')),
+  ]);
+  await second.bridge.handle(offlineRoom, original);
+  assert.deepEqual(second.prompts, ['$next', '$lookup']);
+  assert.equal(second.state.recoverable(bot).length, 0);
+});
+
+test('a private room lookup failure can be recovered without restarting', async t => {
+  const { create } = fixture(t), offlineRoom = '!offline:example.com';
+  const first = create(), original = event('$lookup');
+  first.bridge.capture(offlineRoom, original);
+  first.bridge.capture(room, event('$next'));
+  const reports: unknown[] = [], failure = Error('room state temporarily unavailable');
+  let available = false;
+  const second = create({
+    report: error => reports.push(error),
+    isPrivateRoom: async candidate => {
+      if (candidate === offlineRoom && !available) throw failure;
+      return true;
+    },
+  });
+
+  await second.bridge.recoverMessages();
+  assert.deepEqual(reports, [failure]);
+  assert.deepEqual(second.prompts, ['$next']);
+  assert.equal(second.state.recoverable(bot)[0].attempted, false);
+
+  available = true;
+  await second.bridge.handle(offlineRoom, event('$list', '!recover'));
+  assert.match(second.replies.at(-1)!, /!recover [0-9a-f]{12} .*\$lookup/);
+  await second.bridge.handle(offlineRoom, retry('$lookup'));
+  await second.bridge.handle(offlineRoom, original);
+  assert.deepEqual(second.prompts, ['$next', '$lookup']);
+  assert.equal(second.state.recoverable(bot).length, 0);
+});
+
+test('a stale cleanup command preserves inputs that failed after the list was shown', async t => {
+  const { create } = fixture(t);
+  const first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(room, event('$first'));
+  const current = create({ run: async () => { throw Error('interrupted'); } });
+  await current.bridge.handle(room, event('$list', '!recover'));
+  const original = cleanupCommand(current.replies.at(-1)!);
+  await current.bridge.handle(room, event('$later'));
+  await current.bridge.handle(room, event('$staleCleanup', original));
+  const latest = cleanupCommand(current.replies.at(-1)!);
+  assert.notEqual(latest, original);
+  assert.deepEqual(current.state.recoverable(bot).map(m => m.event.event_id), ['$first', '$later']);
+  await current.bridge.handle(room, event('$confirmedCleanup', latest));
+  assert.match(current.replies.at(-1)!, /Dismissed 2/);
+  assert.equal(current.state.recoverable(bot).length, 0);
+});
+
+test('a redelivered claimed follow-up stays available during recovery notices', async t => {
+  const { create } = fixture(t), first = create();
+  first.bridge.capture(room, event('$held'));
+  first.state.setAttempted(bot, ['$held'], true);
+  const queued = event('$queued');
+  first.bridge.capture(room, queued);
+  assert.ok(first.state.claim(JSON.stringify([bot, '$queued'])));
+  const awaitingNotice = gate(), noticeSent = gate();
+  const second = create({ reply: async (_room, _event, text) => {
+    if (/^These messages/.test(text)) {
+      awaitingNotice.resolve();
+      await noticeSent.promise;
+    }
+  } });
+  const recovering = second.bridge.recoverMessages();
+  await awaitingNotice.promise;
+  await second.bridge.handle(room, queued);
+  assert.ok(second.state.recoverable(bot).some(m => m.event.event_id === '$queued'));
+  noticeSent.resolve();
+  await recovering;
+  assert.deepEqual(second.prompts, ['$queued']);
+});
+
+test('a timed out turn keeps its declined updates for manual recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { create } = fixture(t), ready = gate();
+  const calls: string[] = [];
+  const f = create({ timeoutMs: 1000, steer: async () => false, run: async (_kind, prompt, _key, signal) => {
+    calls.push(prompt);
+    ready.resolve();
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    signal.throwIfAborted();
+    return '';
+  } });
+  const running = f.bridge.handle(room, event('$original'));
+  await ready.promise;
+  await f.bridge.handle(room, event('$deferred'));
+  t.mock.timers.tick(1000);
+  await running;
+  assert.deepEqual(calls, ['$original']);
+  assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]),
+    [['$original', true], ['$deferred', true]]);
+  assert.equal(f.state.queued(bot), 0);
+});
+
+test('paged recovery keeps its cleanup command below the response limit and dismisses only that page', async t => {
+  const { create, file } = fixture(t);
+  create();
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  state.messages = { [bot]: Array.from({ length: 675 }, (_, i) => ({
+    room, event: event('$saved' + i, 'x'.repeat(100)), attempted: true, feedback: false,
+  })) };
+  writeFileSync(file, JSON.stringify(state));
+  const f = create();
+  await f.bridge.handle(room, event('$list', '!recover'));
+  assert.match(f.replies.at(-1)!, /Page 1 of 27/);
+  assert.ok(f.replies.at(-1)!.length < 10_000);
+  assert.match(f.replies.at(-1)!, /!recover page 2/);
+  await f.bridge.handle(room, event('$list2', '!recover page 2'));
+  assert.match(f.replies.at(-1)!, /Page 2 of 27/);
+  await f.bridge.handle(room, event('$cleanup2', cleanupCommand(f.replies.at(-1)!)));
+  assert.match(f.replies.at(-1)!, /Dismissed 25/);
+  const remaining = f.state.recoverable(bot);
+  assert.equal(remaining.length, 650);
+  assert.equal(remaining[25].event.event_id, '$saved50');
 });
 
 test('a pending restart notice cannot start the agent on its paused conversation', async t => {
@@ -361,4 +582,192 @@ test('a definitely unsent follow-up runs immediately when its predecessor fails'
   while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(prompts, ['first', 'second']);
   assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$first', true]]);
+});
+
+test('an earlier cancellation removes follow-ups requeued while it checks room access', async t => {
+  const ready = gate(), finish = gate(), checking = gate(), allowCancel = gate();
+  const prompts: string[] = [];
+  let checkCancel = false;
+  const f = fixture(t).create({
+    steer: async () => false,
+    isPrivateRoom: async () => {
+      if (checkCancel) {
+        checkCancel = false;
+        checking.resolve();
+        await allowCancel.promise;
+      }
+      return true;
+    },
+    run: async (_mode, prompt) => {
+      prompts.push(prompt);
+      if (prompt === 'first') { ready.resolve(); await finish.promise; throw Error('turn failed'); }
+      return 'done';
+    },
+  });
+  const first = f.bridge.handle(room, event('$first', 'first'));
+  await ready.promise;
+  await f.bridge.handle(room, event('$followup', 'follow-up'));
+  assert.match(f.replies.at(-1)!, /processed next/);
+  checkCancel = true;
+  const cancelling = f.bridge.handle(room, event('$cancel', '!cancel'));
+  await checking.promise;
+  try {
+    finish.resolve();
+    await first;
+    assert.equal(f.state.queued(bot), 1);
+  } finally {
+    allowCancel.resolve();
+    await cancelling;
+    while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.match(f.replies.at(-1)!, /Cancelled .* unfinished message/);
+  assert.deepEqual(prompts, ['first']);
+  assert.equal(f.state.recoverable(bot).length, 0);
+});
+
+test('an acknowledged unsent update survives rejected redelivery and restart', async t => {
+  const { create } = fixture(t), ready = gate(), finish = gate();
+  const live = create({ kind: 'pi', steer: async () => false, run: async (_mode, _prompt, _key, signal) => {
+    ready.resolve();
+    await finish.promise;
+    signal.throwIfAborted();
+    return 'done';
+  } });
+  const running = live.bridge.handle(room, event('$active'));
+  await ready.promise;
+  const update = event('$update', 'Queued update');
+  try {
+    await live.bridge.handle(room, update);
+    assert.match(live.replies.at(-1)!, /processed next/);
+    assert.equal(live.state.recoverable(bot).find(m => m.event.event_id === '$update')?.attempted, false);
+    live.bridge.capture(room, update);
+    live.state.discardUnroutedMessage(bot, '$update');
+  } finally {
+    live.bridge.stop();
+    finish.resolve();
+    await running;
+  }
+
+  const deniedRoute = create();
+  await deniedRoute.bridge.recoverMessages(async () => false);
+  assert.deepEqual(deniedRoute.prompts, []);
+  const deniedRoom = create({ isPrivateRoom: async () => false });
+  await deniedRoom.bridge.recoverMessages();
+  assert.deepEqual(deniedRoom.prompts, []);
+  assert.equal(deniedRoom.state.recoverable(bot).find(m => m.event.event_id === '$update')?.attempted, false);
+
+  const allowed = create();
+  await allowed.bridge.recoverMessages();
+  await allowed.bridge.handle(room, update);
+  assert.deepEqual(allowed.prompts, ['Queued update']);
+});
+
+test('legacy queued input stays admitted after a startup privacy refusal', async t => {
+  const { create, file } = fixture(t);
+  const saved = { room, event: event('$legacy', 'Legacy queued message'), feedback: false };
+  writeFileSync(file, JSON.stringify({
+    version: 1, sessions: {}, seen: [],
+    pending: { [bot]: [saved] },
+    messages: { [bot]: [{ ...saved, attempted: false }] },
+  }));
+  const denied = create({ isPrivateRoom: async () => false });
+  await denied.bridge.recoverMessages();
+  assert.deepEqual(denied.prompts, []);
+  assert.equal(denied.state.queued(bot), 0);
+
+  const restored = create();
+  assert.equal(restored.state.admittedMessage(bot, '$legacy'), true);
+  await restored.bridge.recoverMessages();
+  await restored.bridge.handle(room, saved.event);
+  assert.deepEqual(restored.prompts, ['Legacy queued message']);
+});
+
+test('startup recovery rechecks cancellation and authorization after waiting for admission', async t => {
+  for (const action of ['cancel', 'revoke'] as const) {
+    await t.test(action, async t => {
+      const { create } = fixture(t), seed = create();
+      seed.bridge.capture(room, event('$saved', 'Already admitted'));
+      assert.equal(seed.state.claimMessage(bot, '$saved'), true);
+      const checking = gate(), release = gate(), routing = gate();
+      let authorized = true;
+      const guarded = create({
+        isAuthorized: () => authorized,
+        isPrivateRoom: async () => { checking.resolve(); await release.promise; return true; },
+      });
+      const command = guarded.bridge.handle(room, event('$control', action === 'cancel' ? '!cancel' : '!status'));
+      await checking.promise;
+      const recovery = guarded.bridge.recoverMessages(async () => { routing.resolve(); return true; });
+      await routing.promise;
+      if (action === 'revoke') authorized = false;
+      release.resolve();
+      await Promise.all([command, recovery]);
+      assert.deepEqual(guarded.prompts, []);
+
+      const restored = create();
+      await restored.bridge.recoverMessages();
+      assert.deepEqual(restored.prompts, action === 'cancel' ? [] : ['Already admitted']);
+    });
+  }
+});
+
+test('a failed Matrix room-state check still suppresses restart work for a paused session', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
+  await first.bridge.handle(room, event('$held'));
+  first.state.update(JSON.stringify([room, owner, null]), { codex: 'session' });
+  let lookups = 0;
+  const second = create({ isPrivateRoom: async () => {
+    if (++lookups === 1) throw Error('temporary Matrix outage');
+    return true;
+  } });
+  second.bridge.scheduleRestart('boot', room, owner, 'session');
+  await second.bridge.recoverMessages();
+  await second.bridge.resumeRestart();
+  assert.equal(lookups, 1);
+  assert.deepEqual(second.prompts, []);
+  assert.equal(second.state.recoverable(bot).length, 1);
+});
+
+test('recovery takes ownership from a redelivery still checking room state', async t => {
+  const checking = gate(), authorized = gate();
+  let lookups = 0, calls = 0;
+  const f = fixture(t).create({
+    isPrivateRoom: async () => {
+      if (++lookups === 1) {
+        checking.resolve();
+        await authorized.promise;
+      }
+      return true;
+    },
+    run: async () => { calls++; throw Error('reply was lost'); },
+  });
+  const saved = event('$offline');
+  f.bridge.capture(room, saved);
+  const live = f.bridge.handle(room, saved);
+  await checking.promise;
+  const recovery = f.bridge.recoverMessages();
+  await new Promise(resolve => setImmediate(resolve));
+  authorized.resolve();
+  await Promise.all([live, recovery]);
+  await f.bridge.drainQueued();
+  assert.equal(calls, 1);
+  assert.equal(f.state.queued(bot), 0);
+  assert.deepEqual(f.state.recoverable(bot).map(m => [m.event.event_id, m.attempted]), [['$offline', true]]);
+});
+
+test('paused messages in a non-private conversation share one startup privacy check', async t => {
+  const { create } = fixture(t), first = create({ run: async () => { throw Error('interrupted'); } });
+  const nonPrivate = '!former-dm:example.com';
+  await first.bridge.handle(nonPrivate, event('$first'));
+  await first.bridge.handle(nonPrivate, event('$second'));
+  first.bridge.capture(room, event('$offline'));
+  let denied = 0;
+  const second = create({ isPrivateRoom: async candidate => {
+    if (candidate !== nonPrivate) return true;
+    denied++;
+    return false;
+  } });
+  await second.bridge.recoverMessages();
+  assert.equal(denied, 1);
+  assert.deepEqual(second.prompts, ['$offline']);
+  assert.deepEqual(second.state.recoverable(bot).map(m => m.event.event_id), ['$first', '$second']);
 });

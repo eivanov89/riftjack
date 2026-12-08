@@ -709,11 +709,15 @@ async function main() {
         if (!(await privateRoom(room, event.sender!))) throw new PublicError('Attachment withheld because this is no longer an encrypted DM with an allowed account.');
       }, eventId => { turnReaction.rememberReply(room, eventId); sent?.(eventId); }),
       async confirmationReminder(room, event, markdown, stillPending) {
-        if (!event.sender || !(await privateRoom(room, event.sender)) || !authorized(event.sender)) throw new PublicError('Confirmation reminder is no longer authorized.');
-        if (!stillPending()) return false;
         const [content] = replyContent(markdown, true, false, 'm.text');
-        await client.sendMessage(room, { ...content, [SERVICE]: 'confirmation-reminder', 'm.relates_to': threadRelation(event) });
-        return true;
+        return client.sendGuardedEncryptedMessage(room, { ...content, [SERVICE]: 'confirmation-reminder', 'm.relates_to': threadRelation(event) }, {
+          authorize: async () => {
+            if (!event.sender || !(await privateRoom(room, event.sender)) || !authorized(event.sender)) {
+              throw new PublicError('Confirmation reminder is no longer authorized.');
+            }
+          },
+          stillPending,
+        });
       },
       async confirmation(room, event, text, controls, markdown) {
         await sendConfirmation(text, controls, {
@@ -771,7 +775,7 @@ async function main() {
     };
     const prepareIncoming = async (room: string, event: MatrixEvent) => {
       if (!(await routeIncoming(room, event))) {
-        if (recoverMessages && event.event_id) state.completeMessages(account.userId, [event.event_id]);
+        if (recoverMessages && event.event_id) state.discardUnroutedMessage(account.userId, event.event_id);
         return;
       }
       // Serialize admission/observations, not model work: confirmations and

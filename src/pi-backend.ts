@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import type { Backend, Steer } from './bridge.js';
 import type { Config } from './config.js';
 import type { State } from './state.js';
-import { ProviderNotice, PublicError } from './errors.js';
+import { ProviderNotice, PublicError, PublicTimeoutError } from './errors.js';
 import { engineReport } from './bot-status.js';
 import { mediaInstructions, outboxDirectory, parseMediaReply } from './media.js';
 import { routingInstructions } from './routing-instructions.js';
@@ -24,14 +24,18 @@ export function piEnvironment(): NodeJS.ProcessEnv {
 
 export async function checkPi(config: Config, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
+  const deadline = AbortSignal.timeout(15_000);
   let output: string;
   try {
     const result = await promisify(execFile)(config.piPath, ['--version'], {
-      cwd: config.workspace, env: piEnvironment(), signal, timeout: 15000, maxBuffer: 4096,
+      cwd: config.workspace, env: piEnvironment(), signal: AbortSignal.any([signal, deadline]), maxBuffer: 4096,
     });
     output = result.stdout.trim();
   } catch (cause) {
     signal.throwIfAborted();
+    if (deadline.aborted) {
+      throw new PublicTimeoutError('Pi version check timed out. Check the Pi installation and PI_PATH.', { cause });
+    }
     throw new PublicError('Could not start Pi. Install @earendil-works/pi-coding-agent 1.4.x and set PI_PATH if needed.', { cause });
   }
   const version = /^(?:pi\s+)?(\d+)\.(\d+)\.(\d+)$/.exec(output);
@@ -106,7 +110,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
         const abort = () => fail(signal.reason || new PublicError('Pi task cancelled.'));
         signal.addEventListener('abort', abort, { once: true });
         const write = (record: object) => { if (!child.stdin.destroyed) child.stdin.write(JSON.stringify(record) + '\n'); };
-        const startup = setTimeout(() => fail(new PublicError('Pi RPC initialization timed out. Install a compatible Pi version.')), 30000);
+        const startup = setTimeout(() => fail(new PublicTimeoutError('Pi RPC initialization timed out. Install a compatible Pi version.')), 30000);
         child.once('error', cause => fail(new PublicError('Could not start Pi. Install Pi and set PI_PATH if needed; run /login on the host.', { cause })));
         child.stdin.on('error', cause => { if (!completed) fail(new PublicError('Pi closed its input unexpectedly.', { cause })); });
         child.stderr.resume(); // Do not forward credentials or prompts from CLI diagnostics.

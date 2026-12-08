@@ -1,6 +1,10 @@
 import { MatrixClient, MatrixError } from '@vector-im/matrix-bot-sdk';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diagnosticOperation, matrixEndpoint, type reportDiagnostic } from './diagnostics.js';
+import { PublicError } from './errors.js';
+
+type SendGuard = { authorize: () => Promise<void>; stillPending: () => boolean };
+const skippedSend = Symbol('skipped Matrix send');
 
 const disconnectCodes = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_SOCKET', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND',
@@ -29,6 +33,7 @@ export class RateLimitedMatrixClient extends MatrixClient {
   syncSucceeded?: () => void;
   diagnosticReport?: typeof reportDiagnostic;
   private readonly retryController = new AbortController();
+  private readonly sendGuards = new WeakMap<object, SendGuard>();
   private readonly disconnectedReads = new WeakSet<object>();
 
   private sends: Promise<unknown> = Promise.resolve();
@@ -39,6 +44,25 @@ export class RateLimitedMatrixClient extends MatrixClient {
     // Admission may wrap the SDK error. Storage can return ETIMEDOUT too,
     // so only failures observed by this client's request layer are recoverable.
     return hasCause(error, cause => this.disconnectedReads.has(cause));
+  }
+
+  async sendGuardedEncryptedMessage(room: string, content: object, guard: SendGuard): Promise<boolean> {
+    if (!guard.stillPending()) return false;
+    await guard.authorize();
+    if (!guard.stillPending()) return false;
+    if (!this.crypto) throw new PublicError('Protected message requires Matrix encryption.');
+    const encrypted = await this.crypto.encryptRoomEvent(room, 'm.room.message', content);
+    // Encryption may make its own requests. Only the final event uses this guard.
+    this.sendGuards.set(encrypted, guard);
+    try {
+      await this.sendRawEvent(room, 'm.room.encrypted', encrypted);
+      return true;
+    } catch (error) {
+      if (error === skippedSend) return false;
+      throw error;
+    } finally {
+      this.sendGuards.delete(encrypted);
+    }
   }
 
   override doRequest(...args: Parameters<MatrixClient['doRequest']>): ReturnType<MatrixClient['doRequest']> {
@@ -53,16 +77,16 @@ export class RateLimitedMatrixClient extends MatrixClient {
       args[4] ??= 15_000;
     }
     if (/\/typing\/[^/]+$/.test(endpoint)) return this.requestAttempt(args, 1);
-    const run = () => this.retryRequest(args, sync);
     if (method === 'PUT' && /\/rooms\/[^/]+\/(send|redact)\//.test(endpoint)) {
+      const guard = this.sendGuards.get(args[3]);
       // Hold the event lane through a cooldown so later messages/reactions do
       // not consume the same account's quota while the first request retries.
       // Reads stay independent, including authorization of manual approvals.
-      const result = this.sends.then(run);
+      const result = this.sends.then(() => this.retryRequest(args, false, guard));
       this.sends = result.catch(() => {});
       return result;
     }
-    return run();
+    return this.retryRequest(args, sync);
   }
 
   protected requestOnce(...args: Parameters<MatrixClient['doRequest']>): ReturnType<MatrixClient['doRequest']> {
@@ -93,10 +117,16 @@ export class RateLimitedMatrixClient extends MatrixClient {
     return delay(ms, undefined, { signal: this.retryController.signal });
   }
 
-  private async retryRequest(args: Parameters<MatrixClient['doRequest']>, sync: boolean): Promise<any> {
+  private async retryRequest(args: Parameters<MatrixClient['doRequest']>, sync: boolean, guard?: SendGuard): Promise<any> {
     let waited = 0, disconnects = 0;
     for (let attempt = 0; ; attempt++) {
       this.retryController.signal.throwIfAborted();
+      if (guard) {
+        if (!guard.stillPending()) throw skippedSend;
+        await guard.authorize();
+        this.retryController.signal.throwIfAborted();
+        if (!guard.stillPending()) throw skippedSend;
+      }
       try {
         const result = await this.requestAttempt(args, attempt + 1, disconnects);
         if (sync) {

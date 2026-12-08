@@ -8,7 +8,7 @@ export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok'): string {
     '> Inspect the project and explain how to run it.\n>\n> Fix the error in this log and verify the result.\n>\n> Prepare a report and send it as a file.',
     'The bot works in its assigned folder on the connector host. To see workspaces, send `list bots` to **Bot Manager**.',
     '### Basic commands',
-    '- `!help` — show help.\n- `!status` — show task state, connector settings and the last CLI session report; works during a task.\n- `!reset` — start a new conversation in this chat or thread while the bot is idle. Files remain.\n- `!recover` — list unfinished inputs. Send `!recover ID` to retry one or `!recover cleanup` to dismiss all listed inputs.\n- `!cancel` — stop the task and its queue. Completed changes remain.',
+    '- `!help` — show help.\n- `!status` — show task state, connector settings and the last CLI session report; works during a task.\n- `!reset` — start a new conversation in this chat or thread while the bot is idle. Files remain.\n- `!recover` — list unfinished inputs. Send `!recover ID` to retry one or the displayed cleanup command to dismiss one page of inputs.\n- `!cancel` — stop the task and its queue. Completed changes remain.',
     '### Updates during work',
     kind === 'pi'
       ? 'Messages during a Pi task are queued as follow-ups; cancel explicitly to interrupt it.'

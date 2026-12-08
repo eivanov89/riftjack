@@ -33,7 +33,8 @@ final answer repeats the last delivered text, the chat shows it once.
 
 - After restart, bots list previously attempted messages in the original chat or
   thread. Use `!recover` to see the list and `!recover ID` to retry one.
-  Send `!recover cleanup` to dismiss all listed messages, including while a task is running.
+  Use `!recover page N` to browse and the displayed cleanup command to dismiss
+  a page of messages, including while a task is running.
   Messages received offline still arrive automatically.
 - Temporary backend startup failures get one immediate retry before submission.
   An uncertain delivery can be retried from the chat without restarting Riftjack.

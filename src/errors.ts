@@ -2,6 +2,10 @@
 // Owner diagnostics separately retain original exceptions and provider details.
 export class PublicError extends Error {}
 
+export class PublicTimeoutError extends PublicError {
+  override readonly name = 'TimeoutError';
+}
+
 // An expected provider failure with a safe explanation that can stand on its own in chat.
 export class ProviderNotice extends PublicError {}
 export class UsageLimitError extends ProviderNotice {
