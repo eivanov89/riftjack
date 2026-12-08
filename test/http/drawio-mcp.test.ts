@@ -1,3 +1,4 @@
+import { claudeHelp } from '../fixtures/claude-help.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -79,7 +80,7 @@ test('separate diagram tools round-trip source and reject mismatched arguments',
 // server answers during the turn; the test then checks it is closed after the turn.
 const cliSource = `#!/usr/bin/env node
 const fs=require('node:fs'),args=process.argv.slice(2),send=v=>console.log(JSON.stringify(v));
-if(args.includes('--help')) {console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume');process.exit();}
+if(args.includes('--help')) {console.log(${JSON.stringify(claudeHelp)});process.exit();}
 if(args[0]==='auth') {send({loggedIn:true,authMethod:'claude.ai'});process.exit();}
 const record=v=>fs.appendFileSync(__filename+'.seen',JSON.stringify(v)+'\\n');
 async function listed(c){

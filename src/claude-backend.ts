@@ -145,7 +145,7 @@ function claudeFailure(message: Record<string, any>, rejectedWindow?: { resetsAt
   }
 }
 
-type ClaudeInput = { write: (message: object) => boolean; end: () => void };
+type ClaudeInput = { closed: AbortSignal; write: (message: object) => boolean; end: () => void };
 
 // keepOpen leaves stdin open after input so control responses and live updates
 // can be written; consume must call end(). started receives the input at once.
@@ -153,25 +153,42 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
   started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0], submittingInput?: () => void): Promise<{ code: number; diagnostic: string }> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe' });
+    const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe', detached: process.platform !== 'win32' });
     const operation = args[0] === 'auth' ? 'auth' : args.includes('--help') ? 'help' : args[1] === '/usage' ? 'usage' : 'task';
     const diagnostic = new ClaudeDiagnostics(config.dataDir, operation, child.pid);
     let failure: unknown;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeOutput = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const kill = (signal: NodeJS.Signals) => {
+      if (process.platform === 'win32' || !child.pid) { child.kill(signal); return; }
+      try { process.kill(-child.pid, signal); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal); }
+    };
     const stop = () => {
-      child.kill('SIGTERM');
-      killTimer ??= setTimeout(() => child.kill('SIGKILL'), 2000);
+      if (killTimer) return;
+      kill('SIGTERM');
+      killTimer = setTimeout(() => kill('SIGKILL'), 2000);
+      // A descendant can keep the pipes open after the CLI exits.
+      if (child.exitCode !== null || child.signalCode !== null) closeOutput();
+      else child.once('exit', closeOutput);
     };
     const abort = () => { failure = signal.reason; stop(); };
     signal.addEventListener('abort', abort, { once: true });
     child.once('error', error => {
       failure = new PublicError('Could not start Claude Code. Install it on the host and set CLAUDE_PATH to its executable if it is not on PATH.', { cause: error });
     });
+    const inputClosed = new AbortController();
+    child.stdin.once('close', () => inputClosed.abort());
     child.stdin.on('error', error => {
+      inputClosed.abort();
       failure ??= new PublicError('Claude Code closed its input unexpectedly. Check its installation and login on the host.', { cause: error });
       stop();
     });
     const stdin: ClaudeInput = {
+      closed: inputClosed.signal,
       write: message => {
         if (!child.stdin.writable) return false;
         child.stdin.write(JSON.stringify(message) + '\n');
@@ -188,7 +205,10 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
     child.once('close', (code, killed) => {
       diagnostic.finish(code, killed);
       signal.removeEventListener('abort', abort);
-      if (killTimer) clearTimeout(killTimer);
+      if (killTimer) {
+        kill('SIGKILL'); // Stop remaining group members before releasing the conversation.
+        clearTimeout(killTimer);
+      }
       if (signal.aborted) reject(signal.reason);
       else if (failure) {
         if (failure instanceof PublicError && !(failure instanceof ProviderNotice)) failure.message += diagnostic.hint();
@@ -238,6 +258,9 @@ export async function checkClaude(config: Config, signal = new AbortController()
   const { output: help } = await checkStep(config, ['--help'], '--help', signal);
   for (const flag of ['--input-format', '--output-format', '--permission-mode', '--permission-prompt-tool', '--append-system-prompt', '--tools', '--settings', '--resume']) {
     if (!help.includes(flag)) throw new PublicError('This Claude Code version lacks required headless options. Update Claude Code on the host.');
+  }
+  if (!help.includes('--disable-slash-commands')) {
+    throw new PublicError('This Claude Code version lacks --disable-slash-commands, which Riftjack uses to disable skills during quota checks. Update Claude Code on the host.');
   }
   if (claudeAutoReview(config) && !/--permission-mode[\s\S]{0,250}["']auto["']/.test(help)) {
     throw new PublicError('This Claude Code version does not advertise auto permission mode. Update Claude Code or select CLAUDE_PERMISSION_MODE=acceptEdits.');
@@ -289,11 +312,21 @@ export function claudeAutoReview(config: Config, interactive = true): boolean {
   return interactive && claudeApprovals(config) && config.claudePermissionMode === 'auto';
 }
 
+function claudeSkillsEnabled(config: Config): boolean {
+  return config.sandbox !== 'read-only' && config.claudeSkillsEnabled;
+}
+
 export function claudeArguments(config: Config, session?: string, interactive = false, instructions?: string, publication?: PublishConnection, background?: PublishConnection, media?: PublishConnection, rooms?: PublishConnection,
   replay = false, systemPromptSnapshot = false, web?: PublishConnection, hookEvents = false, github?: PublishConnection, diagram?: PublishConnection, confirmation?: PublishConnection, detached?: PublishConnection, releaseNotes?: PublishConnection, quotaCheck = false, executor?: PublishConnection): string[] {
   const readOnly = config.sandbox === 'read-only';
   const automatic = claudeAutoReview(config, interactive);
-  const tools = quotaCheck ? '' : readOnly ? 'Read,Glob,Grep' : 'Read,Glob,Grep,Edit,Write,Bash';
+  const skillsEnabled = !quotaCheck && claudeSkillsEnabled(config);
+  const delegationEnabled = !quotaCheck && !readOnly && config.claudeDelegationEnabled;
+  const tools = ['Read', 'Glob', 'Grep'];
+  const allowed = readOnly ? [...tools] : [];
+  if (!readOnly) tools.push('Edit', 'Write', 'Bash');
+  if (delegationEnabled) tools.push('Agent');
+  if (skillsEnabled) tools.push('Skill');
   const settings = {
     ...(config.claudeServiceTier !== undefined && { fastMode: config.claudeServiceTier === 'fast' }),
     hooks: claudeCheckpointHooks(config.workspace, session, config.compactionFiles?.['claude:' + session]),
@@ -305,9 +338,9 @@ export function claudeArguments(config: Config, session?: string, interactive = 
     sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: interactive && claudeApprovals(config) },
   };
   const args = ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', tools,
+    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', quotaCheck ? '' : tools.join(','),
     '--settings', JSON.stringify(settings)];
-  const allowed = readOnly ? ['Read', 'Glob', 'Grep'] : [];
+  if (!skillsEnabled) args.push('--disable-slash-commands');
   const servers: Record<string, object> = {};
   for (const [name, connection, tool] of [[PUBLISH_SERVER, !readOnly && publication, PUBLISH_TOOL],
     [EXECUTOR_SERVER, !readOnly && executor, EXECUTOR_TOOL], [RELEASE_NOTES_SERVER, releaseNotes, RELEASE_NOTES_TOOL], [DETACHED_SERVER, !readOnly && detached, DETACHED_TOOL], [CONFIRMATION_SERVER, confirmation, CONFIRMATION_TOOL], [GITHUB_SERVER, github, GITHUB_TOOL], [BACKGROUND_SERVER, background, BACKGROUND_TOOL], [ATTACHMENT_SERVER, media, ATTACHMENT_TOOL], [ROOM_MESSAGE_SERVER, rooms, ROOM_MESSAGE_TOOL], [FETCH_SERVER, web, FETCH_TOOL], [DRAWIO_SERVER, !readOnly && diagram, DRAWIO_TOOLS]] as const) {
@@ -324,7 +357,8 @@ export function claudeArguments(config: Config, session?: string, interactive = 
   if (config.claudeReasoningEffort) args.push('--effort', config.claudeReasoningEffort);
   // Connector instructions belong in the system prompt, not in every user message of the history.
   if (instructions) {
-    args.push('--append-system-prompt', instructions);
+    const delegation = !delegationEnabled ? '' : '\nKeep delegated work in the foreground. Wait for each subagent to return its result before you give the final answer in this conversation. Give it a self-contained assignment and have it return its findings to you for delivery. For an independent review, start a fresh general-purpose subagent with only the review brief, without forking the conversation history.\n';
+    args.push('--append-system-prompt', instructions + delegation);
     // Newer CLI versions otherwise reuse the first system prompt even on resume.
     if (systemPromptSnapshot) args.push('--system-prompt-snapshot', 'off');
   }
@@ -439,35 +473,35 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     let web: Awaited<ReturnType<typeof startFetchMcp>> | undefined;
     let diagram: Awaited<ReturnType<typeof startDrawioMcp>> | undefined;
     let delivery: ReturnType<typeof attachmentDelivery> | undefined;
-    const mediaLifetime = new AbortController();
+    const turnLifetime = new AbortController();
     const confirmationFailure = new AbortController();
     let tools: Awaited<ReturnType<typeof startBackendTools>> | undefined;
     // Ends the turn's input: no further updates, unconfirmed ones are reported.
-    const finish = () => {
+    const expireTurn = () => {
       accepting = false; clearTimeout(grace);
-      unconfirmed(); mediaLifetime.abort(); close(); stdinRef?.end();
+      unconfirmed(); close(); turnLifetime.abort();
     };
+    const finish = () => { expireTurn(); stdinRef?.end(); };
     try {
       stage('tool server startup');
       tools = await startBackendTools({ kind: 'claude', config, outbox, hooks, publish,
-        allowPublication: !!interact, signal: AbortSignal.any([signal, mediaLifetime.signal]), beforeAttachments: () => progress });
+        allowPublication: !!interact, signal: AbortSignal.any([signal, turnLifetime.signal]), beforeAttachments: () => progress });
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
       await runClaude(config, claudeArguments(config, savedSession, interactive,
         routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck, tools.executor), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
       let message: any;
       try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
+      // Only permission requests and withdrawals cross the subagent boundary.
+      // Both are correlated by request_id, even if they carry a child session_id.
+      const child = !!message.parent_tool_use_id;
+      if (child && message.type !== 'control_request' && message.type !== 'control_cancel_request') return;
       if (message.type === 'rate_limit_event') {
-        if (!message.parent_tool_use_id) rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
+        rejectedWindow = message.rate_limit_info?.status === 'rejected' ? message.rate_limit_info : undefined;
         return;
       }
-      // Child assistant events share this stream, but the parent decides what
-      // to expose and how to recover from a child failure. Keep them out of the
-      // parent session, progress, fallback answer and terminal error state.
-      // Control requests still follow the normal permission handling below.
-      if ((message.type === 'assistant' || message.type === 'result') && message.parent_tool_use_id) return;
       if (diagnostic.stage === 'CLI startup (before first protocol message)') stage('model execution and tool handling');
-      if (typeof message.session_id === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(message.session_id)) {
+      if (!child && typeof message.session_id === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(message.session_id)) {
         if (savedSession && message.session_id !== savedSession) throw new PublicError('Claude resumed a different session. The saved history was not replaced.');
         if (sessionId !== message.session_id) {
           sessionId = message.session_id;
@@ -494,7 +528,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         currentReport = report;
         state.update(key, { claudeReport: report });
       }
-      if (message.type === 'system' && !message.parent_tool_use_id) {
+      if (message.type === 'system') {
         if (message.subtype === 'status' && message.status === 'compacting') {
           if (!compacting) { compacting = true; compactions.start(String(++compactId)); checkpoint?.start(); }
         }
@@ -519,6 +553,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'control_request') {
+        if (turnLifetime.signal.aborted || (interactive && stdin.closed.aborted)) return;
         sendProgress(pendingProgress);
         pendingProgress = '';
         if (!interactive) throw new PublicError('Claude requested interactive permission. Configure its permissions on the host; the connector does not bypass approval checks.');
@@ -542,7 +577,9 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         void interact!(question, AbortSignal.any([signal, controller.signal])).then(decision => {
           // A withdrawn or finished request must not be answered.
           if (pending.get(requestId) !== controller || controller.signal.aborted) return;
-          try { answer(stdin, requestId, decision); }
+          try {
+            if (!answer(stdin, requestId, decision)) throw new Error('Claude Code input is closed.');
+          }
           catch (error) { failed(error); return; }
           pending.delete(requestId);
         }, failed);
@@ -560,11 +597,9 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'assistant' && Array.isArray(message.message?.content)) {
-        if (!message.parent_tool_use_id) {
-          if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
-          checkpoint?.claudeUsage(message.message?.model, message.message?.usage);
-          checkpointSender?.flush();
-        }
+        if (initialCheckpoint) checkpoint?.delivered(initialCheckpoint.id);
+        checkpoint?.claudeUsage(message.message?.model, message.message?.usage);
+        checkpointSender?.flush();
         lastAssistantWasSynthetic = false;
         sendProgress(pendingProgress);
         pendingProgress = '';
@@ -598,15 +633,18 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         if (updates.size) { grace ??= setTimeout(finish, UPDATE_GRACE_MS); return; }
         finish();
       }
-    }, input, interactive || replay, stdin => { stdinRef = stdin; }, [0], hooks?.submittingInput);
-      await progress;
+    }, input, interactive || replay, stdin => {
+      stdinRef = stdin;
+      stdin.closed.addEventListener('abort', close, { once: true });
+    }, [0], hooks?.submittingInput);
     } finally {
-      await compactions.close();
+      // Once the CLI exits, expire input and confirmations before Matrix delivery can block.
       if (live.get(key) === steerHere) live.delete(key);
-      accepting = false; clearTimeout(grace); unconfirmed();
-      close(); mediaLifetime.abort(); await tools?.close(); await progress.catch(() => {});
+      expireTurn();
+      await compactions.close(); await tools?.close(); await progress.catch(() => {});
       await checkpointSender?.settled();
     }
+    await progress;
     signal.throwIfAborted();
     if (!receivedResult || !sessionId) throw new PublicError('Claude exited without a complete result and session ID. Please retry after checking its installed version.');
     // A confirmed update that started one more turn adds that turn's answer.

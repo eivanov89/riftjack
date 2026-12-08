@@ -1,3 +1,4 @@
+import { claudeHelp } from './fixtures/claude-help.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
@@ -19,7 +20,7 @@ const args = process.argv.slice(2), scenario = ${JSON.stringify(scenario)};
 const log = x => fs.appendFileSync(__filename+'.log', JSON.stringify(x)+'\\n');
 log({args, cwd:process.cwd(), secrets:['ANTHROPIC_API_KEY','OPENAI_API_KEY','MATRIX_OWNER_ID','SYNAPSE_ADMIN_TOKEN'].filter(k=>process.env[k])});
 if(args.includes('--version')) { console.log('1.4.0'); process.exit(0); }
-if(args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume'); process.exit(0); }
+if(args.includes('--help')) { console.log(${JSON.stringify(claudeHelp)}); process.exit(0); }
 if(args[0]==='auth') {console.log(JSON.stringify({loggedIn:scenario!=='auth', authMethod:'claude.ai'})); process.exit(0);}
 const lock=path.join(__dirname,'active'); fs.writeFileSync(lock,'active');
 process.on('exit',()=>fs.unlinkSync(lock));

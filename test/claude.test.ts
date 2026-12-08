@@ -1,3 +1,4 @@
+import { claudeHelp } from './fixtures/claude-help.js';
 import { routingInstructions } from '../src/routing-instructions.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +17,7 @@ import type { BackendReply } from '../src/media.js';
 import { configForWorkspace } from '../src/workspace.js';
 import { approvalInstructions } from '../src/approval-instructions.js';
 
-function setup(t: { after(fn: () => void): void }, options: { auth?: string; authExit?: number; malformed?: boolean; legacy?: boolean; replay?: boolean; snapshot?: boolean; hangCheck?: string; auto?: boolean; stderr?: string } = {}) {
+function setup(t: { after(fn: () => void): void }, options: { auth?: string; authExit?: number; malformed?: boolean; legacy?: boolean; replay?: boolean; snapshot?: boolean; hangCheck?: string; auto?: boolean; stderr?: string; missingSkillSwitch?: boolean } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'matrix-claude-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const executable = join(dir, 'claude.cjs');
@@ -24,6 +25,21 @@ function setup(t: { after(fn: () => void): void }, options: { auth?: string; aut
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+if (args[0] === 'hold-output') {
+  process.on('SIGTERM', () => {});
+  fs.writeFileSync('descendant-ready', String(process.pid));
+  const timer = setInterval(() => {
+    if (fs.existsSync('hold-output')) return;
+    clearInterval(timer);
+    if (args[1] !== 'reply') { fs.writeFileSync('post-cancel-write', ''); return; }
+    console.log(JSON.stringify({ type: 'control_request', parent_tool_use_id: 'child-task', request_id: 'after-exit',
+      request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'marker.txt' } } }));
+    console.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'abcdef'.repeat(20000) }));
+    process.stderr.write('diagnostic'.repeat(3000));
+  }, 10);
+  setTimeout(() => clearInterval(timer), 15000).unref();
+  return;
+}
 process.stderr.write(${JSON.stringify(options.stderr ?? '')});
 const record = value => fs.appendFileSync(__filename + '.calls', JSON.stringify(value) + '\\n');
 // Publishing the call is the readiness handshake used by timeout tests.
@@ -36,7 +52,7 @@ if (args[0] === ${JSON.stringify(options.hangCheck)}) {
   setInterval(() => {}, 1000); return;
 }
 if (args.includes('--help')) {
-  console.log(${JSON.stringify(options.legacy ? '--help' : '--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume' + (options.auto ? ' choices: "acceptEdits", "auto"' : '') + (options.replay ? ' --replay-user-messages' : '') + (options.snapshot ? ' --system-prompt-snapshot' : ''))}); process.exit(0);
+  console.log(${JSON.stringify(options.legacy ? '--help' : (options.missingSkillSwitch ? claudeHelp.replace(' --disable-slash-commands', '') : claudeHelp) + (options.auto ? ' choices: "acceptEdits", "auto"' : '') + (options.replay ? ' --replay-user-messages' : '') + (options.snapshot ? ' --system-prompt-snapshot' : ''))}); process.exit(0);
 }
 if (args[0] === 'auth') {
   console.log(${JSON.stringify(options.malformed ? 'not json' : JSON.stringify({ loggedIn: options.auth !== 'none', authMethod: options.auth || 'claude.ai', apiProvider: 'firstParty' }))}); process.exit(${options.authExit ?? (options.auth === 'none' ? 1 : 0)});
@@ -60,8 +76,14 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   if (started) { record({ response: message }); onResponse?.(message); return; }
   started = true; record({ input: message });
   const prompt = message.message.content[0].text;
+  const child = { parent_tool_use_id: 'child-task', session_id: 'child-session' };
   output({ type: 'system', subtype: 'init', session_id: 'claude-session-1', ...(prompt.includes('[missing-status]') ? {} : { model: 'resolved-claude', cwd: process.cwd(), permissionMode: args[args.indexOf('--permission-mode') + 1], fast_mode_state: 'off', ...(prompt.includes('[fast-') ? { fast_mode_disabled_reason: 'preference' } : {}) }) });
   const finish = result => output({ type: 'result', subtype: 'success', is_error: false, result, session_id: 'claude-session-1' });
+  if (prompt.includes('[late-child-permission]')) {
+    finish('Parent answer');
+    output({ type: 'control_request', ...child, request_id: 'late', request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: 'marker.txt' } } });
+    return;
+  }
   if (prompt.includes('[child-output]')) {
     const assistant = (text, extra = {}) => output({ type: 'assistant', session_id: 'claude-session-1',
       message: { model: 'real-model', content: [{ type: 'text', text }] }, ...extra });
@@ -79,7 +101,16 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
         assistant('Parent final answer');
       }
     }
-    finish(); return;
+    if (prompt.includes('[child-lifecycle]')) {
+      output({ type: 'system', subtype: 'init', model: 'child-model', ...child });
+      output({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'child-read', content: 'internal' }] }, ...child });
+      output({ type: 'system', subtype: 'status', status: 'compacting', ...child });
+      output({ type: 'system', subtype: 'compact_boundary', ...child });
+      output({ type: 'result', subtype: 'success', result: 'Child result', modelUsage: { 'real-model': { contextWindow: 12345 } }, ...child });
+    }
+    finish();
+    if (prompt.includes('[child-lifecycle]')) output({ type: 'result', subtype: 'error_during_execution', is_error: true, ...child });
+    return;
   }
   if (prompt.includes('[fast-')) {
     const fast = prompt.includes('[fast-on]') ? { fast_mode_state: 'on' }
@@ -115,13 +146,40 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     return;
   }
   if (prompt.includes('[permission]')) {
-    output({ type: 'control_request', request_id: 'perm-1', ...(prompt.includes('[child-permission]') ? { parent_tool_use_id: 'child-task' } : {}), request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch x', description: 'Create x', timeout: 5, dangerouslyDisableSandbox: true }, decision_reason: 'Outside the sandbox' } });
-    onResponse = response => finish('Permission ' + response.response.response.behavior);
+    const delegated = prompt.includes('[child-permission]');
+    if (prompt.includes('[exit-during-compaction]')) output({ type: 'system', subtype: 'status', status: 'compacting' });
+    output({ type: 'control_request', request_id: 'perm-1', ...(delegated ? child : {}), request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch x', description: 'Create x', timeout: 5, dangerouslyDisableSandbox: true }, decision_reason: 'Outside the sandbox' } });
+    if (prompt.includes('[exit-during-compaction]')) { process.stdin.destroy(); return; }
+    if (prompt.includes('[hold-output-open]')) {
+      const waitForCancel = prompt.includes('[wait-for-cancel]');
+      onUpdate = update => {
+        echo(update);
+        const reply = prompt.includes('[drain-output]');
+        const hold = require('node:child_process').spawn(process.execPath, [__filename, 'hold-output', reply ? 'reply' : ''],
+          { stdio: ['ignore', waitForCancel ? 'ignore' : 'inherit', waitForCancel || reply ? 'inherit' : 'ignore'] });
+        hold.once('spawn', () => {
+          record({ holdingOutput: true });
+          if (!waitForCancel) process.exit(0);
+        });
+      };
+      return;
+    }
+    onResponse = response => {
+      const decision = response.response.response.behavior;
+      if (delegated) {
+        output({ type: 'assistant', ...child, message: { content: [{ type: 'text', text: 'Child decision: ' + decision }] } });
+        output({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: child.parent_tool_use_id, content: decision }] } });
+      }
+      finish('Permission ' + decision);
+    };
     return;
   }
   if (prompt.includes('[withdrawn]')) {
-    output({ type: 'control_request', request_id: 'perm-2', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: '/tmp/x', content: 'a' } } });
-    setTimeout(() => { output({ type: 'control_cancel_request', request_id: 'perm-2' }); setTimeout(() => finish('withdrawn'), 50); }, 50);
+    const scope = prompt.includes('[child-permission]') ? child : {};
+    output({ type: 'control_request', request_id: 'perm-2', ...scope, request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: '/tmp/x', content: 'a' } } });
+    output({ type: 'control_cancel_request', request_id: 'perm-2', ...scope });
+    // Keep the turn open until the test observes withdrawal and sends a follow-up.
+    onUpdate = update => { echo(update); finish('withdrawn'); };
     return;
   }
   if (prompt.includes('[unknown-control]')) {
@@ -161,7 +219,14 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     };
     return;
   }
-  if (prompt.includes('[noecho]')) { record({ waitingUpdate: true }); onUpdate = () => finish('Answer without echo'); return; }
+  if (prompt.includes('[noecho]')) {
+    record({ waitingUpdate: true });
+    onUpdate = update => {
+      if (prompt.includes('[child-replay]')) output({ ...update, ...child, isReplay: true });
+      finish('Answer without echo');
+    };
+    return;
+  }
   if (prompt.includes('[bad-json]')) { console.log('invalid JSON'); return; }
   if (prompt.includes('[wait]')) { record({ waiting: true }); setInterval(() => {}, 1000); return; }
   if (prompt.includes('[approval]')) { output({ type: 'control_request', request: { subtype: 'can_use_tool' } }); setInterval(() => {}, 1000); return; }
@@ -267,8 +332,8 @@ test('per-bot Claude workspace is used for auth, execution and outgoing files', 
   assert.equal(existsSync(join(f.config.workspace, '.matrix-media')), false);
 });
 
-async function until(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 3000;
+async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
   while (!check()) { if (Date.now() > deadline) throw new Error('Fake Claude did not start'); await new Promise(resolve => setTimeout(resolve, 5)); }
 }
 
@@ -323,8 +388,9 @@ for (const snapshot of [false, true]) test(`Claude refreshes system instructions
   assert.match(runs[1].args[runs[1].args.indexOf('--append-system-prompt') + 1], /123456 bytes each/);
 });
 
-test('new and resumed Claude sessions receive approval judgment in the system prompt', async t => {
+test('new and resumed writable Claude sessions receive approval and delegation instructions', async t => {
   const f = setup(t);
+  f.config.claudeDelegationEnabled = true;
   await f.backend('claude', 'hello', 'key', signal(), '@owner:test');
   await f.backend('claude', 'continue', 'key', signal(), '@owner:test');
   const runs = f.calls().filter(call => call.args?.includes('--append-system-prompt'));
@@ -333,6 +399,8 @@ test('new and resumed Claude sessions receive approval judgment in the system pr
     const instructions = args[args.indexOf('--append-system-prompt') + 1];
     assert.ok(instructions.includes(approvalInstructions('claude')));
     assert.ok(instructions.includes(routingInstructions));
+    assert.match(instructions, /wait for.*subagent/i);
+    assert.match(instructions, /general-purpose/);
     assert.ok(!instructions.includes('omit prefix_rule'));
   }
   assert.ok(runs[1].args.includes('--resume'));
@@ -497,14 +565,18 @@ for (const [name, decide, expected] of [
   });
 }
 
-test('a permission request withdrawn by Claude expires in Matrix and is never answered', async t => {
-  const f = setup(t);
-  let expired = false;
+for (const delegated of [false, true]) test(`a withdrawn ${delegated ? 'child' : 'parent'} permission expires before the turn ends`, async t => {
+  const f = setup(t, { replay: true });
+  f.state.update('key', { claude: 'claude-session-1' });
+  let markExpired!: () => void;
+  const expired = new Promise<void>(resolve => { markExpired = resolve; });
   const interact: Interact = (_question, requestSignal) => new Promise((_resolve, reject) => {
-    requestSignal.addEventListener('abort', () => { expired = true; reject(requestSignal.reason); });
+    requestSignal.addEventListener('abort', () => { markExpired(); reject(requestSignal.reason); });
   });
-  assert.equal(await f.backend('claude', '[withdrawn]', 'key', signal(), '@owner:test', [], interact), 'withdrawn');
-  assert.equal(expired, true);
+  const task = f.backend('claude', delegated ? '[withdrawn] [child-permission]' : '[withdrawn]', 'key', AbortSignal.timeout(10_000), '@owner:test', [], interact);
+  await Promise.race([expired, task.then(() => assert.fail('Turn ended before withdrawal'))]);
+  assert.equal(await f.backend.steer('continue', 'key', signal(), '@owner:test'), true);
+  assert.equal(await task, 'withdrawn');
   assert.ok(!f.calls().some(call => call.response));
 });
 
@@ -513,25 +585,88 @@ test('unsupported Claude control requests fail closed without stopping the task'
   assert.equal(await f.backend('claude', '[unknown-control]', 'key', signal(), '@owner:test', [], async () => assert.fail('must not ask')), 'Unknown error');
 });
 
-test('a Matrix user approves a Claude permission request with !approve', async t => {
+for (const decision of ['approve', 'deny']) test('a Matrix user answers a delegated Claude permission with !' + decision, async t => {
   const f = setup(t);
   const replies: string[] = [];
   let confirmation!: (text: string) => void;
   const asked = new Promise<string>(resolve => { confirmation = resolve; });
+  const thread = { rel_type: 'm.thread', event_id: '$root' };
   const bridge = new Bridge({
     botId: '@claude:test', kind: 'claude', since: 0, timeoutMs: 5000, state: f.state,
     isAuthorized: user => user === '@owner:test', isPrivateRoom: async () => true,
     run: f.backend, steer: f.backend.steer,
-    reply: async (_room, _event, text) => { replies.push(text); if (text.startsWith('Confirmation ')) confirmation(text); },
+    reply: async (room, event, text) => {
+      assert.equal(room, '!dm:test');
+      assert.deepEqual(event.content?.['m.relates_to'], thread);
+      replies.push(text);
+      if (text.startsWith('Confirmation ')) confirmation(text);
+    },
     report: () => assert.fail('Unexpected bridge error'),
   });
-  const event = (id: string, body: string): MatrixEvent => ({ type: 'm.room.message', event_id: id, sender: '@owner:test', origin_server_ts: 2000, content: { msgtype: 'm.text', body } });
-  const task = bridge.handle('!dm:test', event('$task', '[permission]'));
-  const id = /^Confirmation ([a-f0-9]{12})/.exec(await asked)![1];
-  await bridge.handle('!dm:test', event('$approve', '!approve ' + id));
+  const event = (id: string, body: string): MatrixEvent => ({ type: 'm.room.message', event_id: id, sender: '@owner:test', origin_server_ts: 2000, content: { msgtype: 'm.text', body, 'm.relates_to': thread } });
+  const task = bridge.handle('!dm:test', event('$task', '[permission] [child-permission]'));
+  const confirmationText = await Promise.race([asked, task.then(() => assert.fail('Turn ended before confirmation'))]);
+  const id = /^Confirmation ([a-f0-9]{12})/.exec(confirmationText)![1];
+  await bridge.handle('!dm:test', event('$decision', '!' + decision + ' ' + id));
   await task;
-  assert.ok(replies.includes(`Answer sent for ${id}. This does not yet mean the action succeeded.`));
-  assert.equal(replies.at(-1), 'Permission allow');
+  const behavior = decision === 'approve' ? 'allow' : 'deny';
+  assert.equal(replies[0], confirmationText);
+  assert.ok(replies[1].includes(id));
+  assert.deepEqual(replies.slice(2), ['Permission ' + behavior]);
+  const responses = f.calls().filter(call => call.response).map(call => call.response.response);
+  assert.deepEqual(responses.map(r => [r.request_id, r.response.behavior]), [['perm-1', behavior]]);
+  await bridge.handle('!dm:test', event('$followup', 'continue'));
+  const resumed = f.calls().filter(call => call.args?.includes('--resume'));
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].args[resumed[0].args.indexOf('--resume') + 1], 'claude-session-1');
+  assert.equal(replies.at(-1), 'Claude answer');
+});
+
+test('Claude skill and delegation settings default off and accept only explicit boolean values', () => {
+  const env = { MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: '@owner:test', RIFTJACK_WORKSPACE: process.cwd() };
+  for (const setting of [undefined, '', 'false', ' true ']) {
+    assert.equal(loadConfig({ ...env, CLAUDE_DELEGATION_ENABLED: setting }).claudeDelegationEnabled, setting?.trim() === 'true');
+    assert.equal(loadConfig({ ...env, CLAUDE_SKILLS_ENABLED: setting }).claudeSkillsEnabled, setting?.trim() === 'true');
+  }
+  assert.throws(() => loadConfig({ ...env, CLAUDE_DELEGATION_ENABLED: 'yes' }), /CLAUDE_DELEGATION_ENABLED/);
+  assert.throws(() => loadConfig({ ...env, CLAUDE_SKILLS_ENABLED: 'yes' }), /CLAUDE_SKILLS_ENABLED/);
+});
+
+for (const delegated of [false, true]) for (const enabled of [false, true]) test(`new and resumed Claude sessions expose tools by sandbox with skills=${enabled}, delegation=${delegated}`, t => {
+  const f = setup(t);
+  const publication = { url: 'http://127.0.0.1:12345/mcp', headers: { Authorization: 'Bearer fixture' } };
+  for (const session of [undefined, 'parent-session']) {
+    const config = { ...f.config, claudeSkillsEnabled: enabled, claudeDelegationEnabled: delegated };
+    const args = claudeArguments(config, session, true, 'routing', publication);
+    assert.equal(args[args.indexOf('--append-system-prompt') + 1].includes('subagent'), delegated);
+    const writableTools = args[args.indexOf('--tools') + 1].split(',');
+    assert.equal(writableTools.includes('Agent'), delegated);
+    assert.equal(writableTools.includes('Skill'), enabled);
+    assert.equal(args.includes('--disable-slash-commands'), !enabled);
+    assert.deepEqual(args[args.indexOf('--allowedTools') + 1].split(','), ['mcp__riftjack_publish__prepare_publish']);
+    const readOnly = claudeArguments({ ...config, sandbox: 'read-only' }, session);
+    assert.equal(readOnly[readOnly.indexOf('--tools') + 1], 'Read,Glob,Grep');
+    assert.ok(readOnly.includes('--disable-slash-commands'));
+  }
+});
+
+test('Claude quota checks keep delegation and skills disabled on an opted-in instance', async t => {
+  const f = setup(t);
+  f.config.claudeDelegationEnabled = true;
+  f.config.claudeSkillsEnabled = true;
+  await f.backend('claude', 'check', 'quota', signal(), '@owner:test', [], undefined, undefined, { quotaCheck: true });
+  const { args } = f.calls().find(call => call.args?.includes('--append-system-prompt'));
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  assert.ok(args.includes('--disable-slash-commands'));
+  assert.doesNotMatch(args[args.indexOf('--append-system-prompt') + 1], /wait for.*subagent/i);
+});
+
+test('Claude requires the skill-disable switch for quota checks even when conversation skills are enabled', async t => {
+  const f = setup(t, { missingSkillSwitch: true });
+  await assert.rejects(checkClaude(f.config), /--disable-slash-commands/);
+  await assert.rejects(checkClaude({ ...f.config, claudeSkillsEnabled: true, sandbox: 'read-only' }), /--disable-slash-commands/);
+  await assert.rejects(checkClaude({ ...f.config, claudeSkillsEnabled: true }), /--disable-slash-commands/);
+  assert.ok(f.calls().every(call => !call.args.includes('--print')));
 });
 
 test('Claude permission arguments enable its sandbox without bypass and limit read-only tools', async t => {
@@ -653,9 +788,9 @@ test('attachments of an extra turn are merged with those of the first answer', a
   assert.match(result.text, /First answer[^]*Second answer/);
 });
 
-test('an update without an echo is reported as unconfirmed, never resent', async t => {
+for (const scope of ['no echo', 'child replay']) test(`an update without a parent echo is reported as unconfirmed: ${scope}`, async t => {
   const f = setup(t, { replay: true });
-  const task = f.backend('claude', '[noecho]', 'key', signal(), '@owner:test');
+  const task = f.backend('claude', scope === 'child replay' ? '[noecho] [child-replay]' : '[noecho]', 'key', signal(), '@owner:test');
   await until(() => f.calls().some(call => call.waitingUpdate));
   await assert.rejects(f.backend.steer('maybe lost', 'key', signal(), '@owner:test'), /before confirming/);
   assert.equal(await task, 'Answer without echo');
@@ -1073,7 +1208,7 @@ test('unexpected Claude failures identify their stage without exposing exception
   assert.ok(f.calls().every(call => !call.args?.includes('--print')));
 });
 
-for (const mode of ['fallback', 'progress', 'auth', 'synthetic']) {
+for (const mode of ['fallback', 'progress', 'auth', 'synthetic', 'lifecycle']) {
   test(`Claude child assistant output does not replace parent output: ${mode}`, async t => {
     const f = setup(t), updates: string[] = [];
     f.state.update('parent', { claude: 'claude-session-1' });
@@ -1082,6 +1217,10 @@ for (const mode of ['fallback', 'progress', 'auth', 'synthetic']) {
     assert.equal(result, mode === 'progress' ? 'Parent final answer' : 'Parent answer');
     assert.deepEqual(updates, mode === 'progress' ? ['Parent answer'] : []);
     assert.equal(f.state.session('parent').claude, 'claude-session-1');
+    assert.equal(f.state.session('parent').claudeReport?.model, 'resolved-claude');
+    const checkpoint = f.state.session('parent').claudeCheckpoint!;
+    assert.equal(checkpoint.generation, 0);
+    assert.equal(checkpoint.claudeWindow, undefined);
     assert.equal(f.calls().filter(call => call.input).length, 1);
   });
 }
@@ -1091,11 +1230,104 @@ test('Claude child control requests still require permission', async t => {
   let requests = 0;
   const result = await f.backend('claude', '[permission] [child-permission]', 'child-permission', signal(), '@owner:test', [], async question => {
     requests++;
+    assert.equal(f.state.session('child-permission').claude, 'claude-session-1');
     assert.match(question.text, /Command: touch x/);
     return question.deny;
   });
   assert.equal(requests, 1);
   assert.equal(result, 'Permission deny');
+});
+
+test('a late child request cannot open a confirmation after the parent closes input', async t => {
+  const f = setup(t);
+  const requests: string[] = [];
+  const result = await f.backend('claude', '[late-child-permission]', 'late-child', signal(), '@owner:test', [], async question => {
+    requests.push(question.text);
+    return question.deny;
+  });
+  assert.equal(result, 'Parent answer');
+  assert.deepEqual(requests, []);
+});
+
+test('a pending child confirmation expires before Matrix reports an incomplete Claude run', async t => {
+  const f = setup(t);
+  let pending: AbortSignal | undefined;
+  let expiredAtNotice: boolean | undefined;
+  const interact: Interact = (_request, requestSignal) => {
+    pending = requestSignal;
+    return new Promise((_resolve, reject) => requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true }));
+  };
+  await assert.rejects(f.backend('claude', '[permission] [child-permission] [exit-during-compaction]', 'exit', signal(), '@owner:test', [], interact, undefined, {
+    compaction: async phase => { if (phase === 'unconfirmed') expiredAtNotice = pending?.aborted; },
+  }), /without a complete result/);
+  assert.equal(expiredAtNotice, true);
+});
+
+for (const cancelFirst of [false, true]) test(`Claude cancellation releases the conversation with inherited output open (cancel before exit: ${cancelFirst})`, async t => {
+  const f = setup(t, { replay: true });
+  const held = join(f.dir, 'hold-output');
+  writeFileSync(held, '');
+  const controller = new AbortController();
+  const reason = new Error('cancel with inherited output open');
+  const prompt = '[permission] [child-permission] [hold-output-open]' + (cancelFirst ? ' [wait-for-cancel]' : '');
+  let pending: AbortSignal | undefined;
+  const task = f.backend('claude', prompt, 'held-output', controller.signal, '@owner:test', [],
+    (_question, requestSignal) => new Promise((_resolve, reject) => {
+      pending = requestSignal;
+      requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
+    }));
+  let settled = false;
+  const rejected = assert.rejects(task, error => error === reason).then(() => { settled = true; });
+  try {
+    await until(() => !!pending, 30_000);
+    assert.equal(await f.backend.steer('continue', 'held-output', signal(), '@owner:test'), true);
+    await until(() => f.calls().some(call => call.holdingOutput));
+    await until(() => existsSync(join(f.dir, 'descendant-ready')));
+    if (cancelFirst) assert.equal(pending?.aborted, false);
+    else await until(() => !!pending?.aborted);
+    controller.abort(reason);
+    await until(() => settled);
+    assert.equal(await f.backend('claude', 'retry', 'held-output', signal(), '@owner:test'), 'Claude answer');
+    rmSync(held);
+    const pid = Number(readFileSync(join(f.dir, 'descendant-ready'), 'utf8'));
+    const marker = join(f.dir, 'post-cancel-write');
+    await until(() => {
+      if (existsSync(marker)) return true;
+      try { process.kill(pid, 0); return false; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true; throw error; }
+    });
+    assert.equal(existsSync(marker), false);
+  } finally {
+    controller.abort(reason);
+    rmSync(held, { force: true });
+    await rejected;
+  }
+});
+
+test('Claude drains inherited output on success and ignores new confirmations after stdin closes', async t => {
+  const f = setup(t, { replay: true });
+  const held = join(f.dir, 'hold-output');
+  writeFileSync(held, '');
+  const requests: AbortSignal[] = [];
+  const task = f.backend('claude', '[permission] [child-permission] [hold-output-open] [drain-output]', 'drain', AbortSignal.timeout(30_000),
+    '@owner:test', [], (_question, requestSignal) => new Promise((_resolve, reject) => {
+      requests.push(requestSignal);
+      requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
+    }));
+  async function releaseAfterInputCloses() {
+    try {
+      await until(() => requests.length === 1, 30_000);
+      assert.equal(await f.backend.steer('continue', 'drain', signal(), '@owner:test'), true);
+      await until(() => requests[0].aborted);
+    } finally {
+      rmSync(held, { force: true });
+    }
+  }
+  const [reply] = await Promise.all([task, releaseAfterInputCloses()]);
+  assert.equal(reply, 'abcdef'.repeat(20000));
+  assert.equal(requests.length, 1);
+  const journal = readFileSync(join(f.config.dataDir, 'diagnostics/claude/stderr.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(journal.filter(entry => entry.event === 'stderr').map(entry => entry.text).join(''), 'diagnostic'.repeat(3000));
 });
 
 test('Claude confirmation transport failure is not a human decline and releases the conversation', async t => {
@@ -1119,12 +1351,12 @@ test('Claude confirmation transport failure is not a human decline and releases 
   assert.equal(await f.backend('claude', 'retry', 'confirmation-failure', signal(), '@owner:test'), 'Claude answer');
 });
 
-test('Claude cancellation while awaiting confirmation preserves cancellation instead of a decline', async t => {
+test('Claude cancellation while awaiting a child confirmation preserves cancellation and the parent session', async t => {
   const f = setup(t), controller = new AbortController();
   let shown!: () => void;
   const ready = new Promise<void>(resolve => { shown = resolve; });
   const reason = new Error('caller cancelled');
-  const task = f.backend('claude', '[permission]', 'cancel-confirmation', controller.signal, '@owner:test', [], (_question, requestSignal) =>
+  const task = f.backend('claude', '[permission] [child-permission]', 'cancel-confirmation', controller.signal, '@owner:test', [], (_question, requestSignal) =>
     new Promise((_resolve, reject) => {
       requestSignal.addEventListener('abort', () => reject(requestSignal.reason), { once: true });
       shown();
@@ -1134,4 +1366,6 @@ test('Claude cancellation while awaiting confirmation preserves cancellation ins
   controller.abort(reason);
   await rejected;
   assert.ok(!f.calls().some(call => call.response));
+  assert.equal(f.state.session('cancel-confirmation').claude, 'claude-session-1');
+  assert.equal(await f.backend('claude', 'continue', 'cancel-confirmation', signal(), '@owner:test'), 'Claude answer');
 });

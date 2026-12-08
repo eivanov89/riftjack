@@ -1,3 +1,4 @@
+import { claudeHelp } from '../fixtures/claude-help.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { startConfirmationMcp, requestConfirmation } from '../../src/confirmation-mcp.js';
@@ -59,7 +60,7 @@ for (const kind of ['codex', 'claude'] as const) test(`${kind} exposes confirmat
   const cli = join(root, 'cli.cjs');
   writeFileSync(cli, `#!/usr/bin/env node
 const args=process.argv.slice(2), send=v=>console.log(JSON.stringify(v));
-if(args.includes('--help')) { console.log('--input-format --output-format --permission-mode --permission-prompt-tool --append-system-prompt --tools --settings --resume'); process.exit(); }
+if(args.includes('--help')) { console.log(${JSON.stringify(claudeHelp)}); process.exit(); }
 if(args[0]==='auth') { send({loggedIn:true,authMethod:'claude.ai'}); process.exit(); }
 let connection;
 async function work(){
