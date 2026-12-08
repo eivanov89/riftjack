@@ -4,6 +4,7 @@ import { Bridge } from '../../src/bridge.js';
 import { ExecutorJobs } from '../../src/executor-jobs.js';
 import type { ExecutorOperation } from '../../src/executor-protocol.js';
 import { RateLimitedMatrixClient } from '../../src/rate-limited-matrix-client.js';
+import { WorkerMatrixClient } from '../../src/worker-matrix-client.js';
 import { WorkerServer } from '../../src/worker-server.js';
 
 const bot = '@builder:example.com', owner = '@alice:example.com', host = '@executor:example.com';
@@ -12,7 +13,7 @@ const origin = { room: dm, sender: owner, event: '$input', session: 'native', ke
 const run = { action: 'run', request_id: 'compile', argv: ['/bin/echo', 'hello'] };
 let peer = owner;
 let operation: ExecutorOperation;
-let emit: NonNullable<Parameters<MatrixClient['startSync']>[0]>;
+let emit: WorkerMatrixClient['admit'];
 let bridge: Bridge, route: NonNullable<Parameters<Bridge['recoverMessages']>[0]>;
 const captured: string[] = [], handled: string[] = [];
 
@@ -33,8 +34,7 @@ RateLimitedMatrixClient.prototype['requestOnce'] = async (method, endpoint, _par
   operation = body['riftjack.executor_request'];
   return { event_id: '$submission' };
 };
-MatrixClient.prototype.start = function () { return this['startSyncInternal'](); };
-MatrixClient.prototype['startSync'] = async callback => { emit = callback!; };
+WorkerMatrixClient.prototype.start = async function () { emit = this['admit'].bind(this); };
 Bridge.prototype.recoverMessages = async function (filter) { bridge = this; route = filter!; };
 Bridge.prototype.capture = room => { captured.push(room); };
 Bridge.prototype.handle = async room => { handled.push(room); };
