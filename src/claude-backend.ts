@@ -259,8 +259,8 @@ export async function checkClaude(config: Config, signal = new AbortController()
   for (const flag of ['--input-format', '--output-format', '--permission-mode', '--permission-prompt-tool', '--append-system-prompt', '--tools', '--settings', '--resume']) {
     if (!help.includes(flag)) throw new PublicError('This Claude Code version lacks required headless options. Update Claude Code on the host.');
   }
-  if (!claudeSkillsEnabled(config) && !help.includes('--disable-slash-commands')) {
-    throw new PublicError('This Claude Code version lacks --disable-slash-commands, which Riftjack needs to disable skills. Update Claude Code on the host.');
+  if (!help.includes('--disable-slash-commands')) {
+    throw new PublicError('This Claude Code version lacks --disable-slash-commands, which Riftjack uses to disable skills during quota checks. Update Claude Code on the host.');
   }
   if (claudeAutoReview(config) && !/--permission-mode[\s\S]{0,250}["']auto["']/.test(help)) {
     throw new PublicError('This Claude Code version does not advertise auto permission mode. Update Claude Code or select CLAUDE_PERMISSION_MODE=acceptEdits.');
@@ -338,7 +338,7 @@ export function claudeArguments(config: Config, session?: string, interactive = 
     sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: interactive && claudeApprovals(config) },
   };
   const args = ['--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', tools.join(','),
+    '--permission-mode', readOnly ? 'dontAsk' : automatic ? 'auto' : 'acceptEdits', '--tools', quotaCheck ? '' : tools.join(','),
     '--settings', JSON.stringify(settings)];
   if (!skillsEnabled) args.push('--disable-slash-commands');
   const servers: Record<string, object> = {};

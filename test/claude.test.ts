@@ -661,11 +661,11 @@ test('Claude quota checks keep delegation and skills disabled on an opted-in ins
   assert.doesNotMatch(args[args.indexOf('--append-system-prompt') + 1], /wait for.*subagent/i);
 });
 
-test('Claude checks the skill-disable switch before starting a task that needs it', async t => {
+test('Claude requires the skill-disable switch for quota checks even when conversation skills are enabled', async t => {
   const f = setup(t, { missingSkillSwitch: true });
   await assert.rejects(checkClaude(f.config), /--disable-slash-commands/);
   await assert.rejects(checkClaude({ ...f.config, claudeSkillsEnabled: true, sandbox: 'read-only' }), /--disable-slash-commands/);
-  await checkClaude({ ...f.config, claudeSkillsEnabled: true });
+  await assert.rejects(checkClaude({ ...f.config, claudeSkillsEnabled: true }), /--disable-slash-commands/);
   assert.ok(f.calls().every(call => !call.args.includes('--print')));
 });
 
