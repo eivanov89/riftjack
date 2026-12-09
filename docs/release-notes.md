@@ -20,6 +20,10 @@ the publication result includes both names.
 
 If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.
 
+## Session-bound task branches
+
+Operators can set `TASK_BRANCH_HELPER` for eligible writable bots. A direct owner turn can publish or finish a branch bound to its native session. The host helper checks the destination and lease. A resumed, previously attempted input requires a new owner turn for these actions.
+
 ## Restart while bots are busy
 
 The initial owner can send `!restart force` from Matrix to interrupt active turns and restart the connector. Use `!recover` in the original conversation to inspect unfinished human messages after startup.

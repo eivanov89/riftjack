@@ -201,6 +201,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
           } : disabledMcp,
           ...(config.codexReasoningEffort ? { model_reasoning_effort: config.codexReasoningEffort } : {}),
           [`mcp_servers.${EXECUTOR_SERVER}`]: tools.executor ? { url: tools.executor.url, http_headers: tools.executor.headers,
+            ...(hooks?.taskBranches && { tool_timeout_sec: Math.ceil(config.timeoutMs / 1000) }),
             required: true, enabled: true, enabled_tools: ['executor_jobs'], tools: { executor_jobs: { approval_mode: 'approve' } },
           } : disabledMcp,
           [`mcp_servers.${ROOM_MESSAGE_SERVER}`]: rooms ? { url: rooms.url, http_headers: rooms.headers,

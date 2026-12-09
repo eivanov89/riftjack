@@ -52,6 +52,7 @@ import { SharedBacklog } from './shared-backlog.js';
 import { ConversationLinks, mentionText } from './conversation-links.js';
 import { sendConfirmation } from './confirmation-message.js';
 import { createBackend } from './backends.js';
+import { checkTaskBranchHelper, taskBranchAction } from './task-branch.js';
 import { Accounts, parseManagerRequest, provision, PublicError, type Account } from './accounts.js';
 import { errorMessage } from './errors.js';
 import { Access, parseAccessRequest } from './access.js';
@@ -97,7 +98,8 @@ async function main() {
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
-    if (config.executorClientsFile && existsSync(accountFile)) {
+    if (config.taskBranchHelper) checkTaskBranchHelper(config.taskBranchHelper, config.workspace);
+    if ((config.executorClientsFile || config.taskBranchHelper) && existsSync(accountFile)) {
       for (const account of new Accounts(accountFile).list()) {
         if (!account.workspace) continue;
         let workspace: string;
@@ -106,7 +108,8 @@ async function main() {
           if (!(error instanceof PublicError)) throw error;
           continue; // An unavailable workspace is reported when this account starts.
         }
-        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        if (config.taskBranchHelper) checkTaskBranchHelper(config.taskBranchHelper, workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -538,6 +541,7 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
+      taskBranch: config.taskBranchHelper && executor && policy ? taskBranchAction(config.taskBranchHelper, botConfig.workspace, account.userId, access.owner) : undefined,
       executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),

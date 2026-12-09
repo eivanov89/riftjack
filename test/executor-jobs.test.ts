@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -516,14 +516,54 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   const f = setup(t);
   const data = join(f.dir, 'data'); mkdirSync(data);
   const account = { userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture' };
-  const check = (workspace: string) => {
+  const helper = join(f.dir, 'branch-helper');
+  writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const check = (workspace: string, helperPath = helper) => {
     writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ ...account, workspace }]));
     return spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], { encoding: 'utf8', timeout: 10000,
       env: { PATH: process.env.PATH, MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human,
-        DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace } });
+        DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, ...(helperPath && { TASK_BRANCH_HELPER: helperPath }), RIFTJACK_WORKSPACE: f.workspace } });
   };
   const missing = check(join(f.dir, 'missing'));
   assert.equal(missing.status, 0, missing.stderr);
-  const exposed = check(f.dir);
+  const other = join(f.dir, 'other');
+  mkdirSync(other);
+  const outside = join(f.dir, 'outside-link'), workspaceLink = join(other, 'helper-link');
+  symlinkSync(helper, outside);
+  const linked = check(other, outside);
+  assert.equal(linked.status, 0, linked.stderr);
+  symlinkSync(helper, workspaceLink);
+  const throughWorkspace = join(f.dir, 'workspace-link');
+  symlinkSync(workspaceLink, throughWorkspace);
+  assert.notEqual(check(other, throughWorkspace).status, 0);
+  const localHelper = join(other, 'helper');
+  writeFileSync(localHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const denied = check(other, localHelper);
+  assert.notEqual(denied.status, 0); assert.match(denied.stderr, /TASK_BRANCH_HELPER/);
+  linkSync(helper, join(other, 'alias'));
+  const hardLinked = check(other);
+  assert.notEqual(hardLinked.status, 0); assert.match(hardLinked.stderr, /single-link/);
+  rmSync(join(other, 'alias'));
+  const exposed = check(f.dir, '');
   assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
+});
+
+test('a pending restart prevents a task branch operation in an active turn', async t => {
+  const f = setup(t), state = new State(join(f.dir, 'sessions.json'));
+  let stopping = false, calls = 0, denied = false;
+  const bridge = new Bridge({
+    botId: bot, kind: 'codex', owner: human, since: 0, timeoutMs: 10000, state, executorJobs: f.open(),
+    isPrivateRoom: async () => true, isAuthorized: () => true, isStopping: () => stopping,
+    taskBranch: async () => { calls++; return 'published'; }, report: error => { throw error; }, reply: async () => {},
+    run: async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { codex: origin.session });
+      stopping = true;
+      await assert.rejects(hooks!.executorJobs!({ action: 'publish_task_branch' }, signal), /stopping/);
+      denied = true; return 'done';
+    },
+  });
+  t.after(() => bridge.stop());
+  await bridge.handle(origin.room, { type: 'm.room.message', sender: human, event_id: '$question', origin_server_ts: Date.now(),
+    content: { msgtype: 'm.text', body: 'Publish the task' } });
+  assert.equal(calls, 0); assert.ok(denied);
 });

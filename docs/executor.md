@@ -331,3 +331,31 @@ exit "$status"
 ```
 
 The Git server must allow fetching the supplied pushed commit. Full logs and artifacts stay on the build host. The wrapper prints their locations and up to 1500 bytes of error output. The executor runner terminates a job when captured stdout/stderr (including stream labels) reaches **8 MiB**. Redirection in the wrapper keeps verbose build output out of that capture. Timeout and cancellation signal the ordinary process group; detached daemons and privileged children may survive. Keep the build in the foreground and inspect host-side effects after interruption.
+
+### Host-managed task branches
+
+A connector operator may set `TASK_BRANCH_HELPER` to a trusted absolute executable outside all agent workspaces.
+An owner turn of an independent writable bot with an executor grant can then
+use `executor_jobs` actions `publish_task_branch` and `finish_task_branch`,
+with a short destination `branch`, full commit `head` and original `base`.
+The connector runs the helper in the bot workspace with five positional
+arguments: action, a digest of the bot and native conversation, branch, head,
+and base. The helper owns fork policy, validation, durable branch binding,
+leases and closure. Enable this feature only when the host isolates the helper's
+publication authority from every model shell. A separate service account or a
+credential restricted to an authenticated connector service can enforce this.
+The scope digest identifies the conversation. The helper must authenticate its
+caller independently before using publication credentials. Treat workspace-controlled Git
+configuration and hooks as untrusted when operating with those credentials.
+The owner can discover these actions on the executor tool. Calls require a fresh owner turn.
+A replay, a merged restart notice or steering from another source withdraws this permission.
+Same-owner steering preserves it. Existing session history and backend continuity instructions
+remain available. The helper must stay in the foreground until its operation finishes.
+On success, the connector returns stdout. The combined stdout and stderr limit is 16 KiB.
+On cancellation or excess output, the connector sends SIGKILL to the running helper’s
+process group on POSIX. After the helper exits, the connector closes remaining output
+pipes after a short drain interval. The helper
+must use crash-consistent records and manage its descendants and deadline. An abrupt
+connector exit can leave a submission in progress. Inspect its durable helper
+record and the remote ref before retrying an interrupted operation.
+Ordinary publication continues to use the connector's approval workflow.
