@@ -190,13 +190,14 @@ See [working through Matrix](docs/chat.md) for confirmations, attachments, plugi
 
 Coding bots with workspace-write access expose `run_detached` on macOS and Linux.
 `start` reviews an absolute executable and argument array, workspace `cwd`, optional
-environment overrides, and a timeout (up to seven days). The human confirms that
-the task may outlive the turn and connector. Never put secrets in arguments or
+environment overrides, and a timeout (up to seven days). The owner can preapprove specific argument prefixes with
+`DETACHED_AUTO_APPROVE_ARGV`. Other launches require Matrix confirmation
+before they can outlive the turn and connector. Never put secrets in arguments or
 environment overrides: the review and saved command contain their literal values.
 
-`start` and `close` return an **operation_id** while a connector-owned confirmation
-waits independently of the model turn. Its saved result arrives in a background
-turn. `approval_status` with `id=operation_id` retrieves the full result; omit the
+`start` and `close` return an **operation_id**. The connector prepares the operation
+and sends any required confirmation independently of the model turn. Its saved
+result arrives in a background turn. `approval_status` with `id=operation_id` retrieves the full result; omit the
 ID to list recent operations. Connector restart expires unanswered approvals
 without replaying them. After an approved start, the result is **prepared**, not
 running. The agent invokes the returned

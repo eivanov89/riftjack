@@ -95,6 +95,7 @@ These are host settings, not per-bot model commands.
 | Option | Accepted values | Default / blank |
 | --- | --- | --- |
 | `CODEX_SANDBOX` | `workspace-write`, `read-only`; shared access intent, applied by each backend's own permission mechanism | `workspace-write` |
+| `DETACHED_AUTO_APPROVE_ARGV` | JSON array of argv prefixes for owner-requested detached launches | `[]` |
 | `CODEX_APPROVAL_POLICY` | `on-request` (permit escalation requests), `never` (deny escalations) | `on-request` |
 | `CODEX_APPROVALS_REVIEWER` | `user` (Matrix review), `auto_review` (Codex automatic review / “Approve for me”) | `user` |
 | `CLAUDE_PERMISSION_MODE` | `acceptEdits` (default edits + Matrix permissions), `auto` (Claude classifier) | `acceptEdits` |
@@ -110,7 +111,7 @@ operations. [Network setup](setup.md#optional-codex-command-network-access)
 explains limits. Pi does not provide an OS sandbox.
 
 `auto_review` uses Codex's own reviewer and requires CLI/policy support.
-`never` still denies escalations. Connector-owned publication, detached-run and
+`never` still denies escalations. By default, connector-owned publication, detached-run and
 explicit confirmation tools retain their human approval. Questions and login
 prompts remain interactive. [Automatic approval setup](setup.md#configuration-values-and-automatic-approval)
 explains how to select it. `CLAUDE_PERMISSION_MODE=auto` requests Claude Code's classifier with writable
@@ -202,3 +203,21 @@ inbox processing, the affected bot resumes from its last committed sync token.
 Other bots continue polling. A failed inbox or checkpoint write still stops the
 connector so its supervisor can recover the durable state. Riftjack does not
 automatically repeat a Matrix write after a lost response.
+
+### Detached launch approval
+
+Set `DETACHED_AUTO_APPROVE_ARGV='[["/opt/tools/review","check"]]'` in the
+instance environment to prepare matching owner requests automatically. Each
+prefix matches complete argv entries starting with the absolute executable.
+A prefix containing only the executable accepts all of its arguments. Place a
+trusted wrapper and its dependencies outside agent-writable directories. The
+connector matches the executable path and arguments. It does not pin the file
+contents. Include a subcommand when the wrapper also has administrative operations. The grant applies across working directories in the bot workspace
+and supported run timeouts. The connector tracks the Matrix inputs delivered
+to this turn. Fresh linked-room observations, connector notes, reaction feedback
+and replay of previously attempted work require ordinary confirmation. Feedback
+queued for a later turn leaves the current owner's request eligible.
+Existing session history and operator-selected compaction files remain available
+as reference material. Requests with environment overrides or script snapshots
+require Matrix confirmation. Launching the prepared command still uses the
+ordinary command tool and its sandbox. The saved result records the approval source.

@@ -22,7 +22,7 @@ export type ApprovalJobOptions = {
   timeoutMs: number;
   valid: (target: BackgroundTarget) => boolean;
   authorize: (target: BackgroundTarget) => Promise<void>;
-  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget) => Promise<string>;
+  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget, originatingSender?: string) => Promise<string>;
   send: (target: BackgroundTarget, request: Interaction, text: string, controls: ReactionControls, markdown: string, signal: AbortSignal) => Promise<void>;
   notify: (id: string, target: BackgroundTarget, message: string) => void;
   report: (error: unknown) => void;
@@ -72,7 +72,7 @@ export class ApprovalJobs {
     live.controller.signal.throwIfAborted();
     if (!this.options.valid(live.job.target)) throw new PublicError(`${this.options.label} access or session changed.`);
   }
-  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal): Promise<string> {
+  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, originatingSender?: string): Promise<string> {
     signal.throwIfAborted();
     const parsed = this.options.validate(input);
     await this.options.authorize(target);
@@ -93,10 +93,10 @@ export class ApprovalJobs {
     timer.unref();
     const live = { job, controller, timer, interactions: new Interactions() };
     this.live.set(job.id, live);
-    void this.run(live).catch(this.options.report);
+    void this.run(live, originatingSender).catch(this.options.report);
     return JSON.stringify({ [this.options.idField]: job.id, status: 'preparing', message: this.options.receipt });
   }
-  private async run(live: Live) {
+  private async run(live: Live, originatingSender?: string) {
     const { job, controller, interactions } = live;
     try {
       await this.authorize(live);
@@ -111,7 +111,7 @@ export class ApprovalJobs {
         if (decision === request.approve) { job.state = this.options.kind === 'publication' ? 'publishing' : 'executing'; this.save(); }
         return decision;
       };
-      const result = await this.options.execute(job.input, controller.signal, interact, () => this.authorize(live), job.target);
+      const result = await this.options.execute(job.input, controller.signal, interact, () => this.authorize(live), job.target, originatingSender);
       // A successful Git response is evidence even if cancellation raced with it.
       job.result = result;
       job.state = this.options.outcome(result);
