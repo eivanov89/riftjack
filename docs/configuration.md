@@ -202,3 +202,26 @@ inbox processing, the affected bot resumes from its last committed sync token.
 Other bots continue polling. A failed inbox or checkpoint write still stops the
 connector so its supervisor can recover the durable state. Riftjack does not
 automatically repeat a Matrix write after a lost response.
+
+### Audited Git publication
+
+Install `publication-grants.json` in a bot’s private data directory with an array of grants. An installation with one grant in `publication-grant.json` can also supply additional entries in the array. To share defaults, place an array in `publication-defaults.json` in the instance data directory. Each default’s workspace is relative to the bot workspace. Per-bot grants name the canonical absolute repository root.
+
+```json
+[{
+  "workspace": "projects/demo",
+  "remote": "origin",
+  "url": "https://github.com/example/demo.git",
+  "branchPrefix": "tasks/",
+  "auditor": "/opt/demo/bin/audit-publication",
+  "allowBatch": true
+}]
+```
+
+This example is an instance default. Keep the grant files and auditor outside every agent workspace. Restart after changing them. Grant evaluation trusts the host account’s Git installation, repository configuration, credential helpers and hooks. Only enable it for repositories and workspaces managed under that trust boundary.
+
+The original request and selected publication conversation must both belong to the owner in the bot’s home room. The repository, remote name, push URL and branch must match the grant. A prefix ends with a slash. An empty prefix covers branches other than `main` and `master`. A grant with `branch` and `exclusive: true` selects one exact branch and suppresses other publication paths for that bot. An exclusive policy uses only the bot’s exclusive entries.
+
+Before pushing, the connector runs the auditor in the repository once per destination. Its arguments are the branch, full reviewed commit ID and expected old tip (or `new`). A nonzero exit stops the complete operation. A permitted batch uses a single atomic push with an exact lease on each destination. Subsequent local changes cannot substitute another commit. The connector rechecks authorization before pushing.
+
+Set `reviewBaseBranch` to allow a published review base. Its remote must match the grant’s destination or `upstreamUrl`. The branch’s own published destination is also eligible. The auditor can decide whether to admit the actual old and new tips. History replacement is refused by default. Set `historyReplacement` to `"prompt"` to require interactive approval for such updates. Requests outside a nonexclusive grant use the existing interactive review.

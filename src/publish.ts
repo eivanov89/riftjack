@@ -1,3 +1,4 @@
+import { auditGrantedPublication, grantsReview, type PublicationGrant } from './publication-grant.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { realpath, mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -345,8 +346,18 @@ export async function pushReviewed(review: PublishReview, signal: AbortSignal, a
   }
 }
 
-export async function requestPublish(input: unknown, workspace: string, reportRoot: string, maxBytes: number, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>): Promise<string> {
+export async function requestPublish(input: unknown, workspace: string, reportRoot: string, maxBytes: number, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, grants: readonly PublicationGrant[] = []): Promise<string> {
   const review = await preparePublish(publishInput(input), workspace, signal);
+  const branches = 'branches' in review ? review.branches : [review];
+  for (const grant of grants) {
+    if ((branches.length === 1 || grant.allowBatch) && branches.every(branch => grantsReview(grant, branch))) {
+      for (const branch of branches) await auditGrantedPublication(grant, branch, signal);
+      if ('branches' in review) await pushReviewedBatch(review, signal, authorize);
+      else await pushReviewed(review, signal, authorize);
+      return branches.map(branch => `Published ${branch.head} to ${branch.remote}/${branch.branch} under the configured standing grant.`).join('\n');
+    }
+  }
+  if (grants.some(grant => grant.exclusive)) throw new PublicError('Destination is outside this bot’s standing grant.');
   if ('branches' in review) return requestBatchPublication(review, reportRoot, maxBytes, signal, interact, authorize);
   if (Buffer.byteLength(review.html) > maxBytes) throw new PublicError('Complete HTML review exceeds the attachment limit.');
   const directory = await mkdtemp(join(reportRoot, 'publish-review-'));

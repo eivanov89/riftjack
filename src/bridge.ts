@@ -787,6 +787,10 @@ export class Bridge {
         if (runId) o.journal!.update(runId, runStage);
         current.running = true;
         const requestEvent = next.event;
+        // Linked peer and service turns can carry the owner's ID for private reply routing.
+        const humanRequest = requestEvent.sender && requestEvent.type === 'm.room.message' && requestEvent.content &&
+          !requestEvent.content[AGENT_TRIGGER] && !requestEvent.content[NOTICE] && !requestEvent.content[SERVICE]
+          ? { sender: requestEvent.sender, room } : undefined;
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
         // a previous turn's output. The transport reports each delivered part.
@@ -827,7 +831,7 @@ export class Bridge {
             const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
             if (!target) throw new PublicError('The agent session is not ready for publication.');
             turnLifetime.signal.throwIfAborted(); controller.signal.throwIfAborted();
-            return o.publications.start(input, target, AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]));
+            return o.publications.start(input, target, AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]), humanRequest);
           }
           if (selected.conversation) throw new PublicError('Selected-conversation publication requires connector-owned operations.');
           if (current.publication) throw new PublicError('A publication review is already pending.');
@@ -964,7 +968,7 @@ export class Bridge {
         }
         const manualTarget = verb === 'publish' ? this.publicationTarget(room, requestEvent, backendKey) : undefined;
         const task = verb === 'publish' ? (o.publications && manualTarget
-          ? o.publications.start(publication, manualTarget, controller.signal)
+          ? o.publications.start(publication, manualTarget, controller.signal, humanRequest)
           : o.publish!(publication, controller.signal, interact, () => this.authorize(room, current)))
           : o.run(verb as Mode, modelPrompt,
             backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);

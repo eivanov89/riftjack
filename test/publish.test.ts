@@ -466,3 +466,98 @@ test('report-only CLI retains the malformed request parser cause on stderr', () 
   const diagnostic = JSON.parse(failed.stderr.trim().split('\n').at(-1)!);
   assert.ok(diagnostic.errorDetails.nodes.some((node: { name?: string }) => node.name === 'SyntaxError'));
 });
+
+test('standing publication grant pushes only the exact audited branch without prompting', async t => {
+  const f = setup(t), branch = 'cases/demo', auditor = join(f.root, 'audit');
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'cases/', auditor };
+  const submit = (name = branch, authorize = async () => {}) => requestPublish(
+    { repository: '.', remote: 'origin', branches: [{ branch: name, head: f.head }] },
+    f.repo, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'), authorize, [grant]);
+  writeFileSync(auditor, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  await assert.rejects(submit(), /audit/i);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/'+branch), '');
+  writeFileSync(auditor, '#!/bin/sh\ntest "$1" = cases/demo && test "$2" = '+f.head+' && test "$3" = new\n');
+  await assert.rejects(submit(branch, async () => { throw Error('revoked'); }), /revoked/);
+  await assert.rejects(submit('ordinary'), /Manual review/);
+  const receipt = await submit();
+  assert.match(receipt, /Published/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/'+branch).split('\t')[0], f.head);
+});
+
+test('standing grant rejects rewrites and excludes multi-branch packages', async t => {
+  const f = setup(t), auditor = join(f.root,'audit');
+  writeFileSync(auditor,'#!/bin/sh\nexit 0\n',{mode:0o700});
+  const branch = 'cases/demo', grant = { workspace:f.repo, remote:'origin', url:f.remote, branchPrefix:'cases/', auditor };
+  f.git('push','origin',f.head+':refs/heads/'+branch);
+  const submit = (branches: {branch:string;head:string}[]) => requestPublish({ repository:'.',remote:'origin',branches },
+    f.repo,f.root,1024**2,signal(),async () => assert.fail('Manual review'),async () => {},[grant]);
+  await assert.rejects(submit([{branch,head:f.base}]),/fast-forward/);
+  await assert.rejects(submit([{branch:'cases/a',head:f.head},{branch:'cases/b',head:f.head}]),/Manual review/);
+  assert.equal(f.git('ls-remote','origin','refs/heads/'+branch).split('\t')[0],f.head);
+});
+
+test('single-branch standing grant checks its destination and fast-forwards the reviewed tip', async t => {
+  const f = setup(t), branch = 'cases/progress', auditor = join(f.root, 'audit');
+  f.git('push', 'origin', f.base + ':refs/heads/' + branch);
+  writeFileSync(auditor, '#!/bin/sh\ntest "$3" = ' + f.base + '\n', { mode: 0o700 });
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'cases/', auditor };
+  const submit = (policy: typeof grant, input: typeof f.input & { review_base?: { remote: string; branch: string } }) =>
+    requestPublish(input, f.repo, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'), async () => {}, [policy]);
+  const input = { ...f.input, branch };
+  for (const mismatch of [{ workspace: f.root }, { url: '/different' }, { remote: 'other' }]) {
+    await assert.rejects(submit({ ...grant, ...mismatch }, input), /Manual review/);
+  }
+  await assert.rejects(submit(grant, { ...input, review_base: { remote: 'origin', branch: 'main' } }), /Manual review/);
+  assert.match(await submit(grant, input), /standing grant/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/' + branch).split('\t')[0], f.head);
+});
+
+test('a second standing grant accepts only its configured published review base', async t => {
+  const f = setup(t), branch = 'cases/progress', auditor = join(f.root, 'audit');
+  writeFileSync(auditor, '#!/bin/sh\ntest "$1" = ' + branch + ' && test "$2" = ' + f.head + '\n', { mode: 0o700 });
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'cases/', auditor,
+    reviewBaseBranch: 'main', historyReplacement: 'prompt' as const };
+  const grants = [{ ...grant, workspace: f.root }, grant];
+  f.git('push', 'origin', f.base + ':refs/heads/another-base');
+  f.git('remote', 'add', 'mirror', f.remote);
+  const submit = (remote: string, base: string, head = f.head) => requestPublish(
+    { repository: '.', remote: 'origin', branches: [{ branch, head }], review_base: { remote, branch: base } },
+    f.repo, f.root, 1024 ** 2, signal(), async () => ({ publish: false }), async () => {}, grants);
+  assert.match(await submit('origin', 'another-base'), /declined/);
+  assert.match(await submit('mirror', 'main'), /declined/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/' + branch), '');
+  assert.match(await submit('origin', 'main'), /standing grant/);
+  assert.match(await submit('origin', 'main', f.base), /declined/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/' + branch).split('\t')[0], f.head);
+});
+
+test('a default grant admits a whole atomic package and keeps mixed or rewriting updates in review', async t => {
+  const f = setup(t), auditor = join(f.root, 'audit');
+  writeFileSync(auditor, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: '', auditor,
+    allowBatch: true, historyReplacement: 'prompt' as const };
+  const submit = (branches: { branch: string; head: string }[]) => requestPublish({ repository: '.', remote: 'origin', branches },
+    f.repo, f.root, 1024 ** 2, signal(), async () => ({ publish: false }), async () => {}, [grant]);
+  const a = { branch: 'a', head: f.head }, b = { branch: 'b', head: f.head };
+  assert.match(await submit([a, { ...b, branch: 'main' }]), /declined/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/a'), '');
+  writeFileSync(auditor, '#!/bin/sh\ntest "$1" != b\n');
+  await assert.rejects(submit([a, b]), /audit/i);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/a', 'refs/heads/b'), '');
+  writeFileSync(auditor, '#!/bin/sh\nexit 0\n');
+  assert.match(await submit([a, b]), /standing grant/);
+  assert.match(await submit([{ ...a, head: f.base }, { ...b, branch: 'c' }]), /declined/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/c'), '');
+});
+
+
+test('a fast-forward package may use its own published destination as the review base', async t => {
+  const f = setup(t), branch = 'topic', auditor = join(f.root, 'audit');
+  writeFileSync(auditor, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  f.git('push', 'origin', f.base + ':refs/heads/' + branch);
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: '', auditor, reviewBaseBranch: 'main' };
+  const result = await requestPublish({ repository: '.', remote: 'origin', branches: [{ branch, head: f.head }],
+    review_base: { remote: 'origin', branch } }, f.repo, f.root, 1024 ** 2, signal(),
+    async () => ({ publish: false }), async () => {}, [grant]);
+  assert.match(result, /standing grant/);
+});
