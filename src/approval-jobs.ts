@@ -16,6 +16,8 @@ export type ApprovalJobOptions = {
   label: string;
   idField: string;
   validate: (input: unknown) => unknown;
+  interruptedHint?: (input: unknown) => string | undefined;
+  journalInput?: (input: unknown) => unknown;
   outcome: (result: string) => ApprovalState;
   receipt: string;
   guidance: string;
@@ -50,11 +52,15 @@ export class ApprovalJobs {
         (j.target.thread !== undefined && !text(j.target.thread)) || !Number.isFinite(j.created) || !Number.isFinite(j.expires) ||
         !['preparing', 'awaiting_approval', 'publishing', 'executing', 'succeeded', 'declined', 'failed', 'cancelled', 'expired', 'interrupted', 'approved', 'prepared', 'closed'].includes(j.state) ||
         (j.notified !== undefined && typeof j.notified !== 'boolean') || (j.result !== undefined && typeof j.result !== 'string')) throw new Error('Invalid approval job.');
-      this.options.validate(j.input);
+      const parsed = this.options.validate(j.input);
+      if (this.options.journalInput) j.input = this.options.journalInput(parsed);
       // Never restore approval or replay push. Even a publishing record cannot
       // tell us whether Git completed before a crash; inspection is required.
-      if (active(j.state)) return { ...j, state: 'interrupted' as const, notified: false,
-        result: `${this.options.label}: connector restarted before completion. Previous confirmation expired. Inspect saved results before repeating an operation. No action was retried.` };
+      if (active(j.state)) {
+        const hint = j.state === 'publishing' ? this.options.interruptedHint?.(parsed) : undefined;
+        return { ...j, state: 'interrupted' as const, notified: false,
+          result: `${this.options.label}: connector restarted before completion. Previous confirmation expired. ${hint ?? 'Inspect saved results before repeating an operation.'} No action was retried.` };
+      }
       return j;
     });
     this.save();
@@ -87,7 +93,8 @@ export class ApprovalJobs {
     const now = Date.now(), timeout = this.options.timeoutFor?.(parsed) ?? this.options.timeoutMs;
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86_400_000) throw new PublicError('Invalid operation timeout.');
     const humanRequest = getHumanRequest?.();
-    const job: Job = { id: randomUUID(), target: { ...target }, input: parsed, state: 'preparing', created: now, expires: now + timeout };
+    const journalInput = this.options.journalInput ? this.options.journalInput(parsed) : parsed;
+    const job: Job = { id: randomUUID(), target: { ...target }, input: journalInput, state: 'preparing', created: now, expires: now + timeout };
     this.jobs.push(job);
     try { this.save(); } catch (error) { this.jobs.pop(); throw error; }
     const controller = new AbortController();
@@ -95,10 +102,10 @@ export class ApprovalJobs {
     timer.unref();
     const live = { job, controller, timer, interactions: new Interactions() };
     this.live.set(job.id, live);
-    void this.run(live, humanRequest).catch(this.options.report);
+    void this.run(live, parsed, humanRequest).catch(this.options.report);
     return JSON.stringify({ [this.options.idField]: job.id, status: 'preparing', message: this.options.receipt });
   }
-  private async run(live: Live, humanRequest?: HumanRequest) {
+  private async run(live: Live, input: unknown, humanRequest?: HumanRequest) {
     const { job, controller, interactions } = live;
     try {
       await this.authorize(live);
@@ -117,7 +124,7 @@ export class ApprovalJobs {
         await this.authorize(live);
         if (this.options.kind === 'publication' && job.state === 'preparing') { job.state = 'publishing'; this.save(); }
       };
-      const result = await this.options.execute(job.input, controller.signal, interact, authorizeAction, job.target, humanRequest);
+      const result = await this.options.execute(input, controller.signal, interact, authorizeAction, job.target, humanRequest);
       // A successful Git response is evidence even if cancellation raced with it.
       job.result = result;
       job.state = this.options.outcome(result);
@@ -134,8 +141,9 @@ export class ApprovalJobs {
   private cancelOne(id: string, state: 'cancelled' | 'expired' | 'interrupted', quiet: boolean) {
     const live = this.live.get(id);
     if (!live || live.controller.signal.aborted) return false;
+    const hint = live.job.state === 'publishing' ? this.options.interruptedHint?.(live.job.input) : undefined;
     live.job.state = state;
-    live.job.result = `${this.options.label} ${state}. ${this.options.guidance}`;
+    live.job.result = `${this.options.label} ${state}. ${hint ?? this.options.guidance}`;
     if (quiet) live.job.notified = true; // !cancel/reset/revocation must not wake a new agent turn.
     live.controller.abort(new PublicError(`${this.options.label} ${state}.`));
     live.interactions.close();
