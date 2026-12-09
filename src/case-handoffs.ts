@@ -9,7 +9,7 @@ import { PublicError } from './errors.js';
 export const CASE_HANDOFF = 'riftjack.case_handoff';
 export const phases = ['report', 'correction', 'revised-report'] as const;
 type Phase = typeof phases[number];
-export type Handoff = { case: string; phase: Phase; revision: string };
+export type Handoff = { case: string; phase: Phase; revision: string; round?: 2 };
 class CasePaused extends PublicError {}
 type Grant = Handoff & { id: string };
 type Receipt = { grant: Grant; from: string; room: string; to: string; textHash: string; event?: string | null; notified?: boolean;
@@ -32,13 +32,14 @@ function readOptional(file: string) {
     throw error;
   }
 }
-const slot = (dispatch: string, phase: Phase) => 'case-' + hash(JSON.stringify([dispatch, phase]));
+const slot = (dispatch: string, phase: Phase, round?: 2) => 'case-' + hash(JSON.stringify(round === 2 ? [dispatch, phase, 2] : [dispatch, phase]));
 export const revisionPattern = '^[0-9a-f]{40}$';
 const sha = new RegExp(revisionPattern);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 export function isHandoff(v: unknown): v is Handoff {
-  return object(v) && Object.keys(v).every(k => ['case', 'phase', 'revision'].includes(k))
+  return object(v) && Object.keys(v).every(k => ['case', 'phase', 'revision', 'round'].includes(k))
     && typeof v.case === 'string' && /^[a-z][a-z0-9_]{0,47}\/[0-9]{4}_[a-z][a-z0-9_]{0,63}$/.test(v.case)
+    && (!Object.hasOwn(v, 'round') || (v.round === 2 && (v.phase === 'correction' || v.phase === 'revised-report')))
     && phases.some(p => p === v.phase) && typeof v.revision === 'string' && sha.test(v.revision);
 }
 
@@ -106,23 +107,27 @@ export class CaseHandoffs {
     }
     const [sender, recipient] = this.route(request.phase);
     if (room !== this.policy.room || from !== sender || to !== recipient) throw new PublicError('Unauthorized case handoff route.');
-    const revision = (phase: Phase) => {
-      const id = slot(active.dispatch, phase), r = records[id];
+    const revision = (phase: Phase, round?: 2) => {
+      const id = slot(active.dispatch, phase, round), r = records[id];
       const [source, target] = this.route(phase);
-      if (r && (typeof r.event === 'string' || r.event === undefined) && r.grant.id === id && r.grant.case === active.case && r.grant.phase === phase
+      if (r && (typeof r.event === 'string' || (round === undefined && r.event === undefined)) && r.grant.id === id && r.grant.case === active.case && r.grant.phase === phase && r.grant.round === round
         && r.from === source && r.to === target && r.room === room) return r.grant.revision;
     };
-    if (request.phase === 'correction' && request.revision !== revision('report')) throw new PublicError('Correction requires the submitted report revision.');
-    if (request.phase === 'revised-report' && (!revision('correction') || request.revision === revision('report'))) {
+    if (request.round === 2 && (!active.followup || active.followup !== revision('revised-report'))) {
+      throw new PublicError('The active dispatch must request follow-up on the first revised report.');
+    }
+    if (request.phase === 'correction' && request.revision !== (request.round === 2 ? active.followup : revision('report'))) throw new PublicError('Correction requires the submitted report revision.');
+    if (request.phase === 'revised-report' && (!revision('correction', request.round) || request.revision === revision('report')
+      || (request.round === 2 && request.revision === active.followup))) {
       throw new PublicError('A revised report requires a delivered correction and a new revision.');
     }
     if (current.pause) throw new CasePaused('Case dispatch is paused.');
-    return slot(active.dispatch, request.phase);
+    return slot(active.dispatch, request.phase, request.round);
   }
 
   private matches(r: Receipt, from: string, room: string, to: string, grant: Grant, textHash: string) {
     return r.from === from && r.room === room && r.to === to && r.textHash === textHash
-      && r.grant.id === grant.id && r.grant.case === grant.case && r.grant.phase === grant.phase && r.grant.revision === grant.revision;
+      && r.grant.id === grant.id && r.grant.case === grant.case && r.grant.phase === grant.phase && r.grant.round === grant.round && r.grant.revision === grant.revision;
   }
 
   private entry(records: Record<string, Receipt>, from: string, room: string, to: string, request: Handoff,

@@ -47,6 +47,7 @@ test('room MCP advertises mention and passes it through validated', async t => {
   assert.equal(tools[0].inputSchema.properties.mention.type, 'boolean');
   assert.ok(tools[0].inputSchema.properties.action.enum.includes('receive_attachment'));
   assert.ok(tools[0].inputSchema.properties.action.enum.includes('send_files'));
+  assert.deepEqual(tools[0].inputSchema.properties.handoff.properties.round.enum, [2]);
   assert.equal((await (await post(server, 2, { ...request, mention: true })).json()).result.isError, undefined);
   // A mentioning text must fit whole into the notice that quotes it.
   const long = (await (await post(server, 3, { ...request, id: 'long', text: 'x'.repeat(7000), mention: true })).json()).result;
@@ -63,7 +64,7 @@ test('room MCP advertises mention and passes it through validated', async t => {
   assert.deepEqual(requests, [{ ...request, mention: true }, group]);
 });
 
-test('room MCP delivers an authenticated correction and reconciles a lost response after restart', async t => {
+test('room MCP delivers an authenticated follow-up and reconciles a lost response after restart', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'report-mcp-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const author = '@author:test', coordinator = '@coordinator:test', owner = '@alice:test';
@@ -76,13 +77,15 @@ test('room MCP delivers an authenticated correction and reconciles a lost respon
   const links = new ConversationLinks(linksFile, join(dir, 'history.json'),
     [{ userId: coordinator, kind: 'codex', name: 'Coordinator', accessToken: 'test' }], state, owner);
   const policy = { author, coordinator, room, state: join(dir, 'case.json') };
-  const A = 'a'.repeat(40), caseId = 'demo/0001_report';
-  writeFileSync(policy.state, JSON.stringify({ active: { case: caseId, dispatch: 'demo-dispatch' } }));
+  const A = 'a'.repeat(40), B = 'b'.repeat(40), caseId = 'demo/0001_report';
+  writeFileSync(policy.state, JSON.stringify({ active: { case: caseId, dispatch: 'demo-dispatch', followup: B } }));
   writeFileSync(join(dir, 'ledger.json'), '{}', { flag: 'wx' });
   const load = () => new CaseHandoffs(policy, join(dir, 'ledger.json'));
   let handoffs = load();
-  const initial = handoffs.reserve(author, room, coordinator, { case: caseId, phase: 'report', revision: A }, 'Initial report');
-  handoffs.confirm(initial.grant.id, '$report');
+  for (const phase of ['report', 'correction', 'revised-report'] as const) {
+    const [from, to] = phase === 'correction' ? [coordinator, author] : [author, coordinator];
+    handoffs.confirm(handoffs.reserve(from, room, to, { case: caseId, phase, revision: phase === 'revised-report' ? B : A }, phase).grant.id, '$' + phase);
+  }
   const accepted = new Map<string, MatrixEvent>();
   const signal = new AbortController().signal;
   let sourceAllowed = true;
@@ -93,7 +96,7 @@ test('room MCP delivers an authenticated correction and reconciles a lost respon
         beforeAuthorization?.();
         await authorize();
         if (!accepted.has(txn)) {
-          accepted.set(txn, { type: 'm.room.message', room_id: target, sender: coordinator, event_id: '$correction', content });
+          accepted.set(txn, { type: 'm.room.message', room_id: target, sender: coordinator, event_id: '$correction2', content });
           throw new Error('Matrix accepted the event before the connection closed.');
         }
         return accepted.get(txn)!.event_id!;
@@ -102,7 +105,7 @@ test('room MCP delivers an authenticated correction and reconciles a lost respon
       const store = new DeliveryReceipts(join(dir, 'deliveries.json')).scoped({ room: home, sender: owner, key, session: 'test-thread' }, 'rooms');
       return { ...store, run: (...args) => { beforeReserve?.(); return store.run(...args); } };
     }), signal);
-  const input = { ...request, room, mentions: [author], handoff: { case: caseId, phase: 'correction', revision: A } };
+  const input = { ...request, room, mentions: [author], handoff: { case: caseId, phase: 'correction', revision: B, round: 2 } };
   const ledger = join(dir, 'ledger.json'), beforeCorrection = readFileSync(ledger);
   for (const stage of ['reservation', 'authorization', 'source']) {
     let entered = false, reachedTransport = false;
@@ -132,9 +135,9 @@ test('room MCP delivers an authenticated correction and reconciles a lost respon
   handoffs = load();
   const second = await start(); t.after(() => second.close());
   const receipt = JSON.parse((await (await post(second, 2, input)).json()).result.content[0].text);
-  assert.equal(receipt.event_id, '$correction');
-  assert.equal(receipt.handoff.phase, 'correction');
-  const reordered = { ...input, handoff: { revision: A, phase: 'correction', case: caseId } };
+  assert.equal(receipt.event_id, '$correction2');
+  assert.equal(receipt.handoff.round, 2);
+  const reordered = { ...input, handoff: { round: 2, revision: B, phase: 'correction', case: caseId } };
   assert.equal((await (await post(second, 9, reordered)).json()).result.isError, undefined);
   const status = (await (await post(second, 3, { action: 'status', id: input.id })).json()).result;
   assert.equal(JSON.parse(status.content[0].text).result.transaction_id, receipt.transaction_id);
@@ -151,8 +154,8 @@ test('room MCP delivers an authenticated correction and reconciles a lost respon
   }
   assert.equal(notices.length, 1);
   assert.ok(notices[0].includes(JSON.stringify(receipt.handoff)));
-  const report = { ...input, id: 'changed', text: 'Different correction', handoff: { case: caseId, phase: 'correction', revision: A } };
-  // The existing correction has different text. Reject it before transport.
+  const report = { ...input, id: 'initial', handoff: { case: caseId, phase: 'correction', revision: A } };
+  // The original correction already has different text. Reject it before transport.
   assert.equal((await (await post(second, 5, report)).json()).result.isError, true);
 });
 

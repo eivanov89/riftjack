@@ -39,9 +39,72 @@ test('first revision occupies one durable slot for this dispatch', t => {
   assert.equal(f.reload().reserve(author, room, coordinator, revised, 'Report note').event, '$revised-report');
 });
 
+const follow = { ...correction, revision: B, round: 2 } as const;
+const final = { ...revised, revision: C, round: 2 } as const;
+test('round two reconciles one accepted Matrix transaction after restart', async t => {
+  for (const recovery of ['echo', 'retry']) for (const withdrawn of [false, true]) {
+    await t.test(recovery + (withdrawn ? ' after withdrawal' : ''), async t => {
+      const f = fixture(t);
+      let h = f.reload();
+      for (const request of [report, correction, revised]) {
+        const [from, to] = request.phase === 'correction' ? [coordinator, author] : [author, coordinator];
+        h.confirm(h.reserve(from, room, to, request, 'Note').grant.id, '$' + request.phase);
+      }
+      const originals = f.records();
+      const reserve = () => h.reserve(coordinator, room, author, follow, 'Please revise.');
+      const submit = () => h.reserve(author, room, coordinator, final, 'Final');
+      assert.throws(reserve);
+      f.save({ active: { ...active, followup: A } });
+      assert.throws(reserve);
+      f.save({ active: { ...active, followup: B } });
+      assert.throws(submit);
+      const accepted = new Map<string, string>();
+      function send(loseResponse: boolean) {
+        const receipt = reserve(), id = receipt.grant.id;
+        if (!accepted.has(id)) accepted.set(id, '$event' + accepted.size);
+        if (loseResponse) throw new Error('Lost Matrix response');
+        h.confirm(id, accepted.get(id)!);
+      }
+      const grant = reserve().grant;
+      assert.throws(() => send(true), /Lost Matrix response/);
+      assert.throws(submit);
+      if (withdrawn) f.save({ active });
+      h = f.reload();
+      const content = { msgtype: 'm.text', body: 'Please revise.', 'm.mentions': { user_ids: [author] }, [CASE_HANDOFF]: grant };
+      const event = { type: 'm.room.message', room_id: room, sender: coordinator, event_id: '$event0', content };
+      const notices: string[] = [];
+      const echo = () => {
+        h.receive(room, author, event, home);
+        h.deliverPending(author, home, (id, msg) => { assert.equal(id, grant.id); notices.push(msg); });
+      };
+      if (recovery === 'echo') {
+        echo();
+        if (!withdrawn) assert.equal(reserve().event, '$event0');
+      }
+      if (withdrawn) assert.throws(() => send(false));
+      else send(false);
+      echo(); h = f.reload(); echo();
+      assert.equal(notices.length, withdrawn ? 0 : 1);
+      assert.deepEqual([...accepted], [[grant.id, '$event0']]);
+      if (withdrawn) assert.throws(submit);
+      else {
+        for (const revision of [A, B]) assert.throws(() => h.reserve(author, room, coordinator, { ...final, revision }, 'Final'));
+        assert.equal(reserve().event, '$event0');
+        const result = submit();
+        h.confirm(result.grant.id, '$final');
+        assert.equal(f.reload().reserve(author, room, coordinator, final, 'Final').event, '$final');
+        assert.throws(() => h.reserve(author, room, coordinator, final, 'Changed'));
+        f.save({ active }); assert.throws(submit);
+      }
+      assert.equal(h.validNotice(author, grant.id), false);
+      for (const [id, r] of Object.entries(originals)) assert.deepEqual(f.records()[id], r);
+    });
+  }
+});
+
 test('handoff metadata and actual event route must match an active reservation', t => {
   const f = fixture(t), h = f.reload();
-  for (const bad of [{ ...report, round: 2 },
+  for (const bad of [{ ...report, round: 2 }, { ...final, round: 1 }, { ...final, round: '2' },
     { ...revised, extra: true }, { ...revised, revision: 'abc1234' }]) assert.equal(isHandoff(bad), false);
   assert.throws(() => h.reserve(coordinator, room, author, report, 'Initial'));
   assert.throws(() => h.reserve(author, '!wrong:test', coordinator, report, 'Initial'));
@@ -62,6 +125,23 @@ test('handoff metadata and actual event route must match an active reservation',
     h.deliverPending(coordinator, home, reject);
     assert.throws(() => h.recheck(r));
   }
+});
+
+test('legacy first-round records authorize follow-up, an unconfirmed second correction cannot authorize C', t => {
+  const f = fixture(t), h = f.reload();
+  for (const request of [report, correction, revised]) {
+    const [from, to] = request.phase === 'correction' ? [coordinator, author] : [author, coordinator];
+    const entry = h.reserve(from, room, to, request, 'Note');
+    const records = f.records();
+    delete records[entry.grant.id].event;
+    writeFileSync(f.ledger, JSON.stringify(records));
+  }
+  f.save({ active: { ...active, followup: B } });
+  const second = f.reload().reserve(coordinator, room, author, follow, 'More work');
+  const records = f.records();
+  delete records[second.grant.id].event;
+  writeFileSync(f.ledger, JSON.stringify(records));
+  assert.throws(() => f.reload().reserve(author, room, coordinator, final, 'Final'));
 });
 
 test('a saturated notification queue permits sync checkpointing and admits one notice after restart', async t => {
@@ -106,6 +186,49 @@ test('a saturated notification queue permits sync checkpointing and admits one n
   f.reload().deliverPending(coordinator, target, admit);
   const saved = JSON.parse(readFileSync(path, 'utf8'));
   assert.equal(saved.watches.filter((w: { id: string }) => w.id === grant.id).length, 1);
+});
+
+test('withdrawal cancels a deferred correction notice and blocks C', t => {
+  const f = fixture(t), h = f.reload();
+  for (const request of [report, correction, revised]) {
+    const [from, to] = request.phase === 'correction' ? [coordinator, author] : [author, coordinator];
+    h.confirm(h.reserve(from, room, to, request, 'Note').grant.id, '$' + request.phase);
+  }
+  f.save({ active: { ...active, followup: B } });
+  const grant = h.reserve(coordinator, room, author, follow, 'Review again').grant;
+  h.receive(room, author, { type: 'm.room.message', sender: coordinator, event_id: '$second',
+    content: { msgtype: 'm.text', body: 'Review again', 'm.mentions': { user_ids: [author] }, [CASE_HANDOFF]: grant } }, home);
+  assert.equal(h.pendingRoom(author), room);
+  f.save({ active });
+  const restored = f.reload();
+  restored.deliverPending(author, home, () => assert.fail('Withdrawn notice admitted'));
+  assert.equal(f.reload().pendingRoom(author), undefined);
+  assert.throws(() => h.reserve(author, room, coordinator, final, 'C'));
+});
+
+test('a final notice waits through pause and respects withdrawal after Matrix confirmation', t => {
+  for (const withdraw of [false, true]) {
+    const f = fixture(t), h = f.reload(), approved = { ...active, followup: B };
+    f.save({ active: approved });
+    for (const request of [report, correction, revised, follow]) {
+      const [from, to] = request.phase === 'correction' ? [coordinator, author] : [author, coordinator];
+      h.confirm(h.reserve(from, room, to, request, 'Note').grant.id, '$' + request.phase + (request === follow ? '2' : ''));
+    }
+    const r = h.reserve(author, room, coordinator, final, 'Final');
+    h.confirm(r.grant.id, '$final');
+    const event = { type: 'm.room.message', room_id: room, sender: author, event_id: '$final',
+      content: { msgtype: 'm.text', body: 'Final', 'm.mentions': { user_ids: [coordinator] }, [CASE_HANDOFF]: r.grant } };
+    f.save({ active: approved, pause: 'paused' });
+    h.receive(room, coordinator, event, home);
+    const notices: string[] = [];
+    const deliver = () => f.reload().deliverPending(coordinator, home, id => notices.push(id));
+    deliver();
+    assert.equal(notices.length, 0);
+    f.save({ active: withdraw ? active : approved });
+    deliver(); deliver();
+    assert.deepEqual(notices, withdraw ? [] : [r.grant.id]);
+    assert.equal(f.records()[r.grant.id].event, '$final');
+  }
 });
 
 test('operator handoff files stay outside default and newly selected workspaces', t => {
@@ -331,9 +454,10 @@ test('unreadable authority holds only the affected queued notice', async t => {
   assert.deepEqual(calls, ['other', r.grant.id]);
 });
 
-test('all three slots bind an immutable grant, transaction, revision and body', t => {
+test('all five slots bind an immutable grant, transaction, revision and body', t => {
   const f = fixture(t), confirmed: string[] = [];
-  for (const [i, request] of [report, correction, revised].entries()) {
+  for (const [i, request] of [report, correction, revised, follow, final].entries()) {
+    if (i === 3) f.save({ active: { ...active, followup: B } });
     const [from, to] = request.phase === 'correction' ? [coordinator, author] : [author, coordinator];
     const h = f.reload(), previous = i ? f.records() : {};
     const prepared = h.prepare(from, room, to, request, 'Exact body');
@@ -344,14 +468,14 @@ test('all three slots bind an immutable grant, transaction, revision and body', 
     assert.equal(reloaded.reserve(from, room, to, request, 'Exact body').event, '$slot' + i);
     assert.throws(() => reloaded.reserve(from, room, to, request, 'Other body'));
     assert.throws(() => reloaded.reserve(from, room, to, { ...request, revision: 'd'.repeat(40) }, 'Exact body'));
-    f.save({ active, pause: 'paused' });
+    f.save({ active: { ...active, followup: B }, pause: 'paused' });
     assert.throws(() => reloaded.recheck(entry));
-    f.save({ active });
+    f.save({ active: { ...active, followup: B } });
     reloaded.recheck(entry);
     const records = f.records();
     for (const id of confirmed) assert.deepEqual(records[id], previous[id]);
     assert.deepEqual(records[entry.grant.id].grant, entry.grant);
     confirmed.push(entry.grant.id);
   }
-  assert.equal(new Set(confirmed).size, 3);
+  assert.equal(new Set(confirmed).size, 5);
 });

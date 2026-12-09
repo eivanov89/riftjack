@@ -213,8 +213,8 @@ export function roomMessageDelivery(send: MessageAction, receipts?: () => Scoped
     const request: MessageRequest = { action: 'send', room: r.room, text: r.text, id: r.id, ...(r.mention && { mention: true }),
       ...(r.mentions !== undefined && { mentions: [...r.mentions as string[]] }) };
     if (isHandoff(r.handoff)) {
-      const { case: caseId, phase, revision } = r.handoff;
-      return attempt(r.id, { ...request, handoff: { case: caseId, phase, revision } }, signal);
+      const { case: caseId, phase, revision, round } = r.handoff;
+      return attempt(r.id, { ...request, handoff: { case: caseId, phase, revision, ...(round && { round }) } }, signal);
     }
     return attempt(r.id, request, signal);
   };
