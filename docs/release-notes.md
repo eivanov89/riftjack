@@ -51,6 +51,10 @@ final answer repeats the last delivered text, the chat shows it once.
   receives a report if the next update in the same task also times out.
   Message delivery failures are reported as before.
 
+## Audited publication grants
+
+An operator can install a standing grant and restart the connector to let an eligible owner request publish a matching branch after its host audit passes. A failed audit stops the request. Interactive review remains available outside nonexclusive grants. See the [publication grant configuration](configuration.md#audited-git-publication).
+
 ## GitHub polling and reminder counts
 
 - GitHub polling warnings survive restarts and temporary failures saving the

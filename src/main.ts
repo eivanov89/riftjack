@@ -28,7 +28,7 @@ import { InstanceBusyError, lockInstance } from './instance-lock.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { botStatus } from './bot-status.js';
-import { loadDefaultPublicationGrants, loadPublicationGrants, publicationPolicy } from './publication-grant.js';
+import { loadPublicationPolicy, publicationForRequest, publicationPolicyLoader } from './publication-grant.js';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
 import { requestPublish } from './publish.js';
 import { MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
@@ -86,6 +86,20 @@ function diagnostics(error: unknown, operation = 'connector', bot?: string) {
   reportDiagnostic(error, { operation, bot });
 }
 
+function botDirectory(dataDir: string, id: string) {
+  return join(dataDir, 'bots', createHash('sha256').update(id).digest('hex'));
+}
+
+function savedWorkspaces(config: Config, accounts: readonly Account[]) {
+  const resolved = new Map<string, string>();
+  for (const account of accounts) {
+    if (!account.workspace) continue;
+    try { resolved.set(account.userId, resolveWorkspace(account.workspace, config.workspace)); }
+    catch (error) { if (!(error instanceof PublicError)) throw error; }
+  }
+  return resolved;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length > 1 || args.some(arg => !['--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
@@ -95,21 +109,22 @@ async function main() {
   }
   let config: Config;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
+  const publicationPolicies = new Map<string, ReturnType<typeof loadPublicationPolicy>>();
+  const protectedPublicationFiles = new Set<string>();
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
-    if (config.executorClientsFile && existsSync(accountFile)) {
-      for (const account of new Accounts(accountFile).list()) {
-        if (!account.workspace) continue;
-        let workspace: string;
-        try { workspace = resolveWorkspace(account.workspace, config.workspace); }
-        catch (error) {
-          if (!(error instanceof PublicError)) throw error;
-          continue; // An unavailable workspace is reported when this account starts.
-        }
-        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
-      }
+    const saved = existsSync(accountFile) ? new Accounts(accountFile).list() : [];
+    const resolved = savedWorkspaces(config, saved);
+    const roots = [...new Set([config.workspace, ...resolved.values()])];
+    for (const workspace of roots) if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+    const loadPolicy = publicationPolicyLoader(config.dataDir, roots);
+    for (const file of loadPolicy(undefined, config.workspace).files) protectedPublicationFiles.add(file);
+    for (const account of saved) {
+      const policy = loadPolicy(botDirectory(config.dataDir, account.userId), resolved.get(account.userId) ?? config.workspace);
+      if (!account.workspace || resolved.has(account.userId)) publicationPolicies.set(account.userId, policy);
+      for (const file of policy.files) protectedPublicationFiles.add(file);
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
@@ -137,7 +152,6 @@ async function main() {
   if (config.sshTunnel) tunnel = new SshTunnel(config.sshTunnel, { report: message => console.log(message),
     diagnostic: record => console.error(JSON.stringify({ time: new Date().toISOString(), event: 'ssh-tunnel', ...record })) });
   const accounts = new Accounts(join(config.dataDir, 'accounts.json'));
-  const protectedPublicationFiles = new Set<string>();
   const checkPublicationWorkspace = (workspace: string) => {
     for (const file of protectedPublicationFiles) operatorFileOutsideWorkspace(file, workspace, 'Publication policy files');
   };
@@ -334,7 +348,7 @@ async function main() {
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
-    const dir = join(config.dataDir, 'bots', createHash('sha256').update(account.userId).digest('hex'));
+    const dir = botDirectory(config.dataDir, account.userId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
@@ -440,25 +454,14 @@ async function main() {
       notify: (id, target, message) => background!.notify(id, target, message, { group: id, progress: false }, 'Operation result'),
       report,
     };
-    const workspaces = [config.workspace, botConfig.workspace, ...accounts.list().flatMap(other => {
-      if (!other.workspace) return [];
-      try { return [resolveWorkspace(other.workspace, config.workspace)]; }
-      catch (error) { if (error instanceof PublicError) return []; throw error; }
-    })];
-    const grantFile = join(dir, 'publication-grant.json'), grantList = join(dir, 'publication-grants.json');
-    const defaultsFile = join(config.dataDir, 'publication-defaults.json');
-    const localGrants = loadPublicationGrants(grantFile, grantList, workspaces);
-    const defaultGrants = loadDefaultPublicationGrants(defaultsFile, botConfig.workspace, workspaces);
-    const files = [grantFile, grantList, defaultsFile].filter(file => existsSync(file));
-    for (const grant of [...localGrants, ...defaultGrants]) files.push(grant.auditor);
-    for (const file of files) {
-      for (const workspace of workspaces) operatorFileOutsideWorkspace(file, workspace, 'Publication policy files');
-      protectedPublicationFiles.add(file);
-    }
+    const publication = publicationPolicies.get(account.userId) ?? loadPublicationPolicy(config.dataDir, dir,
+      botConfig.workspace, [config.workspace, ...savedWorkspaces(config, accounts.list()).values()]);
+    publicationPolicies.set(account.userId, publication);
+    for (const file of publication.files) protectedPublicationFiles.add(file);
     const publications = background && botConfig.sandbox !== 'read-only' ? new PublicationJobs(join(dir, 'publications.json'), {
       ...approvalOptions,
       execute: (input, signal, interact, authorize, target, humanRequest) => requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes,
-        signal, interact, authorize, publicationPolicy(localGrants, defaultGrants, humanRequest?.room === target.room && humanRequest.sender === target.sender ? target.sender : '', target.room, access.owner, account.roomId)),
+        signal, interact, authorize, publicationForRequest(publication.mode, access.owner, linkedAgent?.home ?? account.roomId, target, humanRequest)),
     }) : undefined;
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
@@ -628,8 +631,8 @@ async function main() {
       requestConfirmation: (account.kind === 'codex' || account.kind === 'claude') ? requestConfirmation : undefined,
       publish: (account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi') && botConfig.sandbox !== 'read-only'
         ? (input, signal, interact, authorize) => {
-          if (localGrants.some(grant => grant.exclusive)) throw new PublicError('This publication requires an active native session in the owner’s private chat.');
-          return requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize);
+          return requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize,
+            publicationForRequest(publication.mode, access.owner));
         } : undefined,
       github: github ? async (input, { room, event, key }, signal) => {
         const session = state.session(key)[account.kind as 'codex' | 'claude' | 'pi'];

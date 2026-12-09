@@ -11,7 +11,7 @@ export class PublicationJobs extends ApprovalJobs {
       execute: (input, ...args) => options.execute(publishInput(input), ...args),
       outcome: result => result.startsWith('Published ') ? 'succeeded' : 'declined',
       receipt: 'Publication is owned by the connector and survives this model turn. Wait for its background result; do not submit it again or change the reviewed repository before the result arrives. The human can use !status and !cancel in this conversation.',
-      guidance: 'This is not new approval. Check the destination before retrying. Correct a failed audit before submitting the outstanding update again. Continue the original task after success. A decline or explicit cancellation requires renewed human permission before another publication.',
+      guidance: 'This is not new approval. Check the destination before retrying. Correct a failed audit before submitting the outstanding update again from an authorized owner turn. Continue the original task after success. A decline or explicit cancellation requires renewed human permission before another publication.',
     });
   }
 }

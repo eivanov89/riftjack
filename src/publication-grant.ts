@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
-import { isAbsolute, resolve, relative } from 'node:path';
-import { promisify } from 'node:util';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
 import { PublicError } from './errors.js';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
 import type { PublishReview } from './publish.js';
@@ -11,7 +11,36 @@ export type PublicationGrant = Readonly<{
   allowBatch?: boolean; upstreamUrl?: string;
 }>;
 
-function parseGrant(g: unknown): PublicationGrant {
+export function validPublicationRemote(remote: unknown): remote is string {
+  return typeof remote === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(remote);
+}
+
+export function publicationUrlError(url: string): string | undefined {
+  if (/^(https|ssh):\/\//.test(url)) {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return 'Invalid remote URL.'; }
+    if (parsed.protocol === 'https:' && (parsed.username || parsed.password || parsed.search || parsed.hash)) {
+      return 'Use a credential-free HTTPS remote URL and host Git authentication.';
+    }
+    if (parsed.protocol === 'ssh:' && parsed.password) return 'Use SSH keys without a password embedded in the URL.';
+  } else if (!(/^[\w.-]+@[\w.-]+:[^\s]+$/.test(url) || isAbsolute(url))) {
+    return 'Use an HTTPS, SSH, or absolute local-path remote.';
+  }
+  if (/[\x00-\x1f\x7f]/.test(url) || (!isAbsolute(url) && /\s/.test(url))) return 'Invalid remote URL.';
+}
+
+export function validPublicationBranch(branch: unknown): branch is string {
+  return typeof branch === 'string' && !!branch && branch.length <= 255 && !branch.startsWith('-') && !/[\x00-\x20\x7f]/.test(branch);
+}
+
+function validGrantBranch(branch: string): boolean {
+  if (!validPublicationBranch(branch)) return false;
+  const result = spawnSync('git', ['check-ref-format', 'refs/heads/' + branch]);
+  if (result.error) throw result.error;
+  return result.status === 0;
+}
+
+function parseGrant(g: unknown, relativeWorkspace: boolean): PublicationGrant {
   const required = ['auditor', 'remote', 'url', 'workspace'] as const;
   if (!g || typeof g !== 'object' || Array.isArray(g) ||
       !required.every(key => Object.hasOwn(g, key)) ||
@@ -23,69 +52,110 @@ function parseGrant(g: unknown): PublicationGrant {
     throw new Error('Invalid bot publication grant.');
   }
   const grant = g as PublicationGrant;
-  if (!isAbsolute(grant.workspace) || !isAbsolute(grant.auditor) ||
+  const branch = grant.branch ?? (grant.branchPrefix ? grant.branchPrefix + 'x' : undefined);
+  if (isAbsolute(grant.workspace) === relativeWorkspace || grant.workspace.split(sep).includes('..')) {
+    throw Error(relativeWorkspace ? 'Expected a relative publication workspace without parent components.' : 'Invalid bot publication grant workspace.');
+  }
+  if (!isAbsolute(grant.auditor) || !validPublicationRemote(grant.remote) ||
+      publicationUrlError(grant.url) || (grant.upstreamUrl && publicationUrlError(grant.upstreamUrl)) ||
       (grant.branch === undefined) === (grant.branchPrefix === undefined) ||
       (grant.branchPrefix !== undefined && grant.branchPrefix !== '' && !grant.branchPrefix.endsWith('/')) ||
-      grant.branchPrefix === '/' ||
-      (grant.branch !== undefined && (!/^[a-zA-Z0-9_-]+$/.test(grant.branch) || !grant.exclusive ||
-        grant.allowBatch || grant.historyReplacement || grant.upstreamUrl))) {
+      (grant.exclusive && grant.historyReplacement === 'prompt') ||
+      (branch !== undefined && !validGrantBranch(branch)) ||
+      (grant.reviewBaseBranch !== undefined && !validGrantBranch(grant.reviewBaseBranch)) ||
+      (grant.branch !== undefined && (!grant.exclusive || grant.allowBatch || grant.historyReplacement || grant.upstreamUrl))) {
     throw new Error('Invalid bot publication grant.');
   }
   return Object.freeze(grant);
 }
 
-function readGrantFile(file: string, workspaces: readonly string[]): unknown {
-  let fd: number;
-  try { fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
+function readGrantFile(file: string, workspaces: readonly string[], files: Set<string>): unknown {
+  if (!lstatSync(file, { throwIfNoEntry: false })) {
+    // A missing bot directory is normal. An installed directory link with a missing target is not.
+    let parent = dirname(file);
+    while (!lstatSync(parent, { throwIfNoEntry: false })) parent = dirname(parent);
+    if (!statSync(parent).isDirectory()) throw Error('Publication policy parent must be a directory.');
+    return undefined;
   }
+  for (const workspace of workspaces) operatorFileOutsideWorkspace(file, workspace, 'Publication grant files');
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
-    for (const workspace of workspaces) operatorFileOutsideWorkspace(file, workspace, 'Publication grant files');
     const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1) throw Error('Publication grants require a single-link regular file.');
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    const contents = JSON.parse(readFileSync(fd, 'utf8'));
+    files.add(file);
+    return contents;
   } finally { closeSync(fd); }
 }
 
-export function loadPublicationGrants(singleFile: string, additionalFile: string, workspaces: readonly string[] = []): readonly PublicationGrant[] {
-  const single = readGrantFile(singleFile, workspaces);
-  const grants = single === undefined ? [] : [parseGrant(single)];
-  const additional = readGrantFile(additionalFile, workspaces);
-  if (additional !== undefined) {
-    if (!Array.isArray(additional)) throw new Error('Invalid bot publication grants.');
-    grants.push(...additional.map(parseGrant));
+export function publicationMode(grants: readonly PublicationGrant[], unavailable?: ReadonlySet<PublicationGrant>) {
+  const exclusive = grants.filter(grant => grant.exclusive);
+  return Object.freeze({ exclusive: exclusive.length > 0, grants: Object.freeze((exclusive.length ? exclusive : grants).filter(grant => !unavailable?.has(grant))) });
+}
+export type PublicationMode = ReturnType<typeof publicationMode>;
+export const interactivePublication = publicationMode([]);
+
+function canonicalWorkspace(workspace: string, configured: string): string | undefined {
+  const root = realpathSync(workspace), target = resolve(root, configured);
+  // A shared default may name a repository that does not exist for this bot.
+  // Resolve the existing ancestors. An unusable alias disables only this route.
+  let existing = target;
+  try {
+    while (!lstatSync(existing, { throwIfNoEntry: false })) existing = dirname(existing);
+    const canonical = resolve(realpathSync(existing), relative(existing, target));
+    const rel = relative(root, canonical);
+    if (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)) return canonical;
+  } catch (error) {
+    if (!['EACCES', 'ELOOP', 'ENOENT', 'ENOTDIR', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
-  return Object.freeze(grants);
 }
 
-export function ownerRoomGrants(grants: readonly PublicationGrant[], target: { sender: string; room: string },
-  owner: string, homeRoom: string | undefined): readonly PublicationGrant[] {
-  return target.sender === owner && target.room === homeRoom ? grants : [];
-}
-
-export function loadDefaultPublicationGrants(file: string, workspace: string, workspaces: readonly string[] = [workspace]): readonly PublicationGrant[] {
-  const values = readGrantFile(file, workspaces);
-  if (values === undefined) return [];
-  if (!Array.isArray(values)) throw new Error('Invalid default publication grants.');
-  return Object.freeze(values.map(value => {
-    if (!value || typeof value.workspace !== 'string' || isAbsolute(value.workspace)) throw new Error('Expected a relative publication workspace.');
-    const path = resolve(workspace, value.workspace);
-    const rel = relative(workspace, path);
-    if (rel === '..' || rel.startsWith('../')) throw new Error('Publication workspace leaves the bot workspace.');
-    return parseGrant({ ...value, workspace: path });
-  }));
-}
-
-export function publicationPolicy(local: readonly PublicationGrant[], defaults: readonly PublicationGrant[],
-  sender: string, room: string, owner: string, home: string | undefined) {
-  const restricted = local.filter(grant => grant.exclusive);
-  if (!restricted.length) return ownerRoomGrants([...defaults, ...local], { sender, room }, owner, home);
-  if (sender !== owner || room !== home) {
-    throw new PublicError('This bot may publish only through its standing grant in its private chat.');
+export function publicationPolicyLoader(dataDir: string, workspaces: readonly string[]) {
+  const sharedFiles = new Set<string>(), checkedAuditors = new Set<string>();
+  function declaration(value: unknown, relativeWorkspace: boolean, files: Set<string>) {
+    const grant = parseGrant(value, relativeWorkspace);
+    if (!checkedAuditors.has(grant.auditor)) {
+      checkPublicationAuditor(grant.auditor);
+      for (const root of workspaces) operatorFileOutsideWorkspace(grant.auditor, root, 'Publication policy files');
+      checkedAuditors.add(grant.auditor);
+    }
+    files.add(grant.auditor);
+    return grant;
   }
-  return restricted;
+  const defaultsFile = readGrantFile(join(dataDir, 'publication-defaults.json'), workspaces, sharedFiles);
+  if (defaultsFile !== undefined && !Array.isArray(defaultsFile)) throw Error('Invalid default publication grants.');
+  const defaults: PublicationGrant[] = (defaultsFile ?? []).map(value => declaration(value, true, sharedFiles));
+  return (botDir: string | undefined, workspace: string) => {
+    const files = new Set(sharedFiles), declarations = [...defaults];
+    if (botDir) {
+      const single = readGrantFile(join(botDir, 'publication-grant.json'), workspaces, files);
+      if (single !== undefined) declarations.push(declaration(single, false, files));
+      const list = readGrantFile(join(botDir, 'publication-grants.json'), workspaces, files);
+      if (list !== undefined) {
+        if (!Array.isArray(list)) throw Error('Invalid bot publication grants.');
+        for (const item of list) declarations.push(declaration(item, false, files));
+      }
+    }
+    const unavailable = new Set<PublicationGrant>();
+    const grants = declarations.map(entry => {
+      const canonical = canonicalWorkspace(workspace, entry.workspace);
+      const grant = Object.freeze({ ...entry, workspace: canonical ?? resolve(workspace, entry.workspace) });
+      if (canonical === undefined) unavailable.add(grant);
+      return grant;
+    });
+    return Object.freeze({ mode: publicationMode(grants, unavailable), files: Object.freeze([...files]) });
+  };
+}
+
+export function loadPublicationPolicy(dataDir: string, botDir: string | undefined, workspace: string, workspaces: readonly string[]) {
+  return publicationPolicyLoader(dataDir, workspaces)(botDir, workspace);
+}
+
+type Origin = { sender: string; room: string };
+export function publicationForRequest(mode: PublicationMode, owner: string, home?: string, target?: Origin, human?: Origin): PublicationMode {
+  if (target?.sender === owner && target.room === home && human?.sender === owner && human.room === home) return mode;
+  if (mode.exclusive) throw new PublicError('This standing grant requires a new owner message in the bot’s private chat and an active session.');
+  return interactivePublication;
 }
 
 type Destination = Pick<PublishReview, 'repository' | 'remote' | 'url' | 'branch'>;
@@ -95,7 +165,12 @@ export function grantsDestination(grant: PublicationGrant, target: Destination):
       target.branch.startsWith(grant.branchPrefix!) && (grant.branchPrefix !== '' || !['main', 'master'].includes(target.branch)));
 }
 
-export function grantsReview(grant: PublicationGrant, review: PublishReview): boolean {
+type GrantUpdate = Destination & {
+  upstreamReference: Omit<NonNullable<PublishReview['upstreamReference']>, 'head'> | null;
+  historyReplacement?: boolean;
+};
+
+function coversReview(grant: PublicationGrant, review: GrantUpdate): boolean {
   if (!grantsDestination(grant, review)) return false;
   const upstream = review.upstreamReference;
   if (upstream) {
@@ -104,19 +179,55 @@ export function grantsReview(grant: PublicationGrant, review: PublishReview): bo
     const publishedDestination = sameDestination && upstream.ref === 'refs/heads/' + review.branch;
     if (!grant.reviewBaseBranch || !(publishedDestination || (configuredBase && (sameDestination || upstream.url === grant.upstreamUrl)))) return false;
   }
-  if (review.historyReplacement) {
-    if (grant.historyReplacement === 'prompt') return false;
-    throw new PublicError('The standing grant allows fast-forward publication only.');
-  }
   return true;
 }
 
+export function selectPublicationGrant(mode: PublicationMode, branches: readonly GrantUpdate[]): PublicationGrant | undefined {
+  for (const grant of mode.grants) {
+    if ((branches.length > 1 && !grant.allowBatch) || !branches.every(branch => coversReview(grant, branch))) continue;
+    if (!branches.some(branch => branch.historyReplacement)) return grant;
+    if (grant.historyReplacement !== 'prompt') throw new PublicError('The standing grant allows fast-forward publication only.');
+  }
+  if (mode.exclusive) throw new PublicError('Destination is outside this bot’s standing grant.');
+}
+
+export function checkPublicationAuditor(file: string) {
+  const stat = statSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw Error('Publication auditors require a single-link regular file.');
+  accessSync(file, constants.X_OK);
+}
+
+export function publicationEnvironment() {
+  const keys = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SYSTEMROOT', 'SSH_AUTH_SOCK'];
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => keys.includes(key))),
+    GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
+}
+
 export async function auditGrantedPublication(grant: PublicationGrant, review: Destination & { head: string; base: string | null }, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
   try {
-    const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SYSTEMROOT', 'SSH_AUTH_SOCK']
-      .flatMap(key => process.env[key] === undefined ? [] : [[key, process.env[key]]]));
-    await promisify(execFile)(grant.auditor, [review.branch, review.head, review.base ?? 'new'],
-      { cwd: review.repository, env: { ...env, GIT_TERMINAL_PROMPT: '0' }, signal, timeout: 120000, maxBuffer: 16384 });
+    checkPublicationAuditor(grant.auditor);
+    const grouped = process.platform !== 'win32';
+    const child = spawn(grant.auditor, [review.branch, review.head, review.base ?? 'new'], {
+      cwd: review.repository, env: publicationEnvironment(), stdio: 'ignore', detached: grouped,
+    });
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+      if (grouped) {
+        try { process.kill(-child.pid, 'SIGKILL'); return; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return; }
+      }
+      child.kill('SIGKILL');
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    const deadline = setTimeout(stop, 120000);
+    try {
+      const [code] = await once(child, 'close');
+      if (stopped || code !== 0) throw Error('Publication auditor did not exit successfully.');
+    } finally { clearTimeout(deadline); signal.removeEventListener('abort', stop); }
   } catch (cause) {
     signal.throwIfAborted();
     throw new PublicError('The host publication audit did not authorize this exact update.', { cause });

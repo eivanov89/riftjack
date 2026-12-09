@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { Bridge, type MatrixEvent } from '../src/bridge.js';
+import { AGENT_TRIGGER, Bridge, NOTICE, type MatrixEvent } from '../src/bridge.js';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { linkedToolConversation, splitToolConversation, type ToolContext } from '../src/tool-conversation.js';
 import { createConfirmationJobs, createRunApprovalJobs } from '../src/decision-jobs.js';
@@ -67,6 +67,52 @@ test('linked context rejects other homes, owners, sessions, revoked rooms and ca
       }, stopping: () => stopping,
     }));
   }
+});
+
+test('publication uses the original Matrix input on linked home turns', async t => {
+  const f = linkedToolsFixture(t), origins: unknown[] = [], prompts: string[] = [];
+  const jobs = new PublicationJobs(join(f.dir, 'publication.json'), {
+    valid: () => true, authorize: async () => {}, notify() {}, send: async () => {}, timeoutMs: 2000,
+    report: error => { throw error; }, execute: async () => 'Publication declined.',
+  });
+  const start = t.mock.method(jobs, 'start', async (...args: Parameters<PublicationJobs['start']>) => {
+    origins.push(args[3]?.()); return 'Publication declined.';
+  });
+  const request = { repository: '.', remote: 'origin', branch: 'topic' };
+  const bridge = new Bridge({ botId: bot, kind: 'codex', owner, state: f.state, recoverMessages: true, since: 0, timeoutMs: 2000,
+    linkedSession: (room, event) => f.links.key(bot, room, event), isAuthorized: sender => sender === owner,
+    isPrivateRoom: async () => true, decoratePrompt: (room, event, prompt, steering) => f.links.prompt(bot, room, event, prompt, steering),
+    promptDelivered: () => f.links.acknowledge(bot), publications: jobs, publish: async () => assert.fail('Expected durable publication'), reply: async () => {}, report: error => { throw error; },
+    run: async (_mode, prompt, _key, signal, _sender, _files, _interact, publish) => {
+      prompts.push(prompt); await publish!(request, signal); return 'Done';
+    } });
+  t.after(() => { bridge.stop(); jobs.stop(); });
+  assert.ok(f.links.observe(bot, shared, { ...event(null, '$observation'), sender: peer }));
+  f.links.note(bot, shared, 'Delivery update');
+  await bridge.handle(home, event('$home-thread', '$owner'));
+  await bridge.handle(home, event('$home-thread', '$next'));
+  const manual = event('$home-thread', '$manual'); manual.content!.body = '!publish ' + JSON.stringify(request);
+  await bridge.handle(home, manual);
+  const mentioned = event(null, '$mention'); mentioned.content![AGENT_TRIGGER] = { agent: peer, event: '$peer' };
+  await bridge.handleAgentMention(shared, mentioned);
+  assert.match(prompts[0], /unreadSharedMessages/);
+  assert.match(prompts[0], /connectorNotes/);
+  assert.doesNotMatch(prompts[1], /unreadSharedMessages|connectorNotes/);
+  for (const reason of ['background', 'shared-backlog'] as const) {
+    const notice = event('$home-thread', '$' + reason); notice.content![NOTICE] = reason;
+    assert.ok(await bridge.resumeBackground(home, notice, 'pinned-session', () => {}));
+  }
+  for (const id of ['$batch-first', '$batch-second']) {
+    f.state.enqueue(bot, { room: home, event: event('$home-thread', id), feedback: false });
+  }
+  await bridge.drainQueued();
+  const attempted = event('$home-thread', '$at-quota');
+  f.state.holdForQuota(bot, { key }, [attempted.event_id!], { room: home, event: attempted, feedback: false });
+  f.state.clearQuota(bot);
+  await bridge.drainQueued();
+  assert.equal(start.mock.callCount(), 8);
+  const human = { sender: owner, room: home };
+  assert.deepEqual(origins, [human, human, human, undefined, undefined, undefined, human, undefined]);
 });
 
 test('a shared turn updates its existing private timer, preserves its id and delivery across restart', async t => {

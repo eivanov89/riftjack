@@ -31,7 +31,7 @@ export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok'): string {
       'Wait for the active task to finish. The bot will ask you to confirm installation.',
     ] : []),
     '### Reviewed publication',
-    '- `!publish {"repository":".","remote":"origin","branch":"main"}` — receive an HTML review, then confirm publishing the shown commits. The bot must be idle and writable. Paths are relative to its workspace.',
+    '- `!publish {"repository":".","remote":"origin","branch":"main"}` — a matching standing grant publishes after the host audit in an active session. In a new chat or after !reset, send a normal message first to start the session. Interactive publication sends an HTML review for your confirmation. The bot must be idle and writable. Paths are relative to its workspace.',
     '### Restart · owner only',
     '- `!restart` — restart all bots when idle.\n- `!restart force` — interrupt active turns and restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
     'All active tasks must finish first. The startup notice returns to the same chat or thread.',
