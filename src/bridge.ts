@@ -53,7 +53,7 @@ export type MatrixEvent = {
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).
 export type Mentions = { text: string; mentions: string[]; replyTo?: string; error?: string };
 export type Mode = 'codex' | 'claude' | 'pi' | 'grok' | 'manager';
-export type BackendHooks = { executorJobs?: BackgroundAction; quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; streamAssistantText?: boolean; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
+export type BackendHooks = { taskBranches?: boolean; executorJobs?: BackgroundAction; quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; streamAssistantText?: boolean; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
 
 export type Backend = (mode: Mode, prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[], interact?: Interact, publish?: PublishAction, hooks?: BackendHooks) => Promise<string | BackendReply>;
 export type Steer = (prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[]) => Promise<boolean>;
@@ -95,6 +95,7 @@ type Options = {
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
+  taskBranch?: (input: unknown, origin: BackgroundTarget & { event: string }, signal: AbortSignal) => Promise<string>;
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
   usage?: (signal: AbortSignal) => Promise<string>;
@@ -131,6 +132,7 @@ function originatingSender(event: MatrixEvent): string | undefined {
 
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
+  branchGrant?: { live: boolean };
   originatingSender?: string;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
@@ -820,10 +822,14 @@ export class Bridge {
         current.running = true;
         const requestEvent = next.event;
         // Linked peer and service turns can carry the owner's ID for private reply routing.
+        const replayingAttempt = next.event === event && (previouslyAttempted || retryMode === 'attempted');
         const restart = this.restartNotice;
         const includeRestart = verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
           o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session;
-        const replayingAttempt = next.event === event && (previouslyAttempted || retryMode === 'attempted');
+        const inputs = requestEvent === event && batch.length ? batch : [requestEvent];
+        const branchGrant = { live: !includeRestart && !replayingAttempt &&
+          inputs.every(input => originatingSender(input) === o.owner) };
+        current.branchGrant = branchGrant;
         current.originatingSender = includeRestart || replayingAttempt ? undefined : originatingSender(requestEvent);
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
@@ -890,6 +896,7 @@ export class Bridge {
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
             onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal, store), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
         let submitted = false, startingHandoff = false;
+        const taskBranches = !!o.taskBranch && current.sender === o.owner;
         const hooks: BackendHooks = {
           // Each adapter can await startup, even on a retry. Commit a handoff
           // synchronously with the first write of the prompt to the provider.
@@ -907,13 +914,21 @@ export class Bridge {
           beforeInputRetry: async () => { await this.authorize(room, current); checkHandoff(); },
           releaseNotes: o.releaseNotes,
           deliveryReceipts: receipts ? () => receipts('attachments') : undefined,
+          taskBranches,
           executorJobs: o.executorJobs?.permitted(current.sender) && !o.linkedSession ? async (input, callSignal) => {
             const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
             await this.authorize(room, current);
             signal.throwIfAborted();
             const target = this.publicationTarget(room, requestEvent, backendKey);
             if (!target || !requestEvent.event_id) throw new PublicError('The native session is not ready for executor jobs.');
-            return o.executorJobs!.call(input, { ...target, event: requestEvent.event_id });
+            const origin = { ...target, event: requestEvent.event_id };
+            const action = (input as { action?: string } | null)?.action;
+            if (o.taskBranch && (action === 'publish_task_branch' || action === 'finish_task_branch')) {
+              if (o.isStopping?.()) throw new PublicError('The connector is stopping.');
+              if (!taskBranches || !branchGrant.live || !o.executorJobs!.permitted(origin.sender)) throw new PublicError('Task branches require a fresh owner request.');
+              return o.taskBranch(input, origin, signal);
+            }
+            return o.executorJobs!.call(input, origin);
           } : undefined,
           detached: o.detached ? async (input, callSignal) => {
             const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
@@ -1057,7 +1072,7 @@ export class Bridge {
           }
           throw error;
         }
-        finally { turnLifetime.abort(); current.running = false; current.interactions.close(); }
+        finally { branchGrant.live = false; turnLifetime.abort(); current.running = false; current.interactions.close(); }
         if (submitted && !controller.signal.aborted && o.isAuthorized(current.sender)) o.state.clearQuota(o.botId);
         if (verb !== 'publish' && !next.prompt.startsWith('!')) o.promptDelivered?.();
         while (current.buffered) await current.steering;
@@ -1308,9 +1323,13 @@ export class Bridge {
       // A steering acknowledgement can be lost even after the input was accepted.
       const original = active.originatingSender;
       if (active.running && originatingSender(event) !== active.originatingSender) active.originatingSender = undefined;
+      const grant = active.branchGrant;
+      const mixed = active.running && grant?.live && (room !== active.room || originatingSender(event) !== o.owner);
+      if (mixed) grant.live = false;
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,
         active.backendKey, active.controller.signal, active.sender, attachments);
       if (!accepted) {
+        if (mixed && active.running && active.branchGrant === grant) grant.live = true;
         // A definitive refusal queues the input without adding it to this turn.
         if (active.running) active.originatingSender = original;
         if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);

@@ -110,6 +110,38 @@ for (const accepted of [true, false]) test(`active feedback is ${accepted ? 'ste
   assert.equal(prompts.length, accepted ? 1 : 2);
 });
 
+for (const accepted of [true, false]) test('reaction feedback and task branch permission (accepted=' + accepted + ')', async t => {
+  const started = deferred(), release = deferred(), updates: string[] = [];
+  const state = new State(join(directory(t), 'state.json'));
+  let publish!: () => Promise<string>, calls = 0, turns = 0;
+  const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state,
+    taskBranch: async () => { calls++; return 'published'; }, executorJobs: { permitted: () => true, call: () => '' },
+    isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, reactionTarget: options().read,
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { claude: 'session' });
+      publish = () => hooks!.executorJobs!({ action: 'publish_task_branch' }, signal);
+      if (++turns > 1) { await assert.rejects(publish(), /fresh owner/); return 'Done'; }
+      assert.equal(await publish(), 'published');
+      started.resolve(); await release.promise;
+      return 'Done';
+    },
+    steer: async prompt => {
+      updates.push(prompt);
+      await assert.rejects(publish(), /fresh owner/);
+      return accepted;
+    },
+    reply: async () => {}, report: error => { throw error; } });
+  const task = bridge.handle(room, message()); await started.promise;
+  try {
+    await bridge.handle(room, reaction('👎'));
+    assert.equal(updates.length, 1);
+    assert.match(updates[0], /negative feedback/);
+    if (accepted) await assert.rejects(publish(), /fresh owner/);
+    else assert.equal(await publish(), 'published');
+    assert.equal(calls, accepted ? 1 : 2);
+  } finally { release.resolve(); await task; }
+});
+
 for (const stage of ['during', 'accepted', 'uncertain', 'pending admission'] as const) test('matching launch asks for confirmation after reaction feedback: ' + stage, async t => {
   const started = deferred(), release = deferred(), question = deferred(), prepared = deferred();
   const authorizing = deferred(), proceed = deferred();

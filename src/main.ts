@@ -53,6 +53,7 @@ import { SharedBacklog } from './shared-backlog.js';
 import { ConversationLinks, mentionText } from './conversation-links.js';
 import { sendConfirmation } from './confirmation-message.js';
 import { createBackend } from './backends.js';
+import { checkTaskBranchHelper, taskBranchAction } from './task-branch.js';
 import { Accounts, parseManagerRequest, provision, PublicError, type Account } from './accounts.js';
 import { errorMessage } from './errors.js';
 import { Access, parseAccessRequest } from './access.js';
@@ -110,6 +111,7 @@ async function main() {
     const accountFile = join(config.dataDir, 'accounts.json');
     handoffs = CaseHandoffs.load(config.dataDir);
     handoffs?.assertOutsideWorkspace(config.workspace);
+    if (config.taskBranchHelper) checkTaskBranchHelper(config.taskBranchHelper, config.workspace);
     if (existsSync(accountFile)) {
       const saved = new Accounts(accountFile).list();
       const stores = botStores(config.dataDir, saved);
@@ -120,7 +122,7 @@ async function main() {
         console.warn(`Executor layout check incomplete. The connector will retry unavailable stores individually for ${affected.join(', ')}.`);
       }
       for (const account of saved) {
-        if (!account.workspace || (!config.executorClientsFile && !handoffs)) continue;
+        if (!account.workspace || (!config.executorClientsFile && !config.taskBranchHelper && !handoffs)) continue;
         let workspace: string;
         try { workspace = resolveWorkspace(account.workspace, config.workspace); }
         catch (error) {
@@ -129,6 +131,7 @@ async function main() {
         }
         if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
         handoffs?.assertOutsideWorkspace(workspace);
+        if (config.taskBranchHelper) checkTaskBranchHelper(config.taskBranchHelper, workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -579,6 +582,7 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
+      taskBranch: config.taskBranchHelper && executor && policy ? taskBranchAction(config.taskBranchHelper, botConfig.workspace, account.userId, access.owner) : undefined,
       executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
