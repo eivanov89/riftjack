@@ -2,8 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
-import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
+import { NotificationQueueFullError, type BackgroundTasks, type BackgroundTarget } from './background-tasks.js';
 import type { MatrixEvent } from './bridge.js';
+import type { ConversationLinks } from './conversation-links.js';
+import type { MessageMatrixClient } from './message-matrix-client.js';
 import { PublicError } from './errors.js';
 
 export const CASE_HANDOFF = 'riftjack.case_handoff';
@@ -50,17 +52,20 @@ export function isHandoff(v: unknown): v is Handoff {
 
 export class CaseHandoffs {
   private readonly routes = new Map<string, PhaseRule>();
-  private pendingRecipients?: Set<string>;
+  private pendingRecipients?: Map<string, Set<string>>;
+  private reconciledRoutes = false;
   constructor(private policy: Policy, private ledger: string) {
-    if (!object(policy) || ![policy.coordinator, policy.author].every(id => typeof id === 'string' && /^@[^\s:]+:[^\s]+$/.test(id))
+    if (!object(policy) || Object.keys(policy).some(key => !['state', 'coordinator', 'author', 'room', 'phases', 'reportRequires'].includes(key))
+      || ![policy.coordinator, policy.author].every(id => typeof id === 'string' && /^@[^\s:]+:[^\s]+$/.test(id))
       || policy.coordinator === policy.author || typeof policy.room !== 'string' || !/^![^\s:]+:[^\s]+$/.test(policy.room)
       || typeof policy.state !== 'string' || !isAbsolute(policy.state)) throw new Error('Invalid case handoff configuration.');
     const rules = policy.phases === undefined ? [] : policy.phases;
+    const builtInPhases = ['report', 'correction', 'revised-report'];
     if (!Array.isArray(rules)) throw Error('Expected an ordered list of handoff phases.');
     for (const rule of rules) {
       if (!object(rule) || Object.keys(rule).some(k => !['phase', 'from', 'to', 'room', 'requires', 'sameRevisionAs', 'dispatchRevision'].includes(k))
         || typeof rule.phase !== 'string' || !phaseName.test(rule.phase) || this.routes.has(rule.phase)
-        || ['report', 'correction', 'revised-report'].includes(rule.phase)
+        || builtInPhases.includes(rule.phase)
         || ![rule.from, rule.to].every(id => typeof id === 'string' && /^@[^\s:]+:[^\s]+$/.test(id)) || rule.from === rule.to
         || typeof rule.room !== 'string' || !/^![^\s:]+:[^\s]+$/.test(rule.room)
         || [rule.requires, rule.sameRevisionAs].some(p => p !== undefined && !this.routes.has(p))
@@ -70,7 +75,7 @@ export class CaseHandoffs {
       this.routes.set(rule.phase, rule);
     }
     if (policy.reportRequires !== undefined && !this.routes.has(policy.reportRequires)) throw Error('Invalid initial report predecessor.');
-    for (const phase of ['report', 'correction', 'revised-report']) {
+    for (const phase of builtInPhases) {
       const correction = phase === 'correction';
       this.routes.set(phase, { phase, from: correction ? policy.coordinator : policy.author,
         to: correction ? policy.author : policy.coordinator, room: policy.room,
@@ -94,14 +99,15 @@ export class CaseHandoffs {
 
   get room() { return this.policy.room; }
 
-  roomsFor(bot: string) {
-    return [...new Set([...this.routes.values()].filter(r => r.from === bot || r.to === bot).map(r => r.room))];
-  }
-
   validateParticipants(linked: (id: string, room: string) => boolean) {
     for (const r of this.routes.values()) {
-      if (!linked(r.from, r.room) || !linked(r.to, r.room)) throw Error('Both handoff participants must be local linked agents with private notification support in their configured room.');
+      if (!linked(r.from, r.room) || !linked(r.to, r.room)) throw new PublicError('Both handoff participants must be local linked agents with private notification support in their configured room.');
     }
+  }
+
+  private matchingRoute(phase: string, from: string, room: string, to: string) {
+    const route = this.routes.get(phase);
+    if (route && route.from === from && route.room === room && route.to === to) return route;
   }
 
   private receipts(): Record<string, Receipt> {
@@ -110,13 +116,19 @@ export class CaseHandoffs {
     return records as Record<string, Receipt>;
   }
   private indexPending(records: Record<string, Receipt>) {
-    this.pendingRecipients = new Set(Object.values(records).filter(r => r.pending).map(r => JSON.stringify([r.to, r.room])));
+    const recipients = new Map<string, Set<string>>();
+    for (const entry of Object.values(records)) if (entry.pending) {
+      const rooms = recipients.get(entry.to) ?? new Set<string>();
+      rooms.add(entry.room);
+      recipients.set(entry.to, rooms);
+    }
+    this.pendingRecipients = recipients;
   }
   pendingRoom(to: string, room = this.room) {
     // Configuration is inspected before the connector takes the instance lock.
     // Read the live journal on the first pump, after the previous writer has exited.
     if (!this.pendingRecipients) this.indexPending(this.receipts());
-    return this.pendingRecipients!.has(JSON.stringify([to, room])) ? room : undefined;
+    return this.pendingRecipients!.get(to)?.has(room) ? room : undefined;
   }
 
   private save(records: Record<string, Receipt>) {
@@ -127,18 +139,17 @@ export class CaseHandoffs {
   }
 
   private check(from: string, room: string, to: string, request: Handoff, records: Record<string, Receipt>) {
+    const route = this.matchingRoute(request.phase, from, room, to);
+    if (!route) throw new PublicError('Unauthorized case handoff route.');
     const current = read(this.policy.state);
     const active = current?.active;
     if (!active || active.case !== request.case || typeof active.dispatch !== 'string' || !active.dispatch.trim()) {
       throw new PublicError('No matching unpaused case dispatch.');
     }
-    const route = this.routes.get(request.phase);
-    if (!route || room !== route.room || from !== route.from || to !== route.to) throw new PublicError('Unauthorized case handoff route.');
     const revision = (phase: Phase, round?: 2) => {
       const id = slot(active.dispatch, phase, round), r = records[id];
-      const previous = this.routes.get(phase);
-      if (previous && r && (typeof r.event === 'string' || (round === undefined && r.event === undefined)) && r.grant.id === id && r.grant.case === active.case && r.grant.phase === phase && r.grant.round === round
-        && r.from === previous.from && r.to === previous.to && r.room === previous.room && sha.test(r.grant.revision)) return r.grant.revision;
+      if (r && this.matchingRoute(phase, r.from, r.room, r.to) && (typeof r.event === 'string' || (round === undefined && r.event === undefined))
+        && r.grant.id === id && r.grant.case === active.case && r.grant.phase === phase && r.grant.round === round && sha.test(r.grant.revision)) return r.grant.revision;
     };
     if ((route.requires && !revision(route.requires)) || (route.sameRevisionAs && revision(route.sameRevisionAs) !== request.revision)) {
       throw new PublicError('Handoff requires a confirmed predecessor in this dispatch with the configured revision.');
@@ -217,9 +228,11 @@ export class CaseHandoffs {
     const entry = Object.hasOwn(records, id) ? records[id] : undefined;
     if (!entry || !this.matches(entry, event.sender, room, to, { ...request, id }, hash(c.body))
       || (entry.event && entry.event !== event.event_id) || entry.notified || entry.pending) return;
-    // Confirm and retain the notice together, before Matrix advances its cursor.
+    // A matching echo confirms the historical transaction even after a route change.
+    const activeRoute = this.matchingRoute(request.phase, event.sender, room, to);
+    if (!activeRoute && entry.event) return;
     entry.event = event.event_id;
-    entry.pending = { target, body: c.body };
+    if (activeRoute) entry.pending = { target, body: c.body };
     this.save(records);
   }
 
@@ -228,15 +241,30 @@ export class CaseHandoffs {
     catch (error) { return error instanceof PublicError && !(error instanceof CasePaused) ? false : 'hold' as const; }
   }
 
-  needsRoomCheck(to: string, room = this.room) {
-    if (!this.pendingRoom(to, room)) return false;
+  pendingRooms(to: string) {
+    // The configuration is fixed for this process. An online pump visits
+    // orphaned routes once, then only recipients with pending work read disk.
+    if (this.reconciledRoutes && !this.pendingRecipients?.has(to)) return [];
     const records = this.receipts();
-    return Object.values(records).some(entry => entry.to === to && entry.room === room && entry.pending && this.current(entry, records) !== 'hold');
+    const rooms = new Set<string>();
+    let changed = false;
+    for (const entry of Object.values(records)) {
+      if (!entry.pending || (this.reconciledRoutes && entry.to !== to)) continue;
+      const current = this.current(entry, records);
+      if (current === false) {
+        delete entry.pending;
+        changed = true;
+      } else if (current === true && entry.to === to) rooms.add(entry.room);
+    }
+    if (changed) this.save(records);
+    else if (!this.pendingRecipients) this.indexPending(records);
+    this.reconciledRoutes = true;
+    return [...rooms];
   }
 
   noticeRoom(to: string, id: string) {
     const entry = this.receipts()[id];
-    return entry?.to === to ? entry.room : undefined;
+    if (entry?.to === to) return this.matchingRoute(entry.grant.phase, entry.from, entry.room, to)?.room;
   }
 
   validNotice(to: string, id: string) {
@@ -269,31 +297,47 @@ export class CaseHandoffs {
   }
 }
 
+export function bindCaseNotices(client: MessageMatrixClient, registry: CaseHandoffs | undefined, links: ConversationLinks,
+  bot: string, background: BackgroundTasks | undefined, allowed: (room: string, owner: string) => Promise<boolean>) {
+  const agent = links.agent(bot);
+  if (!registry || !agent || !background) return;
+  const target = { room: agent.home, sender: agent.owner, session: agent.session,
+    key: links.key(bot, agent.home, { sender: agent.owner }), ...(agent.thread && { thread: agent.thread }) };
+  const notices = linkedCaseNotices(registry, bot, target, allowed,
+    (id, text) => background.notify(id, target, text, { group: id, progress: false }, 'Report handoff'));
+  const previous = client.protocol;
+  client.protocol = async (room, event) => {
+    if (event.content?.[CASE_HANDOFF] !== undefined) notices.receive(room, event);
+    else return previous?.(room, event);
+  };
+  return notices;
+}
+
 // The sync path journals evidence; only the delivery path exposes it in the
 // recipient's pinned home session. A transient access failure cannot lose an echo.
 export function linkedCaseNotices(registry: CaseHandoffs, bot: string, target: BackgroundTarget,
   allowed: (room: string, owner: string) => Promise<boolean>, notify: (id: string, text: string) => void) {
-  const rooms = registry.roomsFor(bot);
   let flushing = false;
   return {
     receive(room: string, event: MatrixEvent) {
-      if (rooms.includes(room)) registry.receive(room, bot, event, target);
+      registry.receive(room, bot, event, target);
     },
     async flush() {
       if (flushing) return;
       flushing = true;
       try {
-        for (const room of rooms) {
-          if (registry.needsRoomCheck(bot, room) && await allowed(room, target.sender) && await allowed(target.room, target.sender)) {
+        const checks = await Promise.allSettled(registry.pendingRooms(bot).map(async room => {
+          if (await allowed(room, target.sender) && await allowed(target.room, target.sender)) {
             registry.deliverPending(bot, target, notify, room);
           }
-        }
+        }));
+        for (const check of checks) if (check.status === 'rejected') throw check.reason;
       } finally { flushing = false; }
     },
     valid: (id: string) => registry.validNotice(bot, id),
     sharedRoomAllowed: async (id: string) => {
       const room = registry.noticeRoom(bot, id);
-      return !!room && rooms.includes(room) && await allowed(room, target.sender);
+      return !!room && await allowed(room, target.sender);
     },
   };
 }

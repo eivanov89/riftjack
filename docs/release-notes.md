@@ -16,6 +16,10 @@ the host journal.
 When GitHub explicitly denies a push and identifies the account and repository,
 the publication result includes both names.
 
+## Configurable report handoffs
+
+Operators can define additional handoff phases, participants and rooms. A phase can require a confirmed earlier receipt or a matching revision. Set `reportRequires` to make the initial report depend on an earlier phase.
+
 ## Retry offline bots
 
 If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.

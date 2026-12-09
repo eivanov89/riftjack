@@ -60,4 +60,10 @@ An operator can add an ordered `phases` list to `case-handoffs.json`. Use a uniq
 
 With this configuration, the operator sets `active.master` to the proposal commit. A confirmed proposal permits the reviewer to send an assessment at that same revision. A confirmed assessment permits the author to send the initial report in the reports room. A reservation awaiting confirmation cannot authorize a successor. Each new dispatch has its own receipts.
 
-Use `requires` for the receipt of an earlier configured phase, `sameRevisionAs` to also require its exact revision, and `dispatchRevision` to pin the phase to a revision field in the active dispatch. Use `reportRequires` to set the initial report prerequisite. Private notification delivery checks the actual shared room for each receipt as well as the recipient’s home room.
+In a custom phase, `requires` and `sameRevisionAs` refer to another custom phase listed earlier in `phases`. Both require its confirmed receipt. `sameRevisionAs` also requires the same revision. Use `dispatchRevision` to pin a phase to a revision field in the active dispatch. Use `reportRequires` to name the custom phase that must complete before the built-in initial report. Private notification delivery checks the actual shared room for each receipt as well as the recipient’s home room.
+
+When a route is removed, the next delivery pass drops pending text from the handoff ledger and keeps the receipt. While the handoff policy is installed and the recipient is still a linked agent, a delayed matching echo can confirm the transaction. Unlinking the recipient stops that agent from observing handoff echoes. An unconfirmed transaction then follows the retry rules above.
+
+Restoring a route does not recover discarded text. If Matrix replays the original verified echo in the same active dispatch, the connector can deliver the notice once. Removing the entire policy disables handoff processing and leaves the ledger in place. Restoring that policy can deliver a still-pending notice in the same dispatch.
+
+A notice already admitted to the bot’s background queue follows that queue’s cancellation rules. A cancelled entry retains its message on disk until the queue removes the entry.

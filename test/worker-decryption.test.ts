@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { bindExecutorInbox } from '../src/executor-main.js';
+import { bindCaseNotices, CASE_HANDOFF, CaseHandoffs } from '../src/case-handoffs.js';
+import { ConversationLinks } from '../src/conversation-links.js';
+import { linkedToolsFixture, bot, peer, shared, owner } from './fixtures/linked-tools.js';
 
 const JOURNAL = 'riftjack.worker.failed_decryptions.v1';
 const room = '!room:test';
@@ -55,6 +58,50 @@ class Client extends MessageMatrixClient {
     return this.rawEvents.get(id) ?? encrypted(id);
   }
 }
+
+for (const linked of [true, false]) test('a decrypted echo after phase removal respects recipient link state: ' + linked, async t => {
+  const f = linkedToolsFixture(t), store = storage(t);
+  const reviewer = '@reader:example.com', home = '!reader:example.com', session = 'reader-session';
+  const config = join(f.dir, 'links.json'), defaults = JSON.parse(readFileSync(config, 'utf8'));
+  f.state.update(JSON.stringify([home, owner, null]), { codex: session });
+  const accounts = [bot, peer, reviewer].map(userId => ({ userId, kind: 'codex' as const, name: userId, accessToken: 'test' }));
+  const links = (enabled: boolean) => {
+    const data = structuredClone(defaults);
+    if (enabled) {
+      data.agents.push({ bot: reviewer, owner, home, session });
+      data.rooms.push({ room, owner, bots: [bot, reviewer] });
+    }
+    writeFileSync(config, JSON.stringify(data));
+    return new ConversationLinks(config, join(f.dir, 'room-history.json'), accounts, f.state, owner);
+  };
+  const state = join(f.dir, 'active.json'), ledger = join(f.dir, 'case-handoff-ledger.json');
+  const caseId = 'demo/0001_review', phase = { phase: 'proposal', from: bot, to: reviewer, room };
+  const registry = (routes: typeof phase[], conversations: ConversationLinks) => {
+    writeFileSync(join(f.dir, 'case-handoffs.json'), JSON.stringify({ state, room: shared, author: bot, coordinator: peer, phases: routes }));
+    const handoffs = CaseHandoffs.load(f.dir)!;
+    handoffs.validateParticipants((id, target) => !!conversations.agent(id) && !!conversations.room(id, target));
+    return handoffs;
+  };
+  writeFileSync(ledger, '{}');
+  writeFileSync(state, JSON.stringify({ active: { case: caseId, dispatch: 'one' } }));
+  const body = 'Ready for review', id = '$late';
+  const { grant } = registry([phase], links(true)).reserve(bot, room, reviewer,
+    { case: caseId, phase: phase.phase, revision: 'a'.repeat(40) }, body);
+  const updatedLinks = links(linked), current = registry([], updatedLinks);
+  const client = new Client(store);
+  let ordinary = 0;
+  client.protocol = async () => { ordinary++; };
+  bindCaseNotices(client, current, updatedLinks, reviewer, f.background, async () => true);
+  client.events.set(id, { ...message(id), sender: bot, room_id: room,
+    content: { msgtype: 'm.text', body, 'm.mentions': { user_ids: [reviewer] }, [CASE_HANDOFF]: grant } });
+  client.raw = { next_batch: 'after-echo', ...timeline([encrypted(id)]) };
+  await client.run();
+  assert.equal(store.getSyncToken(), 'after-echo');
+  const receipt = JSON.parse(readFileSync(ledger, 'utf8'))[grant.id];
+  assert.equal(receipt.event ?? null, linked ? id : null);
+  assert.equal(receipt.pending, undefined);
+  assert.equal(ordinary, linked ? 0 : 1);
+});
 
 test('failed decryptions survive restart and re-enter discovery/inbox before the sync checkpoint', async t => {
   const store = storage(t);
