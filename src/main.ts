@@ -30,6 +30,7 @@ import { join } from 'node:path';
 import { botStatus } from './bot-status.js';
 import { publicationForRequest, publicationPolicyLoader } from './publication-grant.js';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
+import { requestPullRequest } from './pull-request.js';
 import { requestPublish } from './publish.js';
 import { MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
 import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
@@ -460,8 +461,11 @@ async function main() {
     };
     const publications = background && botConfig.sandbox !== 'read-only' ? new PublicationJobs(join(dir, 'publications.json'), {
       ...approvalOptions,
-      execute: (input, signal, interact, authorize, target, humanRequest) => requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes,
-        signal, interact, authorize, publicationForRequest(publication, access.owner, linkedAgent?.home ?? account.roomId, target, humanRequest)),
+      execute: (input, signal, interact, authorize, target, humanRequest) => {
+        const mode = publicationForRequest(publication, access.owner, linkedAgent?.home ?? account.roomId, target, humanRequest);
+        if ('pull_request' in input) return requestPullRequest(input, botConfig.workspace, signal, authorize, mode.grants);
+        return requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize, mode);
+      },
     }) : undefined;
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;

@@ -32,14 +32,26 @@ export type PublishReview = Readonly<PublishInput & {
   workingTreeDirty: boolean; html: string; sha256: string;
 }>;
 
+export function publicationLocation(repository: unknown, remote: unknown) {
+  if (typeof repository !== 'string' || !repository || repository.length > 4096 || /[\x00-\x1f]/.test(repository) ||
+      !validPublicationRemote(remote)) throw new PublicError('Supply a repository path and configured remote name.');
+  return { repository, remote };
+}
+
+export function exactPublicationHead(branch: unknown, head: unknown) {
+  if (!validPublicationBranch(branch) || typeof head !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) {
+    throw new PublicError('Each publication entry requires a branch name and a full lowercase commit SHA in head.');
+  }
+  return Object.freeze({ branch, head });
+}
+
 export function publishInput(value: unknown): PublicationInput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new PublicError('Supply repository, remote and branch.');
   const v = value as Record<string, unknown>;
-  if (Object.keys(v).some(k => !['repository', 'remote', 'branch', 'branches', 'review_base'].includes(k)) ||
-      typeof v.repository !== 'string' || !v.repository || v.repository.length > 4096 || /[\x00-\x1f]/.test(v.repository) ||
-      !validPublicationRemote(v.remote)) {
+  if (Object.keys(v).some(k => !['repository', 'remote', 'branch', 'branches', 'review_base'].includes(k))) {
     throw new PublicError('Supply repository, remote, branch or branches, and optionally review_base.');
   }
+  const location = publicationLocation(v.repository, v.remote);
   let review_base: ReviewBaseInput | undefined;
   if ('review_base' in v) {
     const base = v.review_base as Record<string, unknown> | null;
@@ -49,20 +61,20 @@ export function publishInput(value: unknown): PublicationInput {
     }
     review_base = Object.freeze({ remote: base.remote, branch: base.branch });
   }
-  const common = { repository: v.repository, remote: v.remote, ...(review_base && { review_base }) };
+  const common = { ...location, ...(review_base && { review_base }) };
   if ('branches' in v) {
     if ('branch' in v || !Array.isArray(v.branches) || !v.branches.length || v.branches.length > 20) {
       throw new PublicError('Supply either branch or branches (1–20 exact branch/head pairs), not both.');
     }
     const names = new Set<string>();
     const branches = v.branches.map(item => {
-      if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['branch', 'head'].includes(k)) ||
-          !validPublicationBranch(item.branch) || typeof item.head !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.head)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['branch', 'head'].includes(k))) {
         throw new PublicError('Each publication entry requires a branch name and a full lowercase commit SHA in head.');
       }
-      if (names.has(item.branch)) throw new PublicError('Duplicate destination branch in publication batch.');
-      names.add(item.branch);
-      return Object.freeze({ branch: item.branch, head: item.head });
+      const entry = exactPublicationHead(item.branch, item.head);
+      if (names.has(entry.branch)) throw new PublicError('Duplicate destination branch in publication batch.');
+      names.add(entry.branch);
+      return entry;
     });
     return { ...common, branches: Object.freeze(branches) };
   }
@@ -77,7 +89,7 @@ function checkedPath(repository: Repository) {
   return typeof repository === 'string' ? repository : repository.verify();
 }
 
-async function git(repo: Repository, args: string[], signal: AbortSignal, input?: string): Promise<string> {
+export async function git(repo: Repository, args: string[], signal: AbortSignal, input?: string): Promise<string> {
   signal.throwIfAborted();
   const cwd = checkedPath(repo);
   try {
@@ -153,8 +165,8 @@ export async function publicationDestination(repo: Repository, remote: string, s
   return url;
 }
 
-async function remoteHead(repo: Repository, url: string, ref: string, signal: AbortSignal): Promise<string | null> {
-  const output = (await git(repo, ['ls-remote', '--refs', '--', url, ref], signal)).trim();
+export async function remoteHead(repo: Repository, url: string, ref: string, signal: AbortSignal): Promise<string | null> {
+  const output = (await git(repo, ['ls-remote', '--refs', '--', url, ref], signal)).replace(/\n$/, '');
   if (!output) return null;
   const lines = output.split('\n');
   const [oid, name] = lines[0].split('\t');
@@ -219,6 +231,15 @@ export async function checkPublicationClone(repository: Repository, signal: Abor
   }
 }
 
+export function fetchPublicationTips(repository: PublicationWorktree, url: string, tips: readonly string[], signal: AbortSignal) {
+  return git(repository, ['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--', url, ...tips], signal);
+}
+
+export async function requirePublicationCommit(repository: PublicationWorktree, head: string, signal: AbortSignal) {
+  const object = (await git(repository, ['cat-file', '--batch-check=%(objecttype) %(objectname)'], signal, head + '\n')).trim();
+  if (object !== 'commit ' + head) throw new PublicError('Publication head must be a commit object.');
+}
+
 async function publicationContext(input: PublicationInput, workspace: string, signal: AbortSignal, mode?: PublicationMode) {
   const repository = await publicationRepository(workspace, input.repository, signal);
   const url = await namedPushUrl(repository, input.remote, signal);
@@ -243,12 +264,12 @@ async function publicationContext(input: PublicationInput, workspace: string, si
   const publishedTips = [...new Set(publishedReferences.map(ref => ref.head))];
   // Fetch only destinations and the selected default base, never unrelated fork branches.
   // Fetch once for the whole package without changing shared tracking refs.
-  if (publishedTips.length) await git(repository, ['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--', url, ...publishedTips], signal);
+  if (publishedTips.length) await fetchPublicationTips(repository, url, publishedTips, signal);
   let upstreamReference: PublishReview['upstreamReference'] = null;
   if (upstream) {
     const head = await remoteHead(repository, upstream.url, upstream.ref, signal);
     if (!head) throw new PublicError('The review_base branch is not published on its remote.');
-    await git(repository, ['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--', upstream.url, head], signal);
+    await fetchPublicationTips(repository, upstream.url, [head], signal);
     upstreamReference = Object.freeze({ ...upstream, head });
   }
   return { repository, url, advertisedDefault, publishedReferences, upstreamReference };
@@ -259,8 +280,7 @@ type PublicationContext = Awaited<ReturnType<typeof publicationContext>>;
 async function prepareBranch(input: PublishInput, context: PublicationContext, head: string, signal: AbortSignal): Promise<PublishReview> {
   const { repository, url, advertisedDefault, publishedReferences, upstreamReference } = context;
   await git(repository, ['check-ref-format', 'refs/heads/' + input.branch], signal);
-  const object = (await git(repository, ['cat-file', '--batch-check=%(objecttype) %(objectname)'], signal, head + '\n')).trim();
-  if (object !== 'commit ' + head) throw new PublicError('Publication head must be a commit object.');
+  await requirePublicationCommit(repository, head, signal);
   const base = publishedReferences.find(ref => ref.ref === 'refs/heads/' + input.branch)?.head ?? null;
   if (base === head) throw new PublicError(`The destination ${input.branch} already contains this HEAD; there is nothing to publish. Omit unchanged branches.`);
   let historyReplacement = false;

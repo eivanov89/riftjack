@@ -41,7 +41,7 @@ MatrixClient.prototype.sendMessage = async function (_room, content) {
     writeFileSync('builder-reply', String(content.body));
     if (this instanceof MessageMatrixClient) {
       setImmediate(() => this.inbox!('!builder:example.com', { type: 'm.room.message', sender: owner, event_id: '$publish',
-        origin_server_ts: Date.now(), content: { msgtype: 'm.text', body: '!publish {"repository":".","remote":"origin","branch":"release/demo"}',
+        origin_server_ts: Date.now(), content: { msgtype: 'm.text', body: '!publish ' + (process.env.TEST_PUBLICATION_REQUEST ?? '{"repository":".","remote":"origin","branch":"release/demo"}'),
           'm.relates_to': { rel_type: 'm.thread', event_id: '$release' } } }));
     }
   }
