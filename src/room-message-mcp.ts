@@ -1,4 +1,4 @@
-import { phases, revisionPattern } from './case-handoffs.js';
+import { phasePattern, revisionPattern } from './case-handoffs.js';
 import { startToolMcp, type ToolAction } from './tool-mcp.js';
 
 export const ROOM_MESSAGE_SERVER = 'riftjack_rooms';
@@ -20,7 +20,7 @@ export function startRoomMessageMcp(action: ToolAction, signal: AbortSignal) {
       mentions: { type: 'array', minItems: 1, maxItems: 5, items: { type: 'string' }, description: 'Exact Matrix IDs of agents to start in this shared room. Ordinary mentions cost one credit per distinct recipient. A configured handoff uses one explicit recipient and its case authorization.' },
       handoff: { type: 'object', additionalProperties: false, required: ['case', 'phase', 'revision'],
         description: 'Configured case handoff on send. Supply exactly one explicit recipient.',
-        properties: { case: { type: 'string' }, phase: { type: 'string', enum: phases }, revision: { type: 'string', pattern: revisionPattern },
+        properties: { case: { type: 'string' }, phase: { type: 'string', pattern: phasePattern }, revision: { type: 'string', pattern: revisionPattern },
           round: { type: 'integer', enum: [2], description: 'Only for a requested second correction or revised-report. Omit for the original exchange.' } } },
       mention: { type: 'boolean', description: 'Start the sole peer in a two-agent room. For larger rooms use mentions.' },
     } },

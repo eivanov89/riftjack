@@ -39,3 +39,25 @@ After reviewing B, the operator can set `active.followup` to B on that same acti
 The author can submit C once the connector confirms delivery of that correction and the operator still requests follow-up on B. A pause suspends submission and notification delivery. On resume, matching notices can still be delivered. Removing `active.followup` revokes further submissions and cancels undelivered round-two notices, including a confirmed final report’s notice. Its receipt remains on disk. Replacing the dispatch also cancels all undelivered notices from the previous dispatch. Chat messages cannot update the state. An authenticated notice identifies the author and revision for independent review.
 
 If a tool response is lost, repeat the identical handoff, including the same text, recipient, case, revision, phase, round and message ID. One receipt creates one durable notification. If its model turn was interrupted, the connector can resume that same notification with a recovery message. The connector checks current authority and uses the same durable receipt and Matrix transaction ID across restarts. A verified decrypted echo can also confirm the event. Reservation binds the text and revision before the network send. An uncertain retry relies on the homeserver retaining that transaction for the sending device or access token. After its retention window, retrying can produce a second visible room event. A matching verified echo can confirm the receipt without another send. Changing text or revision in an occupied slot fails. Ordinary room messages retain their usual delivery and retry rules.
+
+## Additional phases and rooms
+
+An operator can add an ordered `phases` list to `case-handoffs.json`. Use a unique lowercase phase name beginning with a letter, up to 48 characters including digits and hyphens. Each rule names the two local linked agents and their shared room. The built-in report, correction and revised-report phases continue to use the configured author, coordinator and report room. Configure `strictRoster` on linked rooms that require an exact participant list.
+
+```json
+{
+  "state": "/srv/demo/active-case.json",
+  "coordinator": "@editor:example.com",
+  "author": "@author:example.com",
+  "room": "!reports:example.com",
+  "phases": [
+    {"phase":"proposal","from":"@author:example.com","to":"@reviewer:example.com","room":"!reviews:example.com","dispatchRevision":"master"},
+    {"phase":"assessment","from":"@reviewer:example.com","to":"@author:example.com","room":"!reviews:example.com","sameRevisionAs":"proposal"}
+  ],
+  "reportRequires": "assessment"
+}
+```
+
+With this configuration, the operator sets `active.master` to the proposal commit. A confirmed proposal permits the reviewer to send an assessment at that same revision. A confirmed assessment permits the author to send the initial report in the reports room. A reservation awaiting confirmation cannot authorize a successor. Each new dispatch has its own receipts.
+
+Use `requires` for the receipt of an earlier configured phase, `sameRevisionAs` to also require its exact revision, and `dispatchRevision` to pin the phase to a revision field in the active dispatch. Use `reportRequires` to set the initial report prerequisite. Private notification delivery checks the actual shared room for each receipt as well as the recipient’s home room.

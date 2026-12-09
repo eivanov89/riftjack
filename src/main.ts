@@ -401,7 +401,7 @@ async function main() {
     const privateRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
       : isPrivateRoom(client, room, account.userId, sender, authorized));
-    const handoffTarget = handoffs && linkedAgent && background && links.room(account.userId, handoffs.room) ? {
+    const handoffTarget = handoffs && linkedAgent && background && handoffs.roomsFor(account.userId).length ? {
       room: linkedAgent.home, sender: linkedAgent.owner, session: linkedAgent.session,
       key: links.key(account.userId, linkedAgent.home, { sender: linkedAgent.owner }),
       ...(linkedAgent.thread && { thread: linkedAgent.thread }),
@@ -870,7 +870,7 @@ async function main() {
             (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) &&
             (!handoffNotice(target) || (notices?.valid(target.id) ?? false)),
           deliver: async (target, event, admitted, ready, completed) => {
-            if (handoffNotice(target) && !await notices?.sharedRoomAllowed()) return false;
+            if (handoffNotice(target) && !await notices?.sharedRoomAllowed(target.id)) return false;
             return codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed);
           },
           // A room timer is the bot's own message: no turn, mentions or human origin.
