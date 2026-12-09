@@ -1032,6 +1032,38 @@ test('configured observers share text and attachments but never gain controller 
   assert.throws(() => f.load(), /shared room/);
 });
 
+test('the room tool binds an outgoing compute request to its dispatch before sending', async t => {
+  const { CaseHandoffs } = await import('../src/case-handoffs.js');
+  const f = fixture(t), executor = '@executor:example.com', state = join(f.dir, 'dispatch.json');
+  Object.assign(f.config.rooms[0], { observers: [executor], executors: [executor] });
+  writeFileSync(f.path, JSON.stringify(f.config));
+  writeFileSync(state, JSON.stringify({ active: { case: 'demo/0001_work', dispatch: 'one' } }));
+  const handoffs = new CaseHandoffs({ state, coordinator: peer, author: bot, room: group,
+    executorEvidence: { room: group, executor, requesters: [bot] } }, join(f.dir, 'ledger.json'));
+  let outgoing: MatrixEvent['content'];
+  const evidenceLinks = f.load();
+  const action = roomMessageDelivery(linkedRoomMessages(evidenceLinks, bot, { room: home, event: message('Run'), key: canonical }, {
+    allowed: async () => true, stopping: () => false, evidenceTag: (room, body) => handoffs.evidenceTag(bot, room, body),
+    send: async (_room, content) => { outgoing = content; return '$sent'; },
+  }));
+  const body = '!exec ' + executor + ' ' + JSON.stringify({ action: 'run', id: 'check', argv: ['/bin/true'] });
+  const request = { action: 'send', room: group, id: 'original', text: body };
+  const signal = new AbortController().signal;
+  await assert.rejects(action({ ...request, 'riftjack.case_dispatch': 'model-supplied' }, signal));
+  await action(request, signal);
+  assert.equal(outgoing?.['riftjack.case_dispatch'], handoffs.evidenceTag(bot, group, body));
+  assert.equal(typeof outgoing?.['riftjack.case_dispatch'], 'string');
+  const original = outgoing;
+  evidenceLinks.credit(bot);
+  await action({ ...request, id: 'mentioned', mentions: [peer] }, signal);
+  assert.notEqual(outgoing?.body, body);
+  assert.equal(outgoing?.['riftjack.case_dispatch'], undefined);
+  writeFileSync(state, JSON.stringify({ active: { case: 'demo/0001_work', dispatch: 'two' } }));
+  await handoffs.observeEvidence(bot, group, { type: 'm.room.message', room_id: group, sender: bot,
+    event_id: '$sent', origin_server_ts: 12, content: original }, async () => true);
+  assert.throws(() => readFileSync(join(f.dir, 'case-compute-receipts.json')), { code: 'ENOENT' });
+});
+
 for (const singleAgent of [false, true]) test(`executor notifications preserve authorization and correlation with ${singleAgent ? 'one agent' : 'multiple agents'}`, async t => {
   const f = fixture(t), executor = '@executor:test';
   Object.assign(f.config.rooms[0], { observers: [executor, '@observer:test'], executors: [executor] });

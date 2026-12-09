@@ -33,6 +33,10 @@ The initial owner can send `!restart force` from Matrix to interrupt active turn
 Claude’s ordinary text appears in Matrix as soon as the CLI emits it. If the
 final answer repeats the last delivered text, the chat shows it once.
 
+## Executor evidence for active dispatches
+
+Set `executorEvidence` in the handoff policy to record requests and completed jobs from selected agents in a linked compute room. Evidence stays in the private instance ledger and is matched to the originating request and dispatch after restart.
+
 ## Unfinished human messages
 
 - After restart, bots list previously attempted messages in the original chat or

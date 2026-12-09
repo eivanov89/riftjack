@@ -85,6 +85,21 @@ function diagnostics(error: unknown, operation = 'connector', bot?: string) {
   reportDiagnostic(error, { operation, bot });
 }
 
+function configuredLinks(config: Config, accounts: Accounts, state: State, executorPolicies: ReturnType<typeof loadExecutorClients>, handoffs?: CaseHandoffs) {
+  const local = accounts.list();
+  const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
+    join(config.dataDir, 'shared-room-history.json'), local, state, config.owner);
+  const disabledWorkers = config.workerPort ? [] : local.filter(account => account.kind === 'grok').map(account => account.userId);
+  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) =>
+    links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
+  handoffs?.validateEvidence(links, { disabledWorkers, executionRooms });
+  handoffs?.validateParticipants((id, room) => {
+    const account = local.find(a => a.userId === id);
+    return !!account && ['codex', 'claude', 'pi'].includes(account.kind) && !!links.agent(id) && !!links.room(id, room);
+  });
+  return { links, executionRooms };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length > 1 || args.some(arg => !['--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
@@ -115,6 +130,9 @@ async function main() {
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
+    if (args[0] === '--check-config' && handoffs?.evidenceEnabled) {
+      configuredLinks(config, new Accounts(accountFile), new State(join(config.dataDir, 'sessions.json')), executorPolicies, handoffs);
+    }
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
@@ -182,13 +200,8 @@ async function main() {
   LogService.setLevel(LogLevel.WARN);
   LogService.setLogger(matrixSdkLogger());
   const state = new State(join(config.dataDir, 'sessions.json'));
-  const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
-    join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
-  if (handoffs) handoffs.validateParticipants((id, room) => {
-    const account = accounts.list().find(a => a.userId === id);
-    return !!account && ['codex', 'claude', 'pi'].includes(account.kind) && !!links.agent(id) && !!links.room(id, room);
-  });
-  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
+  const { links, executionRooms } = configuredLinks(config, accounts, state, executorPolicies, handoffs);
+  handoffs?.startEvidence();
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
@@ -401,6 +414,8 @@ async function main() {
     const privateRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
       : isPrivateRoom(client, room, account.userId, sender, authorized));
+    const evidenceTag = linkedAgent && client instanceof MessageMatrixClient
+      ? handoffs?.bindEvidence(client, account.userId, linkedAgent.owner, privateRoom) : undefined;
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -495,6 +510,7 @@ async function main() {
             return allowed;
           };
           const action = linkedRoomMessages(workerLinks, account.userId, context, {
+            evidenceTag,
             stopping: () => stopping || restart.pending,
             allowed: roomAccess,
             send: async (room, content) => {
@@ -596,7 +612,7 @@ async function main() {
           context.sent(room, eventId);
           return eventId;
         },
-        handoffs,
+        handoffs, evidenceTag,
         sendHandoff: async (room, content, id, authorize) => {
           const eventId = await client.sendEncryptedTransaction(room, content, id, authorize);
           turnReaction.rememberReply(room, eventId);

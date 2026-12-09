@@ -26,6 +26,7 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     stopping(): boolean;
     continuePrivate?(id: string, target: BackgroundTarget, message: string): void;
     handoffs?: CaseHandoffs;
+    evidenceTag?(room: string, body: string): string | undefined;
     sendHandoff?(room: string, content: object, transaction: string, authorize: () => Promise<void>): Promise<string>;
     send(room: string, content: { msgtype: 'm.text'; body: string; format?: 'org.matrix.custom.html'; formatted_body?: string; 'm.mentions': { user_ids: string[] }; [GRANT]?: ReturnType<ConversationLinks['reserve']> | ReturnType<ConversationLinks['reserveMentions']> }): Promise<string>;
     read?(room: string, eventId: string): Promise<MatrixEvent | undefined>;
@@ -139,9 +140,12 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     // Use the running client's encryption state. Do not inherit private thread
     // relations, approvals or a human origin from the source room.
     const executorOrigin = request.text.startsWith('!exec ') ? links.executorOrigin(bot, context) : undefined;
+    const content = recipients.length ? mentionContent(request.text, recipients.map(id => ({ id, name: links.displayName(id) })))
+      : { msgtype: 'm.text' as const, body: request.text };
+    const dispatch = transport.evidenceTag?.(request.room, content.body);
     const eventId = await transport.send(request.room, {
-      ...(recipients.length ? mentionContent(request.text, recipients.map(id => ({ id, name: links.displayName(id) })))
-        : { msgtype: 'm.text' as const, body: request.text }),
+      ...(dispatch && { 'riftjack.case_dispatch': dispatch }),
+      ...content,
       'm.mentions': { user_ids: recipients },
       ...(links.room(bot, request.room) && { [PEER_FIELD]: links.announcement(bot, request.room) }),
       ...(grants && { [GRANT]: grants.length === 1 ? grants[0] : grants }),
