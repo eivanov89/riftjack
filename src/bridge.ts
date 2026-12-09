@@ -38,8 +38,8 @@ export type Notice = 'background' | 'timer' | 'reaction' | 'restart' | 'shared-b
 export const RESTART_PROMPT = 'Riftjack restarted. Check current work and background tasks; continue if there is work to do.';
 export type MatrixEvent = {
   type?: string; event_id?: string; sender?: string; origin_server_ts?: number; room_id?: string;
-  content?: MediaContent & { 'm.mentions'?: { user_ids?: string[] }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
-    'riftjack.peer'?: unknown;
+  content?: MediaContent & { 'm.mentions'?: { user_ids?: string[]; room?: boolean }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
+    'riftjack.peer'?: unknown; 'riftjack.case_handoff'?: unknown;
     'riftjack.executor_observation'?: unknown;
     'riftjack.executor_result'?: { jobId?: string; reason?: string; request?: string };
     [AGENT_TRIGGER]?: { agent: string; event: string; events?: string[] }; [SERVICE]?: unknown; [REPLY]?: unknown; [GRANT]?: unknown; [NOTICE]?: Notice };
@@ -89,7 +89,7 @@ type Options = {
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
-  roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
+  roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
   usage?: (signal: AbortSignal) => Promise<string>;
   report: (error: unknown) => void;
@@ -455,7 +455,7 @@ export class Bridge {
       }
     }
     if (background) {
-      if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
+      if (this.busy || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
     } else if (!fromQueue) {
       if (!o.state.claimMessage(o.botId, event.event_id)) return 'duplicate';
@@ -848,9 +848,9 @@ export class Bridge {
           if (!target) throw new PublicError('The agent session is not ready for persistent delivery.');
           return o.receipts!.scoped(target, kind);
         } : undefined;
-        const messages = o.roomMessages && roomMessageDelivery((request, signal) =>
+        const messages = o.roomMessages && roomMessageDelivery((request, signal, store) =>
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
-            onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
+            onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal, store), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
         let submitted = false;
         const hooks: BackendHooks = {
           submittingInput: () => { submitted = true; },

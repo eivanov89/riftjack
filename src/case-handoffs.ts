@@ -1,0 +1,250 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+import { operatorFileOutsideWorkspace } from './operator-file.js';
+import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
+import type { MatrixEvent } from './bridge.js';
+import { PublicError } from './errors.js';
+
+export const CASE_HANDOFF = 'riftjack.case_handoff';
+export const phases = ['report', 'correction', 'revised-report'] as const;
+type Phase = typeof phases[number];
+export type Handoff = { case: string; phase: Phase; revision: string };
+class CasePaused extends PublicError {}
+type Grant = Handoff & { id: string };
+type Receipt = { grant: Grant; from: string; room: string; to: string; textHash: string; event?: string | null; notified?: boolean;
+  pending?: { target: BackgroundTarget; body: string } };
+type Policy = { coordinator: string; author: string; room: string; state: string };
+
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+function read(file: string) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Case handoff data requires a single-link regular file.');
+    return JSON.parse(readFileSync(fd, 'utf8'));
+  } finally { closeSync(fd); }
+}
+function readOptional(file: string) {
+  try { return read(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+const slot = (dispatch: string, phase: Phase) => 'case-' + hash(JSON.stringify([dispatch, phase]));
+export const revisionPattern = '^[0-9a-f]{40}$';
+const sha = new RegExp(revisionPattern);
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+export function isHandoff(v: unknown): v is Handoff {
+  return object(v) && Object.keys(v).every(k => ['case', 'phase', 'revision'].includes(k))
+    && typeof v.case === 'string' && /^[a-z][a-z0-9_]{0,47}\/[0-9]{4}_[a-z][a-z0-9_]{0,63}$/.test(v.case)
+    && phases.some(p => p === v.phase) && typeof v.revision === 'string' && sha.test(v.revision);
+}
+
+export class CaseHandoffs {
+  private pendingRecipients?: Set<string>;
+  constructor(private policy: Policy, private ledger: string) {
+    if (!object(policy) || ![policy.coordinator, policy.author].every(id => typeof id === 'string' && /^@[^\s:]+:[^\s]+$/.test(id))
+      || policy.coordinator === policy.author || typeof policy.room !== 'string' || !/^![^\s:]+:[^\s]+$/.test(policy.room)
+      || typeof policy.state !== 'string' || !isAbsolute(policy.state)) throw new Error('Invalid case handoff configuration.');
+  }
+
+  static load(dataDir: string) {
+    const policy = readOptional(join(dataDir, 'case-handoffs.json'));
+    if (policy === undefined) return;
+    const registry = new CaseHandoffs(policy, join(dataDir, 'case-handoff-ledger.json'));
+    registry.receipts();
+    return registry;
+  }
+
+  assertOutsideWorkspace(workspace: string) {
+    for (const file of [this.policy.state, this.ledger, join(dirname(this.ledger), 'case-handoffs.json')]) {
+      operatorFileOutsideWorkspace(file, workspace, 'Case handoff files');
+    }
+  }
+
+  get room() { return this.policy.room; }
+
+  validateParticipants(linked: (id: string, room: string) => boolean) {
+    if (![this.policy.author, this.policy.coordinator].every(id => linked(id, this.policy.room))) {
+      throw new Error('Both report handoff agents must be local linked agents with private notification support in the configured room.');
+    }
+  }
+
+  private receipts(): Record<string, Receipt> {
+    const records = read(this.ledger);
+    if (!object(records)) throw new Error('Invalid case handoff ledger.');
+    return records as Record<string, Receipt>;
+  }
+  private indexPending(records: Record<string, Receipt>) {
+    this.pendingRecipients = new Set(Object.values(records).filter(r => r.pending).map(r => r.to));
+  }
+  pendingRoom(to: string) {
+    // Configuration is inspected before the connector takes the instance lock.
+    // Read the live journal on the first pump, after the previous writer has exited.
+    if (!this.pendingRecipients) this.indexPending(this.receipts());
+    return this.pendingRecipients!.has(to) ? this.room : undefined;
+  }
+
+  private save(records: Record<string, Receipt>) {
+    const temp = this.ledger + '.' + randomUUID() + '.tmp';
+    writeFileSync(temp, JSON.stringify(records), { flag: 'wx', mode: 0o600 });
+    try { renameSync(temp, this.ledger); } finally { rmSync(temp, { force: true }); }
+    this.indexPending(records);
+  }
+
+  private route(phase: Phase) {
+    return phase === 'correction' ? [this.policy.coordinator, this.policy.author] : [this.policy.author, this.policy.coordinator];
+  }
+
+  private check(from: string, room: string, to: string, request: Handoff, records: Record<string, Receipt>) {
+    const current = read(this.policy.state);
+    const active = current?.active;
+    if (!active || active.case !== request.case || typeof active.dispatch !== 'string' || !active.dispatch.trim()) {
+      throw new PublicError('No matching unpaused case dispatch.');
+    }
+    const [sender, recipient] = this.route(request.phase);
+    if (room !== this.policy.room || from !== sender || to !== recipient) throw new PublicError('Unauthorized case handoff route.');
+    const revision = (phase: Phase) => {
+      const id = slot(active.dispatch, phase), r = records[id];
+      const [source, target] = this.route(phase);
+      if (r && (typeof r.event === 'string' || r.event === undefined) && r.grant.id === id && r.grant.case === active.case && r.grant.phase === phase
+        && r.from === source && r.to === target && r.room === room) return r.grant.revision;
+    };
+    if (request.phase === 'correction' && request.revision !== revision('report')) throw new PublicError('Correction requires the submitted report revision.');
+    if (request.phase === 'revised-report' && (!revision('correction') || request.revision === revision('report'))) {
+      throw new PublicError('A revised report requires a delivered correction and a new revision.');
+    }
+    if (current.pause) throw new CasePaused('Case dispatch is paused.');
+    return slot(active.dispatch, request.phase);
+  }
+
+  private matches(r: Receipt, from: string, room: string, to: string, grant: Grant, textHash: string) {
+    return r.from === from && r.room === room && r.to === to && r.textHash === textHash
+      && r.grant.id === grant.id && r.grant.case === grant.case && r.grant.phase === grant.phase && r.grant.revision === grant.revision;
+  }
+
+  private entry(records: Record<string, Receipt>, from: string, room: string, to: string, request: Handoff,
+    text: string, expectedId?: string): Receipt {
+    if (!isHandoff(request)) throw new PublicError('Invalid report handoff.');
+    const id = this.check(from, room, to, request, records);
+    if (expectedId !== undefined && expectedId !== id) throw new PublicError('Case dispatch changed.');
+    const grant = { ...request, id }, existing = records[id];
+    if (existing) {
+      if (!this.matches(existing, from, room, to, grant, hash(text))) throw new PublicError('Handoff already reserved with different content or revision.');
+      return existing;
+    }
+    return { grant, from, room, to, textHash: hash(text), event: null };
+  }
+
+  prepare(from: string, room: string, to: string, request: Handoff, text: string) {
+    return this.entry(this.receipts(), from, room, to, request, text);
+  }
+
+  reserve(from: string, room: string, to: string, request: Handoff, text: string, expectedId?: string) {
+    const records = this.receipts(), entry = this.entry(records, from, room, to, request, text, expectedId);
+    if (!records[entry.grant.id]) { records[entry.grant.id] = entry; this.save(records); }
+    return entry;
+  }
+
+  recheck(entry: Receipt) {
+    const records = this.receipts(), saved = records[entry.grant.id];
+    if (!saved || !this.matches(saved, entry.from, entry.room, entry.to, entry.grant, entry.textHash)) {
+      throw new PublicError('Case handoff reservation changed.');
+    }
+    if (this.check(entry.from, entry.room, entry.to, entry.grant, records) !== entry.grant.id) {
+      throw new PublicError('Case dispatch changed.');
+    }
+  }
+
+  confirm(id: string, event: string) {
+    const records = this.receipts(), entry = records[id];
+    if (!entry || typeof event !== 'string' || !/^\$\S+$/.test(event) || (entry.event && entry.event !== event)) {
+      throw new Error('Invalid Matrix handoff confirmation.');
+    }
+    if (entry.event !== event) { entry.event = event; this.save(records); }
+  }
+
+  // Journal a decrypted, ledger-bound echo before sync checkpoints. Current authority
+  // and access to both rooms are checked separately before exposing the notice.
+  receive(room: string, to: string, event: MatrixEvent, target: BackgroundTarget) {
+    const c = event.content, value = c?.[CASE_HANDOFF], mentions = c?.['m.mentions']?.user_ids;
+    if (!object(value) || !c || event.type !== 'm.room.message' || !event.sender || !event.event_id
+      || (event.room_id !== undefined && event.room_id !== room) || c.msgtype !== 'm.text' || typeof c.body !== 'string'
+      || c['m.relates_to'] || c['m.mentions']?.room || !Array.isArray(mentions) || mentions.length !== 1 || mentions[0] !== to) return;
+    const { id, ...request } = value;
+    if (typeof id !== 'string' || !isHandoff(request)) return;
+    const records = this.receipts();
+    const entry = Object.hasOwn(records, id) ? records[id] : undefined;
+    if (!entry || !this.matches(entry, event.sender, room, to, { ...request, id }, hash(c.body))
+      || (entry.event && entry.event !== event.event_id) || entry.notified || entry.pending) return;
+    // Confirm and retain the notice together, before Matrix advances its cursor.
+    entry.event = event.event_id;
+    entry.pending = { target, body: c.body };
+    this.save(records);
+  }
+
+  private current(entry: Receipt, records: Record<string, Receipt>) {
+    try { return this.check(entry.from, entry.room, entry.to, entry.grant, records) === entry.grant.id; }
+    catch (error) { return error instanceof PublicError && !(error instanceof CasePaused) ? false : 'hold' as const; }
+  }
+
+  needsRoomCheck(to: string) {
+    if (!this.pendingRoom(to)) return false;
+    const records = this.receipts();
+    return Object.values(records).some(entry => entry.to === to && entry.pending && this.current(entry, records) !== 'hold');
+  }
+
+  validNotice(to: string, id: string) {
+    try {
+      const records: Record<string, Receipt> = read(this.ledger), entry = records[id];
+      return !!entry && entry.to === to && this.current(entry, records);
+    } catch { return 'hold' as const; }
+  }
+
+  // Called after checking live access to both rooms. No asynchronous work between
+  // loading this snapshot and recording the idempotent background admission.
+  deliverPending(to: string, target: BackgroundTarget, notify: (id: string, message: string) => void) {
+    if (!this.pendingRoom(to)) return;
+    const records = this.receipts();
+    for (const entry of Object.values(records)) {
+      if (entry.to !== to || !entry.pending) continue;
+      const { target: saved, body } = entry.pending;
+      const current = this.current(entry, records);
+      if (current === 'hold') continue;
+      if (current && saved.room === target.room && saved.sender === target.sender && saved.key === target.key &&
+          saved.session === target.session && saved.thread === target.thread) {
+        const message = 'Authenticated report handoff from ' + entry.from + ' in ' + entry.room + '\n' + JSON.stringify(entry.grant) + '\n' + body;
+        try { notify(entry.grant.id, message); }
+        catch (error) { if (error instanceof NotificationQueueFullError) return; throw error; }
+        entry.notified = true;
+      }
+      delete entry.pending;
+      this.save(records);
+    }
+  }
+}
+
+// The sync path journals evidence; only the delivery path exposes it in the
+// recipient's pinned home session. A transient access failure cannot lose an echo.
+export function linkedCaseNotices(registry: CaseHandoffs, bot: string, target: BackgroundTarget,
+  allowed: (room: string, owner: string) => Promise<boolean>, notify: (id: string, text: string) => void) {
+  let flushing = false;
+  return {
+    receive(room: string, event: MatrixEvent) {
+      if (room === registry.room) registry.receive(room, bot, event, target);
+    },
+    async flush() {
+      if (flushing || !registry.needsRoomCheck(bot)) return;
+      flushing = true;
+      try {
+        if (await allowed(registry.room, target.sender) && await allowed(target.room, target.sender)) {
+          registry.deliverPending(bot, target, notify);
+        }
+      } finally { flushing = false; }
+    },
+    valid: (id: string) => registry.validNotice(bot, id),
+    sharedRoomAllowed: () => allowed(registry.room, target.sender),
+  };
+}

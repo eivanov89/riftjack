@@ -25,11 +25,16 @@ type Watch = BackgroundTarget & { id: string; label: string; file: string; field
   stale?: { minutes: number; updated: number };
   timer?: { review?: AstraReview; message: string; deliver: 'agent' | 'room'; schedule?: ReminderSchedule; exhausted?: boolean;
     lastRun?: { due: number; state: 'waiting' | 'skipped' | 'dispatching' | 'delivered' | 'interrupted' | 'cancelled' } } };
+// The durable notification ID and group identify both newly queued and restored handoffs.
+export function handoffNotice(watch: { id: string; notification?: { group: string } }) {
+  return watch.notification?.group === watch.id && /^case-[0-9a-f]{64}$/.test(watch.id);
+}
+
 // Uncertain notifications remain visible even when there is no replayable delivery.
 const current = (w: Watch) => w.state === 'waiting' || w.state === 'dispatching' || w.state === 'interrupted' || !!w.delivery;
 const hasFuture = (w: Watch) => !!w.timer?.schedule && !w.timer.exhausted;
 const describe = (w: Watch) => w.timer
-  ? { id: w.id, label: w.label, kind: 'timer', deliver: w.timer.deliver, room: w.room, ...(w.timer.review && { review: reviewStatus(w.timer.review, w.label) }), due: w.timer.exhausted ? null : new Date(w.expires).toISOString(), message: w.timer.message, state: w.state, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
+  ? { id: w.id, label: w.label, kind: 'timer', deliver: w.timer.deliver, room: w.room, ...(w.timer.review && { review: reviewStatus(w.timer.review, w.label) }), due: w.timer.exhausted ? null : new Date(w.expires).toISOString(), message: handoffNotice(w) ? undefined : w.timer.message, state: w.state, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
     ...(w.timer.schedule && { schedule: w.timer.schedule, lastRun: w.timer.lastRun, exhausted: !!w.timer.exhausted,
       remaining: remainingOccurrences(w.timer.schedule, w.expires, w.timer.exhausted), result: w.result }) }
   : { id: w.id, label: w.label, kind: 'watch', ...(w.conditions ? { ...describeConditions(w.conditions), observation: w.observation } : { status_file: w.file }), state: w.state, result: w.result, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
@@ -399,12 +404,12 @@ export class BackgroundTasks {
       (options.history ? '' : '\n\nRetained history: !tasks history') + '\n\nDelivery is not proof of task success. Interrupted delivery is uncertain; inspect before retrying. Cancellation stops monitoring, not the process.';
   }
   async pump(options: {
-    valid: (target: BackgroundTarget) => boolean;
+    valid: (target: Watch) => boolean | 'hold';
     quotaRetryReady?: () => boolean;
     quotaExhausted?: () => boolean;
     // `ready` must be checked synchronously right before `admitted`: a watch may
     // be cancelled, reset or revoked while room access is being checked.
-    deliver: (target: BackgroundTarget, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
+    deliver: (target: Watch, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
     // Sends a due room timer's message as the bot in its conversation.
     post?: (target: BackgroundTarget, text: string, admitted: () => void, ready: () => boolean) => Promise<boolean>;
     report: (error: unknown) => void;
@@ -424,7 +429,9 @@ export class BackgroundTasks {
       for (const watch of this.watches) {
         const quotaRetry = watch.delivery?.quotaExhausted && options.quotaRetryReady;
         if ((watch.state !== 'waiting' && !(quotaRetry && watch.state === 'interrupted')) || this.inFlight.has(watch.id)) continue;
-        if (watch.workspace !== this.workspace || !options.valid(watch)) { watch.state = 'cancelled'; delete watch.delivery; this.saveObservation(); continue; }
+        const valid = watch.workspace === this.workspace && options.valid(watch);
+        if (valid === 'hold') continue;
+        if (!valid) { watch.state = 'cancelled'; delete watch.delivery; this.saveObservation(); continue; }
         if (watch.delivery) {
           if (!quotaRetry || quotaRetry()) dispatch(watch, () => this.deliverAgent(watch, options));
           continue;
@@ -551,7 +558,7 @@ export class BackgroundTasks {
           if (watch.timer?.lastRun) watch.timer.lastRun.state = 'dispatching';
         });
       }, () => (watch.state === 'waiting' || (watch.state === 'interrupted' && !!previous?.quotaExhausted)) &&
-        (!previous?.quotaExhausted || (options.quotaRetryReady?.() ?? true)) && eligible() && options.valid(watch), completed);
+        (!previous?.quotaExhausted || (options.quotaRetryReady?.() ?? true)) && eligible() && options.valid(watch) === true, completed);
       if (finished) completed();
     } catch (error) {
       watch.last_error = errorMessage(error, 'Background agent delivery failed').slice(0, 1200);
@@ -613,7 +620,7 @@ export class BackgroundTasks {
     try {
       const sent = await options.post(timer, message, () => {
         this.admit(timer, () => { admitOccurrence(); timer.state = 'dispatching'; });
-      }, () => timer.state === 'waiting' && eligible() && options.valid(timer));
+      }, () => timer.state === 'waiting' && eligible() && options.valid(timer) === true);
       if (sent) {
         delete timer.last_error; delete timer.last_error_at; delete timer.last_error_stage;
         if (timer.timer!.lastRun) timer.timer!.lastRun.state = 'delivered';

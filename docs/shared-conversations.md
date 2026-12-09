@@ -475,4 +475,4 @@ Back up `sessions.json`, `conversation-links.json` and `shared-room-history.json
 The latter stores shared observations and read positions with private filesystem
 permissions. A changed group does not reuse another membership's observation log.
 
-[Chat commands](chat.md) · [Back to Riftjack](../README.md)
+[Authenticated report handoffs](report-handoffs.md) · [Chat commands](chat.md) · [Back to Riftjack](../README.md)

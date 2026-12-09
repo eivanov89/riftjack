@@ -323,6 +323,52 @@ test('a user turn admitted during the privacy check defers the background turn',
   finish(); await user; assert.equal(turns, 1);
 });
 
+test('a linked-room drain keeps deferred notifications in their background watch', async t => {
+  const f = setup(t), state = new State(join(f.root, 'sessions.json')), bot = '@bot:test';
+  state.update(target.key, { codex: target.session });
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return { resolve, promise };
+  }
+  const gates = [gate(), gate()], entered = [gate(), gate()];
+  const replies: string[] = [];
+  let checks = 0, admissions = 0, authorized = true;
+  const prompts: string[] = [];
+  const bridge = new Bridge({ botId: bot, kind: 'codex', since: 0, timeoutMs: 10_000, state,
+    linkedSession: () => target.key, isAuthorized: () => true,
+    isPrivateRoom: async () => {
+      const i = checks++;
+      if (i < gates.length) { entered[i].resolve(); await gates[i].promise; }
+      return true;
+    },
+    reply: async (_room, _event, body) => { replies.push(body); }, report,
+    run: async (_kind, prompt) => { prompts.push(prompt); return 'Done'; },
+  });
+  const resume = () => bridge.resumeBackground(target.room, event, target.session, () => admissions++, () => authorized);
+  const notice = resume();
+  await entered[0].promise;
+  const human = { ...event, event_id: '$human', content: { ...event.content, body: 'Human request' } };
+  state.enqueue(bot, { room: target.room, event: human, feedback: false });
+  const drain = bridge.drainQueued();
+  await entered[1].promise;
+  gates[0].resolve();
+  assert.equal(await notice, false);
+  assert.equal(state.queued(bot), 0);
+  assert.deepEqual(replies, []);
+  assert.equal(admissions, 0);
+  authorized = false;
+  gates[1].resolve();
+  await drain;
+  assert.equal(await resume(), false);
+  assert.deepEqual(prompts, ['Human request']);
+  assert.equal(admissions, 0);
+  authorized = true;
+  assert.equal(await resume(), true);
+  assert.equal(admissions, 1);
+  assert.equal(prompts.length, 2);
+});
+
 test('timers wait until due, survive restart and deliver once as a reminder or a room message', async t => {
   const f = setup(t), posts: string[] = [], reminders: string[] = [];
   const remind = (deliver: string, extra: object) => JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Line one\nline two', deliver, ...extra }, target, signal()));

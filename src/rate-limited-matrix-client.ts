@@ -46,6 +46,18 @@ export class RateLimitedMatrixClient extends MatrixClient {
     return hasCause(error, cause => this.disconnectedReads.has(cause));
   }
 
+  async sendEncryptedTransaction(room: string, content: object, id: string, authorize: () => Promise<void>): Promise<string> {
+    await authorize();
+    if (!await this.crypto?.isRoomEncrypted(room)) throw new PublicError('Case handoffs require encryption.');
+    const encrypted = await this.crypto.encryptRoomEvent(room, 'm.room.message', content);
+    this.sendGuards.set(encrypted, { authorize, stillPending: () => true });
+    try {
+      const result = await this.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
+        + '/send/m.room.encrypted/' + encodeURIComponent(id), null, encrypted);
+      return result.event_id;
+    } finally { this.sendGuards.delete(encrypted); }
+  }
+
   async sendGuardedEncryptedMessage(room: string, content: object, guard: SendGuard): Promise<boolean> {
     if (!guard.stillPending()) return false;
     await guard.authorize();
