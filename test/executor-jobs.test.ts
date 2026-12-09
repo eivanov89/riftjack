@@ -540,6 +540,18 @@ test('startup checks the identity and disposition of each archived receipt', t =
   assert.doesNotThrow(f.open);
 });
 
+test('a live request can still be inspected when an older archived job used the same request ID', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json');
+  const live = JSON.parse(f.open().call(run, origin));
+  const retired = { id: 'older-job', requestId: run.request_id, origin, outcome: 'uncertain', generation: 'previous' };
+  writeFileSync(file + '.retired', JSON.stringify([retired]));
+  const journal = readFileSync(file, 'utf8'), jobs = f.open();
+  assert.equal(JSON.parse(jobs.call(run, origin)).job_id, live.job_id);
+  assert.throws(() => jobs.call({ ...run, argv: ['/bin/false'] }, origin), /bound to a different/);
+  assert.equal(readFileSync(file, 'utf8'), journal);
+  assert.equal(JSON.parse(jobs.call({ action: 'status', job_id: retired.id }, origin)).state, 'archived');
+});
+
 test('rotation preserves diagnostic access for the original session and blocks request replay', t => {
   const f = setup(t), file = join(f.dir, 'jobs.json');
   const live = JSON.parse(f.open().call(run, origin));

@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Executor receipts and capacity
+
+The originating native session can inspect a retired job's archived disposition with `status` or `log`. Archived request IDs remain reserved across restarts and session resets. Run receipts show the effective timeout, and capacity warnings identify journals nearing their limits.
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
