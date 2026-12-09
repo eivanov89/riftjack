@@ -8,7 +8,7 @@ import { executorObservation, executorTerminal, validExecutorArgv, validId, type
 import { PublicError } from './errors.js';
 
 type Origin = BackgroundTarget & { event: string };
-type Retired = { id: string; requestId: string; origin: Origin; generation: string; outcome: string };
+type Retired = { id: string; requestId: string; origin: Pick<Origin, 'room' | 'sender' | 'key' | 'session' | 'thread'>; generation: string; outcome: string };
 type Run = { cwd: string; timeoutSeconds: number; argv?: string[]; sudo?: true; sudoAction?: string };
 type Op = ExecutorOperation & { txn: string; ciphertext?: unknown; request?: string; sentAt?: number; uncertain?: boolean; answered?: boolean };
 type Notice = { id: string; text: string };
@@ -25,7 +25,7 @@ export type ExecutorClientTransport = {
 };
 const clientJobLimit = 1000;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-const sameScope = (a: Origin, b: Origin) => a.sender === b.sender && a.room === b.room && a.thread === b.thread;
+const sameScope = (a: BackgroundTarget, b: BackgroundTarget) => a.sender === b.sender && a.room === b.room && a.thread === b.thread;
 const control = (op: Op) => op.action !== 'run';
 const operation = (jobId: string, action: Op['action']): Op => ({ jobId, action, token: randomUUID(), txn: randomUUID() });
 function readRetired(file: string): Retired[] {
@@ -112,10 +112,10 @@ export class ExecutorJobs {
     if (!record(input)) throw new PublicError('Supply an executor_jobs action.');
     if (input.action === 'run') {
       const run = runInput(input);
-      if (this.retired.some(j => j.requestId === input.request_id && sameScope(j.origin, origin))) {
+      const existing = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
+      if (!existing && this.retired.some(j => j.requestId === input.request_id && sameScope(j.origin, origin))) {
         throw new PublicError('This request_id is archived. Only the originating native session can inspect its disposition using the saved job_id.');
       }
-      const existing = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
       const alias = input.executor ?? existing?.route.alias ?? this.policy!.default;
       const route = typeof alias === 'string' && this.policy!.routes.get(alias);
       if (!route) throw new PublicError('Choose an executor alias from ' + [...this.policy!.routes.keys()].join(', ') + '.');
