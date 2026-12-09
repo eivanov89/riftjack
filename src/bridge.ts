@@ -98,7 +98,7 @@ type Options = {
   compaction?: (phase: CompactionPhase, context: { room: string; sender: string }) => Promise<void>;
   linkedSession?: (room: string, event: MatrixEvent) => string;
   toolConversation?: (selection: ToolConversation, source: ToolContext, signal: AbortSignal) => Promise<ToolContext>;
-  decoratePrompt?: (room: string, event: MatrixEvent, prompt: string, steering?: boolean) => string;
+  decoratePrompt?: (room: string, event: MatrixEvent, prompt: string, steering?: boolean, supplemental?: () => void) => string;
   promptDelivered?: () => void;
   // Unfinished background work of the conversation this restart notice is delivered in.
   restartContext?: (room: string, event: MatrixEvent, key: string, session: string) => string | undefined;
@@ -115,8 +115,17 @@ function help(kind: Mode): string {
   return kind === 'manager' ? MANAGER_HELP : botHelp(kind);
 }
 
+export function isConnectorInput(event: MatrixEvent): boolean {
+  return !!(event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE] || event.content?.[SERVICE]);
+}
+
+function originatingSender(event: MatrixEvent): string | undefined {
+  return event.type === 'm.room.message' && event.content && !isConnectorInput(event) ? event.sender : undefined;
+}
+
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
+  originatingSender?: string;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
@@ -231,8 +240,7 @@ export class Bridge {
   capture(room: string, event: MatrixEvent): void {
     const o = this.options;
     if (!o.recoverMessages || !event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId ||
-        event.type !== 'm.room.message' || !event.event_id || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE] ||
-        event.content?.[SERVICE] || event.content?.['m.relates_to']?.rel_type === 'm.replace' ||
+        event.type !== 'm.room.message' || !event.event_id || isConnectorInput(event) || event.content?.['m.relates_to']?.rel_type === 'm.replace' ||
         !Number.isFinite(event.origin_server_ts) || event.origin_server_ts! < o.since ||
         (event.content?.msgtype !== 'm.text' && !isMedia(event.content?.msgtype)) ||
         (!isMedia(event.content?.msgtype) && event.content?.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '').trim().startsWith('!'))) return;
@@ -787,6 +795,12 @@ export class Bridge {
         if (runId) o.journal!.update(runId, runStage);
         current.running = true;
         const requestEvent = next.event;
+        // Linked peer and service turns can carry the owner's ID for private reply routing.
+        const restart = this.restartNotice;
+        const includeRestart = verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
+          o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session;
+        const replayingAttempt = next.event === event && (previouslyAttempted || retryMode === 'attempted');
+        current.originatingSender = includeRestart || replayingAttempt ? undefined : originatingSender(requestEvent);
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
         // a previous turn's output. The transport reports each delivered part.
@@ -878,7 +892,7 @@ export class Bridge {
                 if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Use only action and optional id.');
                 return o.detachedJobs.status(target, request.id);
               }
-              return o.detachedJobs.start(input, target, signal);
+              return o.detachedJobs.start(input, target, signal, current.originatingSender);
             }
             if (selected.conversation && ['start', 'close'].includes(request?.action ?? '')) throw new PublicError('Selected-conversation runs require connector-owned operations.');
             return o.detached!(input, selected.context, signal, interact, async () => {
@@ -948,13 +962,11 @@ export class Bridge {
           },
         };
         let modelPrompt = next.prompt.startsWith('!') ? next.prompt
-          : o.decoratePrompt?.(room, next.event, next.prompt) ?? next.prompt;
+          : o.decoratePrompt?.(room, next.event, next.prompt, false, () => { current.originatingSender = undefined; }) ?? next.prompt;
         if (next.event.content?.[NOTICE] === 'restart' && !o.decoratePrompt) {
           modelPrompt = 'Connector restart notice (not a human message):\n' + modelPrompt;
         }
-        const restart = this.restartNotice;
-        if (verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
-            o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session) {
+        if (includeRestart) {
           if (next.event.content?.[NOTICE] !== 'restart') modelPrompt += '\n\nConnector restart notice:\n' + restart.event.content!.body;
           const unfinished = o.restartContext?.(room, requestEvent, backendKey, restart.session);
           if (unfinished) modelPrompt += '\n' + unfinished;
@@ -1239,9 +1251,15 @@ export class Bridge {
       active.controller.signal.throwIfAborted();
       if (active.failed) throw new PublicError('The task failed before your update could be applied. Please resend your message.');
       await this.authorize(room, active);
+      // Withdraw the turn's host grant before the backend can act on mixed input.
+      // A steering acknowledgement can be lost even after the input was accepted.
+      const original = active.originatingSender;
+      if (active.running && originatingSender(event) !== active.originatingSender) active.originatingSender = undefined;
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,
         active.backendKey, active.controller.signal, active.sender, attachments);
       if (!accepted) {
+        // A definitive refusal queues the input without adding it to this turn.
+        if (active.running) active.originatingSender = original;
         if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);
         active.followups.push({ prompt, event, attachments });
       }

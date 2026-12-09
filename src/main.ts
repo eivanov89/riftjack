@@ -335,7 +335,7 @@ async function main() {
     const githubPolicy = githubPolicies[account.userId];
     const detached = background && ['darwin', 'linux'].includes(process.platform) && botConfig.sandbox !== 'read-only' ? new DetachedRuns(join(botConfig.workspace, '.riftjack', 'runs', createHash('sha256').update(account.userId).digest('hex')), botConfig.workspace, {
       notify: (id, target, message) => background.notify(id, target, message, { group: id, progress: false }, 'Detached process result'),
-    }) : undefined;
+    }, botConfig.detachedApproval) : undefined;
     const github = background ? new GitHubSubscriptions(join(dir, 'github-subscriptions.json'), githubPolicy, background,
       githubPolicy ? githubReader(githubPolicy) : undefined) : undefined;
     const journal = account.kind === 'codex' || account.kind === 'claude' ? new RunJournal(join(dir, 'run-journal.json')) : undefined;
@@ -566,7 +566,7 @@ async function main() {
         allowed: privateRoom, stopping: () => stopping || restart.pending,
       }) : undefined,
       linkedSession: linkedAgent ? (room, event) => links.key(account.userId, room, event) : undefined,
-      decoratePrompt: linkedAgent ? (room, event, prompt, steering) => links.prompt(account.userId, room, event, prompt, steering) : undefined,
+      decoratePrompt: linkedAgent ? (room, event, prompt, steering, supplemental) => links.prompt(account.userId, room, event, prompt, steering, supplemental) : undefined,
       promptDelivered: linkedAgent ? () => links.acknowledge(account.userId) : undefined,
       // Scoped exactly as the run_detached and background_tasks tools of that room would see them.
       restartContext: background ? (room, event, key, session) => {

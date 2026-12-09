@@ -24,6 +24,10 @@ If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. 
 
 The initial owner can send `!restart force` from Matrix to interrupt active turns and restart the connector. Use `!recover` in the original conversation to inspect unfinished human messages after startup.
 
+## Host-approved detached launches
+
+Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes. A matching owner request can prepare a launch directly. Environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
+
 ## Claude messages during a turn
 
 Claude’s ordinary text appears in Matrix as soon as the CLI emits it. If the

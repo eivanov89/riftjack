@@ -1,12 +1,26 @@
 import { loadDrawioConfig } from './drawio.js';
 import { compactionFiles } from './compaction-files.js';
 import { realpathSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { loadTunnelConfig } from './ssh-tunnel.js';
 import { loadFetchConfig } from './fetch.js';
 import { optionalAudioConfig } from './audio-transcription.js';
 import { codexNetworkDomains } from './codex-network.js';
 import type { MatrixHttpVersion } from './matrix-transport.js';
+
+export type DetachedApprovalPolicy = { owner: string; prefixes: string[][] };
+
+function detachedApprovalPolicy(raw: string | undefined, owner: string): DetachedApprovalPolicy | undefined {
+  if (!raw?.trim()) return;
+  const message = 'DETACHED_AUTO_APPROVE_ARGV must be a JSON array of nonempty argv prefixes beginning with an absolute executable.';
+  let prefixes: unknown;
+  try { prefixes = JSON.parse(raw); } catch { throw new Error(message); }
+  if (!Array.isArray(prefixes) || !prefixes.every(prefix => Array.isArray(prefix) && prefix.length > 0 &&
+    prefix.every(arg => typeof arg === 'string' && !arg.includes('\0')) && isAbsolute(prefix[0]))) {
+    throw new Error(message);
+  }
+  return { owner, prefixes };
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const required = (name: string) => {
@@ -87,6 +101,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     adminUrl: adminUrl.toString().replace(/\/$/, ''),
     sshTunnel: loadTunnelConfig(env, adminUrl),
     owner,
+    detachedApproval: detachedApprovalPolicy(env.DETACHED_AUTO_APPROVE_ARGV, owner),
     registrationSecret: env.SYNAPSE_REGISTRATION_SHARED_SECRET?.trim(),
     adminToken: env.SYNAPSE_ADMIN_TOKEN?.trim(),
     codexModel: env.CODEX_MODEL?.trim() || undefined,
