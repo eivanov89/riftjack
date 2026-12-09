@@ -53,6 +53,7 @@ function parseGrant(g: unknown, relativeWorkspace: boolean): PublicationGrant {
   }
   const grant = g as PublicationGrant;
   const branch = grant.branch ?? (grant.branchPrefix ? grant.branchPrefix + 'x' : undefined);
+  if (grant.workspace.includes('\0')) throw Error('Invalid bot publication grant workspace.');
   if (isAbsolute(grant.workspace) === relativeWorkspace || grant.workspace.split(sep).includes('..')) {
     throw Error(relativeWorkspace ? 'Expected a relative publication workspace without parent components.' : 'Invalid bot publication grant workspace.');
   }
@@ -96,28 +97,28 @@ export type PublicationMode = ReturnType<typeof publicationMode>;
 export const interactivePublication = publicationMode([]);
 
 function canonicalWorkspace(workspace: string, configured: string): string | undefined {
-  const root = realpathSync(workspace), target = resolve(root, configured);
+  const root = realpathSync.native(workspace), target = resolve(root, configured);
   // A shared default may name a repository that does not exist for this bot.
   // Resolve the existing ancestors. An unusable alias disables only this route.
   let existing = target;
   try {
     while (!lstatSync(existing, { throwIfNoEntry: false })) existing = dirname(existing);
-    const canonical = resolve(realpathSync(existing), relative(existing, target));
+    const canonical = resolve(realpathSync.native(existing), relative(existing, target));
     const rel = relative(root, canonical);
     if (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)) return canonical;
   } catch (error) {
-    if (!['EACCES', 'ELOOP', 'ENOENT', 'ENOTDIR', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    if (!['EACCES', 'ELOOP', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
 }
 
 export function publicationPolicyLoader(dataDir: string, workspaces: readonly string[]) {
   const sharedFiles = new Set<string>(), checkedAuditors = new Set<string>();
-  function declaration(value: unknown, relativeWorkspace: boolean, files: Set<string>) {
+  function declaration(value: unknown, relativeWorkspace: boolean, files: Set<string>, currentRoots?: readonly string[]) {
     const grant = parseGrant(value, relativeWorkspace);
-    if (!checkedAuditors.has(grant.auditor)) {
+    if (currentRoots || !checkedAuditors.has(grant.auditor)) {
       checkPublicationAuditor(grant.auditor);
-      for (const root of workspaces) operatorFileOutsideWorkspace(grant.auditor, root, 'Publication policy files');
-      checkedAuditors.add(grant.auditor);
+      for (const root of currentRoots ?? workspaces) operatorFileOutsideWorkspace(grant.auditor, root, 'Publication policy files');
+      if (!currentRoots) checkedAuditors.add(grant.auditor);
     }
     files.add(grant.auditor);
     return grant;
@@ -125,30 +126,39 @@ export function publicationPolicyLoader(dataDir: string, workspaces: readonly st
   const defaultsFile = readGrantFile(join(dataDir, 'publication-defaults.json'), workspaces, sharedFiles);
   if (defaultsFile !== undefined && !Array.isArray(defaultsFile)) throw Error('Invalid default publication grants.');
   const defaults: PublicationGrant[] = (defaultsFile ?? []).map(value => declaration(value, true, sharedFiles));
-  return (botDir: string | undefined, workspace: string) => {
+  return (botDir?: string, currentRoots?: readonly string[]) => {
+    if (currentRoots) {
+      for (const root of currentRoots) for (const file of sharedFiles) operatorFileOutsideWorkspace(file, root, 'Publication policy files');
+    }
     const files = new Set(sharedFiles), declarations = [...defaults];
     if (botDir) {
-      const single = readGrantFile(join(botDir, 'publication-grant.json'), workspaces, files);
-      if (single !== undefined) declarations.push(declaration(single, false, files));
-      const list = readGrantFile(join(botDir, 'publication-grants.json'), workspaces, files);
+      const single = readGrantFile(join(botDir, 'publication-grant.json'), currentRoots ?? workspaces, files);
+      if (single !== undefined) declarations.push(declaration(single, false, files, currentRoots));
+      const list = readGrantFile(join(botDir, 'publication-grants.json'), currentRoots ?? workspaces, files);
       if (list !== undefined) {
         if (!Array.isArray(list)) throw Error('Invalid bot publication grants.');
-        for (const item of list) declarations.push(declaration(item, false, files));
+        for (const item of list) declarations.push(declaration(item, false, files, currentRoots));
       }
     }
-    const unavailable = new Set<PublicationGrant>();
-    const grants = declarations.map(entry => {
-      const canonical = canonicalWorkspace(workspace, entry.workspace);
-      const grant = Object.freeze({ ...entry, workspace: canonical ?? resolve(workspace, entry.workspace) });
-      if (canonical === undefined) unavailable.add(grant);
-      return grant;
+    return Object.freeze({
+      files: Object.freeze([...files]),
+      forWorkspace(workspace: string) {
+        const unavailable = new Set<PublicationGrant>();
+        const grants = declarations.map(entry => {
+          const canonical = canonicalWorkspace(workspace, entry.workspace);
+          const grant = Object.freeze({ ...entry, workspace: canonical ?? resolve(workspace, entry.workspace) });
+          if (canonical === undefined) unavailable.add(grant);
+          return grant;
+        });
+        return publicationMode(grants, unavailable);
+      },
     });
-    return Object.freeze({ mode: publicationMode(grants, unavailable), files: Object.freeze([...files]) });
   };
 }
 
 export function loadPublicationPolicy(dataDir: string, botDir: string | undefined, workspace: string, workspaces: readonly string[]) {
-  return publicationPolicyLoader(dataDir, workspaces)(botDir, workspace);
+  const snapshot = publicationPolicyLoader(dataDir, workspaces)(botDir);
+  return Object.freeze({ mode: snapshot.forWorkspace(workspace), files: snapshot.files });
 }
 
 type Origin = { sender: string; room: string };

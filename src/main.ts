@@ -28,7 +28,7 @@ import { InstanceBusyError, lockInstance } from './instance-lock.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { botStatus } from './bot-status.js';
-import { loadPublicationPolicy, publicationForRequest, publicationPolicyLoader } from './publication-grant.js';
+import { publicationForRequest, publicationPolicyLoader } from './publication-grant.js';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
 import { requestPublish } from './publish.js';
 import { MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
@@ -91,13 +91,13 @@ function botDirectory(dataDir: string, id: string) {
 }
 
 function savedWorkspaces(config: Config, accounts: readonly Account[]) {
-  const resolved = new Map<string, string>();
+  const roots = new Set([config.workspace]);
   for (const account of accounts) {
     if (!account.workspace) continue;
-    try { resolved.set(account.userId, resolveWorkspace(account.workspace, config.workspace)); }
+    try { roots.add(resolveWorkspace(account.workspace, config.workspace)); }
     catch (error) { if (!(error instanceof PublicError)) throw error; }
   }
-  return resolved;
+  return [...roots];
 }
 
 async function main() {
@@ -109,21 +109,21 @@ async function main() {
   }
   let config: Config;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
-  const publicationPolicies = new Map<string, ReturnType<typeof loadPublicationPolicy>>();
+  let loadPolicy: ReturnType<typeof publicationPolicyLoader>;
+  const publicationPolicies = new Map<string, ReturnType<typeof loadPolicy>>();
   const protectedPublicationFiles = new Set<string>();
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
     const saved = existsSync(accountFile) ? new Accounts(accountFile).list() : [];
-    const resolved = savedWorkspaces(config, saved);
-    const roots = [...new Set([config.workspace, ...resolved.values()])];
+    const roots = savedWorkspaces(config, saved);
     for (const workspace of roots) if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
-    const loadPolicy = publicationPolicyLoader(config.dataDir, roots);
-    for (const file of loadPolicy(undefined, config.workspace).files) protectedPublicationFiles.add(file);
+    loadPolicy = publicationPolicyLoader(config.dataDir, roots);
+    for (const file of loadPolicy().files) protectedPublicationFiles.add(file);
     for (const account of saved) {
-      const policy = loadPolicy(botDirectory(config.dataDir, account.userId), resolved.get(account.userId) ?? config.workspace);
-      if (!account.workspace || resolved.has(account.userId)) publicationPolicies.set(account.userId, policy);
+      const policy = loadPolicy(botDirectory(config.dataDir, account.userId));
+      publicationPolicies.set(account.userId, policy);
       for (const file of policy.files) protectedPublicationFiles.add(file);
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -350,6 +350,10 @@ async function main() {
     const backend = createBackend(currentConfig, state);
     const dir = botDirectory(config.dataDir, account.userId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const policySnapshot = publicationPolicies.get(account.userId) ?? loadPolicy(dir, savedWorkspaces(config, accounts.list()));
+    publicationPolicies.set(account.userId, policySnapshot);
+    for (const file of policySnapshot.files) protectedPublicationFiles.add(file);
+    const publication = policySnapshot.forWorkspace(botConfig.workspace);
     const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
@@ -454,14 +458,10 @@ async function main() {
       notify: (id, target, message) => background!.notify(id, target, message, { group: id, progress: false }, 'Operation result'),
       report,
     };
-    const publication = publicationPolicies.get(account.userId) ?? loadPublicationPolicy(config.dataDir, dir,
-      botConfig.workspace, [config.workspace, ...savedWorkspaces(config, accounts.list()).values()]);
-    publicationPolicies.set(account.userId, publication);
-    for (const file of publication.files) protectedPublicationFiles.add(file);
     const publications = background && botConfig.sandbox !== 'read-only' ? new PublicationJobs(join(dir, 'publications.json'), {
       ...approvalOptions,
       execute: (input, signal, interact, authorize, target, humanRequest) => requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes,
-        signal, interact, authorize, publicationForRequest(publication.mode, access.owner, linkedAgent?.home ?? account.roomId, target, humanRequest)),
+        signal, interact, authorize, publicationForRequest(publication, access.owner, linkedAgent?.home ?? account.roomId, target, humanRequest)),
     }) : undefined;
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
@@ -632,7 +632,7 @@ async function main() {
       publish: (account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi') && botConfig.sandbox !== 'read-only'
         ? (input, signal, interact, authorize) => {
           return requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize,
-            publicationForRequest(publication.mode, access.owner));
+            publicationForRequest(publication, access.owner));
         } : undefined,
       github: github ? async (input, { room, event, key }, signal) => {
         const session = state.session(key)[account.kind as 'codex' | 'claude' | 'pi'];

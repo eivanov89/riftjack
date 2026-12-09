@@ -55,6 +55,8 @@ final answer repeats the last delivered text, the chat shows it once.
 
 An operator can install a standing grant and restart the connector to let an eligible owner request publish a matching branch after its host audit passes. A failed audit stops the request. Interactive review remains available outside nonexclusive grants. See the [publication grant configuration](configuration.md#audited-git-publication).
 
+Interactive publication and the report-only CLI now require the reviewed URL to remain the effective destination for both reads and pushes. If chained Git URL rewrites change that destination, configure the remote with a stable URL before preparing a report.
+
 ## GitHub polling and reminder counts
 
 - GitHub polling warnings survive restarts and temporary failures saving the

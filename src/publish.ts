@@ -1,8 +1,9 @@
 import { auditGrantedPublication, publicationEnvironment, publicationUrlError, selectPublicationGrant, validPublicationBranch, validPublicationRemote, type PublicationMode } from './publication-grant.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { realpathSync, statSync } from 'node:fs';
 import { realpath, mkdtemp, writeFile, rm } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, join } from 'node:path';
+import { isAbsolute, relative, sep, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { PublicError } from './errors.js';
 import { renderPublishReview, renderPublishBatchReview } from './publish-html.js';
@@ -69,12 +70,20 @@ export function publishInput(value: unknown): PublicationInput {
   return { ...common, branch: v.branch };
 }
 
-async function git(repo: string, args: string[], signal: AbortSignal, input?: string): Promise<string> {
+export type PublicationWorktree = Readonly<{ path: string; verify(): string }>;
+type Repository = string | PublicationWorktree;
+
+function checkedPath(repository: Repository) {
+  return typeof repository === 'string' ? repository : repository.verify();
+}
+
+async function git(repo: Repository, args: string[], signal: AbortSignal, input?: string): Promise<string> {
   signal.throwIfAborted();
+  const cwd = checkedPath(repo);
   try {
     // Never interpret a shell command or inherit Git routing from the calling process.
     const operation = exec('git', ['--no-pager', '-c', 'core.quotePath=true', ...args], {
-      cwd: repo, env: publicationEnvironment(), signal,
+      cwd, env: publicationEnvironment(), signal,
       timeout: 120_000, maxBuffer: LIMIT, encoding: 'utf8',
     });
     operation.child.stdin?.end(input);
@@ -108,24 +117,43 @@ export function pushFailure(url: string, cause: unknown, fallback: string): Publ
   return new PublicError(fallback, { cause });
 }
 
-export async function publicationDestination(repo: string, remote: string, signal: AbortSignal) {
+async function namedPushUrl(repo: Repository, remote: string, signal: AbortSignal) {
   const urls = (await git(repo, ['remote', 'get-url', '--push', '--all', remote], signal)).replace(/\n$/, '').split('\n');
   if (urls.length !== 1 || !urls[0]) throw new PublicError('Publication requires exactly one push URL.');
   const url = urls[0];
   const invalid = publicationUrlError(url);
   if (invalid) throw new PublicError(invalid);
-  // The transport commands receive this literal as fresh input. A further
-  // rewrite could send the reviewed read or push to a different endpoint.
-  const rewrites = await git(repo, ['config', '--null', '--get-regexp', '^url\\..*\\.(insteadof|pushinsteadof)$'], signal);
-  for (const entry of rewrites.split('\0')) {
-    if (entry && url.startsWith(entry.slice(entry.indexOf('\n') + 1))) {
-      throw new PublicError('Publication requires a stable URL. Check the Git URL rewrite rules for this remote.');
-    }
-  }
   return url;
 }
 
-async function remoteHead(repo: string, url: string, ref: string, signal: AbortSignal): Promise<string | null> {
+async function checkPublicationUrl(repo: Repository, url: string, signal: AbortSignal, standingGrant: boolean) {
+  // The transport commands receive this literal as fresh input. A further
+  // rewrite could send the reviewed read or push to a different endpoint.
+  const rewrites = await git(repo, ['config', '--null', '--get-regexp', '^url\\..*\\.(insteadof|pushinsteadof)$'], signal);
+  const matches = rewrites.split('\0').filter(Boolean).map(entry => {
+    const separator = entry.indexOf('\n');
+    return { key: entry.slice(0, separator), prefix: entry.slice(separator + 1) };
+  }).filter(rule => url.startsWith(rule.prefix));
+  if (!matches.length) return;
+  if (!standingGrant) {
+    // Git uses the longest pushInsteadOf prefix for a literal push. Require
+    // every equally long match to preserve that prefix, regardless of tie order.
+    const suffix = '.pushinsteadof';
+    const pushRules = matches.filter(rule => rule.key.endsWith(suffix));
+    const longest = pushRules.reduce((length, rule) => Math.max(length, rule.prefix.length), 0);
+    const stablePush = pushRules.every(rule => rule.prefix.length < longest || rule.key.slice('url.'.length, -suffix.length) === rule.prefix);
+    if (stablePush && await git(repo, ['ls-remote', '--get-url', '--', url], signal) === url + '\n') return;
+  }
+  throw new PublicError('Publication requires a stable URL. Check the Git URL rewrite rules for this remote.');
+}
+
+export async function publicationDestination(repo: Repository, remote: string, signal: AbortSignal, standingGrant = true) {
+  const url = await namedPushUrl(repo, remote, signal);
+  await checkPublicationUrl(repo, url, signal, standingGrant);
+  return url;
+}
+
+async function remoteHead(repo: Repository, url: string, ref: string, signal: AbortSignal): Promise<string | null> {
   const output = (await git(repo, ['ls-remote', '--refs', '--', url, ref], signal)).trim();
   if (!output) return null;
   const lines = output.split('\n');
@@ -136,7 +164,7 @@ async function remoteHead(repo: string, url: string, ref: string, signal: AbortS
 
 // Default to an advertised branch on the publication destination. An explicitly
 // selected upstream is verified separately; local tracking refs are never trusted.
-async function defaultBranch(repo: string, url: string, signal: AbortSignal) {
+async function defaultBranch(repo: Repository, url: string, signal: AbortSignal) {
   const output = (await git(repo, ['ls-remote', '--symref', '--', url, 'HEAD'], signal)).trim();
   if (!output) return null;
   const lines = output.split('\n');
@@ -150,7 +178,7 @@ async function defaultBranch(repo: string, url: string, signal: AbortSignal) {
 }
 
 // Read the push destination itself: local tracking refs may be stale or forged.
-async function publishedBranches(repo: string, url: string, refs: readonly string[], signal: AbortSignal) {
+async function publishedBranches(repo: Repository, url: string, refs: readonly string[], signal: AbortSignal) {
   if (!refs.length) return [];
   const output = (await git(repo, ['ls-remote', '--heads', '--', url, ...refs], signal)).trim();
   if (!output) return [];
@@ -162,21 +190,49 @@ async function publishedBranches(repo: string, url: string, refs: readonly strin
   });
 }
 
-async function publicationContext(input: PublicationInput, workspace: string, signal: AbortSignal, mode?: PublicationMode) {
-  const root = await realpath(workspace), repository = await realpath(resolve(root, input.repository));
+export async function publicationRepository(workspace: string, submitted: string, signal: AbortSignal): Promise<PublicationWorktree> {
+  const root = await realpath(workspace);
+  // Preserve the submitted components for the filesystem, including links before "..".
+  const repository = await realpath(isAbsolute(submitted) ? submitted : root + sep + submitted);
   const rel = relative(root, repository);
-  if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new PublicError('Repository must be inside this bot’s workspace.');
-  if ((await realpath((await git(repository, ['rev-parse', '--show-toplevel'], signal)).trim())) !== repository) throw new PublicError('Choose the repository root directory.');
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw new PublicError('Repository must be inside this bot’s workspace.');
+  const identity = statSync(repository, { bigint: true });
+  const worktree = Object.freeze({ path: repository, verify() {
+    try {
+      const current = statSync(repository, { bigint: true });
+      if (current.dev === identity.dev && current.ino === identity.ino && realpathSync.native(repository) === repository) return repository;
+    } catch (cause) {
+      throw new PublicError('The publication worktree changed. Prepare a new review.', { cause });
+    }
+    throw new PublicError('The publication worktree changed. Prepare a new review.');
+  } });
+  const top = (await git(worktree, ['rev-parse', '--show-toplevel'], signal)).replace(/\n$/, '');
+  if (await realpath(top) !== worktree.verify()) throw new PublicError('Choose the repository root directory.');
+  return worktree;
+}
+
+export async function checkPublicationClone(repository: Repository, signal: AbortSignal, standingGrant: boolean) {
   if ((await git(repository, ['rev-parse', '--is-shallow-repository'], signal)).trim() !== 'false') throw new PublicError('A complete repository history is required; shallow repositories cannot be reviewed.');
-  const url = await publicationDestination(repository, input.remote, signal);
+  if (standingGrant && await git(repository, ['config', '--null', '--name-only', '--get-regexp',
+    '^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$'], signal)) {
+    throw new PublicError('Standing publication grants require a full clone without partial-clone or promisor settings.');
+  }
+}
+
+async function publicationContext(input: PublicationInput, workspace: string, signal: AbortSignal, mode?: PublicationMode) {
+  const repository = await publicationRepository(workspace, input.repository, signal);
+  const url = await namedPushUrl(repository, input.remote, signal);
   const destinations = 'branch' in input ? [input.branch] : input.branches.map(branch => branch.branch);
   const upstream = input.review_base && { remote: input.review_base.remote, ref: 'refs/heads/' + input.review_base.branch,
-    url: await publicationDestination(repository, input.review_base.remote, signal) };
+    url: await namedPushUrl(repository, input.review_base.remote, signal) };
   if (upstream) await git(repository, ['check-ref-format', upstream.ref], signal);
-  if (mode?.exclusive) {
-    // All endpoints are resolved locally. Reject an ineligible package before reading any remote.
-    selectPublicationGrant(mode, destinations.map(branch => ({ repository, url, remote: input.remote, branch, upstreamReference: upstream ?? null })));
-  }
+  // Resolve the package locally before any transport or object read. A partial
+  // clone can otherwise ask its promisor for objects while Git renders the review.
+  const grant = mode && selectPublicationGrant(mode, destinations.map(branch =>
+    ({ repository: repository.path, url, remote: input.remote, branch, upstreamReference: upstream ?? null })));
+  await checkPublicationUrl(repository, url, signal, !!grant);
+  if (upstream && upstream.url !== url) await checkPublicationUrl(repository, upstream.url, signal, !!grant);
+  await checkPublicationClone(repository, signal, !!grant);
   const advertisedDefault = upstream ? null : await defaultBranch(repository, url, signal);
   const refs = [...new Set([...destinations.map(branch => 'refs/heads/' + branch),
     ...(advertisedDefault ? [advertisedDefault.ref] : [])])];
@@ -260,7 +316,7 @@ async function prepareBranch(input: PublishInput, context: PublicationContext, h
   }
   const history = await readHistory(commits), removedHistory = await readHistory(removed);
   const workingTreeDirty = !!(await git(repository, ['status', '--porcelain', '--untracked-files=normal'], signal)).trim();
-  const data = { ...input, repository, url, base, reviewBase, baseReference, upstreamReference, head, createdAt: new Date().toISOString(), commits: Object.freeze(commits), patch,
+  const data = { ...input, repository: repository.path, url, base, reviewBase, baseReference, upstreamReference, head, createdAt: new Date().toISOString(), commits: Object.freeze(commits), patch,
     history, historyReplacement, removedHistory, publishedReferences, publishedHistory, workingTreeDirty };
   const html = renderPublishReview(data);
   return Object.freeze({ ...data, html, sha256: createHash('sha256').update(html).digest('hex') });
@@ -268,10 +324,14 @@ async function prepareBranch(input: PublishInput, context: PublicationContext, h
 
 export function preparePublish(input: PublishInput, workspace: string, signal: AbortSignal): Promise<PublishReview>;
 export function preparePublish(input: PublishBatchInput, workspace: string, signal: AbortSignal): Promise<PublishBatchReview>;
-export function preparePublish(input: PublicationInput, workspace: string, signal: AbortSignal, mode?: PublicationMode): Promise<PublishReview | PublishBatchReview>;
-export async function preparePublish(input: PublicationInput, workspace: string, signal: AbortSignal, mode?: PublicationMode): Promise<PublishReview | PublishBatchReview> {
+export function preparePublish(input: PublicationInput, workspace: string, signal: AbortSignal): Promise<PublishReview | PublishBatchReview>;
+export async function preparePublish(input: PublicationInput, workspace: string, signal: AbortSignal): Promise<PublishReview | PublishBatchReview> {
   input = publishInput(input);
-  const context = await publicationContext(input, workspace, signal, mode);
+  const context = await publicationContext(input, workspace, signal);
+  return prepareWithContext(input, context, signal);
+}
+
+async function prepareWithContext(input: PublicationInput, context: PublicationContext, signal: AbortSignal) {
   if ('branch' in input) {
     const head = (await git(context.repository, ['rev-parse', '--verify', 'HEAD^{commit}'], signal)).trim();
     return prepareBranch(input, context, head, signal);
@@ -287,29 +347,32 @@ export async function preparePublish(input: PublicationInput, workspace: string,
     if (size > LIMIT) throw new PublicError('Complete batch review exceeds 8 MiB of text. No truncated review will be approved.');
     branches.push(branch);
   }
-  const data = { repository: context.repository, remote: input.remote, url: context.url, createdAt: new Date().toISOString(), branches: Object.freeze(branches) };
+  const data = { repository: context.repository.path, remote: input.remote, url: context.url, createdAt: new Date().toISOString(), branches: Object.freeze(branches) };
   const html = renderPublishBatchReview(data);
   if (Buffer.byteLength(html) > LIMIT) throw new PublicError('Complete batch review exceeds 8 MiB of text. No truncated review will be approved.');
   return Object.freeze({ ...data, html, sha256: createHash('sha256').update(html).digest('hex') });
 }
 
-async function verifyUpstream(review: PublishReview, signal: AbortSignal): Promise<void> {
-  const ref = review.upstreamReference;
-  if (ref && (await publicationDestination(review.repository, ref.remote, signal) !== ref.url ||
-      await remoteHead(review.repository, ref.url, ref.ref, signal) !== ref.head)) {
+async function verifyUpstream(ref: PublishReview['upstreamReference'], signal: AbortSignal, repository: Repository, standingGrant: boolean): Promise<void> {
+  if (ref && (await publicationDestination(repository, ref.remote, signal, standingGrant) !== ref.url ||
+      await remoteHead(repository, ref.url, ref.ref, signal) !== ref.head)) {
     throw new PublicError('The published review base changed after review. Prepare a new report and request confirmation again. No push was made.');
   }
 }
 
-export async function pushReviewedBatch(review: PublishBatchReview, signal: AbortSignal, authorize: () => Promise<void> = async () => {}): Promise<void> {
-  if (await publicationDestination(review.repository, review.remote, signal) !== review.url) {
+export async function pushReviewedBatch(review: PublishBatchReview, signal: AbortSignal, authorize: () => Promise<void> = async () => {}, worktree?: PublicationWorktree): Promise<void> {
+  const repository = worktree ?? review.repository;
+  if (worktree && worktree.path !== review.repository) throw new PublicError('The publication worktree does not match the reviewed repository.');
+  if (await publicationDestination(repository, review.remote, signal, !!worktree) !== review.url) {
     throw new PublicError('The destination changed after review. Prepare a new report and request confirmation again.');
   }
   const refs = [...new Set(review.branches.flatMap(branch =>
     ['refs/heads/' + branch.branch, ...branch.publishedReferences.map(ref => ref.ref)]))];
-  const current = new Map((await publishedBranches(review.repository, review.url, refs, signal)).map(ref => [ref.ref, ref.head]));
+  const current = new Map((await publishedBranches(repository, review.url, refs, signal)).map(ref => [ref.ref, ref.head]));
+  for (const ref of new Set(review.branches.map(branch => branch.upstreamReference))) {
+    await verifyUpstream(ref, signal, repository, !!worktree);
+  }
   for (const branch of review.branches) {
-    await verifyUpstream(branch, signal);
     if ((current.get('refs/heads/' + branch.branch) ?? null) !== branch.base ||
         (branch.baseReference && current.get(branch.baseReference.ref) !== branch.baseReference.head) ||
         branch.publishedReferences.some(ref => current.get(ref.ref) !== ref.head)) {
@@ -318,8 +381,9 @@ export async function pushReviewedBatch(review: PublishBatchReview, signal: Abor
   }
   await authorize();
   signal.throwIfAborted();
+  const cwd = checkedPath(repository);
   try {
-    await git(review.repository, ['-c', 'push.followTags=false', 'push', '--atomic', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
+    await git(cwd, ['-c', 'push.followTags=false', 'push', '--atomic', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
       ...review.branches.map(b => '--force-with-lease=refs/heads/' + b.branch + ':' + (b.base ?? '')),
       '--', review.url, ...review.branches.map(b => b.head + '^{commit}:refs/heads/' + b.branch)], signal);
   } catch (cause) {
@@ -327,22 +391,25 @@ export async function pushReviewedBatch(review: PublishBatchReview, signal: Abor
   }
 }
 
-export async function pushReviewed(review: PublishReview, signal: AbortSignal, authorize: () => Promise<void> = async () => {}): Promise<void> {
-  await verifyUpstream(review, signal);
-  if ((await git(review.repository, ['rev-parse', '--verify', 'HEAD^{commit}'], signal)).trim() !== review.head ||
-      await publicationDestination(review.repository, review.remote, signal) !== review.url ||
-      await remoteHead(review.repository, review.url, 'refs/heads/' + review.branch, signal) !== review.base ||
-      (review.baseReference && await remoteHead(review.repository, review.url, review.baseReference.ref, signal) !== review.baseReference.head)) {
+export async function pushReviewed(review: PublishReview, signal: AbortSignal, authorize: () => Promise<void> = async () => {}, worktree?: PublicationWorktree): Promise<void> {
+  const repository = worktree ?? review.repository;
+  if (worktree && worktree.path !== review.repository) throw new PublicError('The publication worktree does not match the reviewed repository.');
+  await verifyUpstream(review.upstreamReference, signal, repository, !!worktree);
+  if ((await git(repository, ['rev-parse', '--verify', 'HEAD^{commit}'], signal)).trim() !== review.head ||
+      await publicationDestination(repository, review.remote, signal, !!worktree) !== review.url ||
+      await remoteHead(repository, review.url, 'refs/heads/' + review.branch, signal) !== review.base ||
+      (review.baseReference && await remoteHead(repository, review.url, review.baseReference.ref, signal) !== review.baseReference.head)) {
     throw new PublicError('HEAD or the destination changed after review. Prepare a new report and request confirmation again.');
   }
-  const currentPublished = new Map((await publishedBranches(review.repository, review.url, review.publishedReferences.map(ref => ref.ref), signal)).map(ref => [ref.ref, ref.head]));
+  const currentPublished = new Map((await publishedBranches(repository, review.url, review.publishedReferences.map(ref => ref.ref), signal)).map(ref => [ref.ref, ref.head]));
   if (review.publishedReferences.some(ref => currentPublished.get(ref.ref) !== ref.head)) {
     throw new PublicError('Published reference changed after review. Prepare a new report and request confirmation again.');
   }
   await authorize();
   signal.throwIfAborted();
+  const cwd = checkedPath(repository);
   try {
-    await git(review.repository, ['-c', 'push.followTags=false', 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
+    await git(cwd, ['-c', 'push.followTags=false', 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
       '--force-with-lease=refs/heads/' + review.branch + ':' + (review.base ?? ''), '--', review.url, review.head + '^{commit}:refs/heads/' + review.branch], signal);
   } catch (cause) {
     throw pushFailure(review.url, cause, 'Publication was not confirmed. It may have reached the remote; check the destination before retrying. Nothing was retried automatically.');
@@ -350,13 +417,19 @@ export async function pushReviewed(review: PublishReview, signal: AbortSignal, a
 }
 
 export async function requestPublish(input: unknown, workspace: string, reportRoot: string, maxBytes: number, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, mode: PublicationMode): Promise<string> {
-  const review = await preparePublish(publishInput(input), workspace, signal, mode);
+  const parsed = publishInput(input);
+  const context = await publicationContext(parsed, workspace, signal, mode);
+  const review = await prepareWithContext(parsed, context, signal);
   const branches = 'branches' in review ? review.branches : [review];
   const grant = selectPublicationGrant(mode, branches);
   if (grant) {
-    for (const branch of branches) await auditGrantedPublication(grant, branch, signal);
-    if ('branches' in review) await pushReviewedBatch(review, signal, authorize);
-    else await pushReviewed(review, signal, authorize);
+    for (const branch of branches) {
+      context.repository.verify();
+      await auditGrantedPublication(grant, branch, signal);
+    }
+    await checkPublicationClone(context.repository, signal, true);
+    if ('branches' in review) await pushReviewedBatch(review, signal, authorize, context.repository);
+    else await pushReviewed(review, signal, authorize, context.repository);
     return branches.map(branch => `Published ${branch.head} to ${branch.remote}/${branch.branch} under the configured standing grant.`).join('\n');
   }
   if ('branches' in review) return requestBatchPublication(review, reportRoot, maxBytes, signal, interact, authorize);

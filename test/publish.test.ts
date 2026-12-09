@@ -561,6 +561,27 @@ test('publication destination verifies read and push URL identity using only loc
   assert.equal(existsSync(other), false);
 });
 
+test('an identity URL rewrite preserves ordinary publication and the standing grant stays strict', async t => {
+  const f = setup(t), auditor = join(f.root, 'audit');
+  for (const kind of ['insteadOf', 'pushInsteadOf']) {
+    f.git('config', 'url.' + join(f.root, 'unused') + '.' + kind, f.root);
+    f.git('config', 'url.' + f.remote + '.' + kind, f.remote);
+  }
+  assert.equal(f.git('ls-remote', '--get-url', '--', f.remote), f.remote);
+  assert.equal(f.git('remote', 'get-url', '--push', 'origin'), f.remote);
+  const review = await f.prepare();
+  assert.equal(review.url, f.remote);
+  assert.equal(review.head, f.head);
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branch: 'main', auditor };
+  const submit = (mode: ReturnType<typeof publicationMode>) => requestPublish(f.input, f.root, f.root, 1024 ** 2, signal(),
+    async () => ({ publish: true }), async () => { throw Error('Reached final authorization'); }, mode);
+  for (const mode of [interactivePublication, publicationMode([{ ...grant, branch: 'other' }])]) {
+    await assert.rejects(submit(mode), /Reached final authorization/);
+  }
+  await assert.rejects(submit(publicationMode([grant])), /stable URL/);
+  assert.equal(f.remoteHead(), f.base);
+});
+
 test('single and batch revalidation check the reviewed endpoint before final authorization', async t => {
   const f = setup(t), absent = join(f.root, 'absent.git');
   const single = await f.prepare();
@@ -574,21 +595,144 @@ test('single and batch revalidation check the reviewed endpoint before final aut
   assert.equal(existsSync(absent), false);
 });
 
-function recordGitCommand(t: { after(fn: () => void): void }, root: string, command: 'fetch' | 'push') {
-  const bin = join(root, 'bin'), trace = join(bin, 'trace');
-  const gitBin = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+function installGitRecorder(t: { after(fn: () => void): void }, root: string, lines: string[]) {
+  const bin = join(root, 'bin'), gitBin = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
   mkdirSync(bin);
   writeFileSync(join(bin, 'git-path'), gitBin + '\n');
-  // Pushes are recorded and short-circuited. Reads use the disposable repository.
-  const recorder = ['#!/bin/sh', 'for arg do', '  if [ "$arg" = ' + command + ' ]; then',
-    '    echo "$*" >> "${0%/*}/trace"', command === 'push' ? '    exit 0' : '    break', '  fi', 'done',
-    'IFS= read -r git_bin < "${0%/*}/git-path"', 'exec "$git_bin" "$@"'];
+  const recorder = ['#!/bin/sh', ...lines, 'IFS= read -r git_bin < "${0%/*}/git-path"', 'exec "$git_bin" "$@"'];
   writeFileSync(join(bin, 'git'), recorder.join('\n') + '\n', { mode: 0o700 });
   const oldPath = process.env.PATH;
   process.env.PATH = bin + ':' + oldPath;
   t.after(() => { process.env.PATH = oldPath; });
-  return () => readFileSync(trace, 'utf8').trim().split('\n');
+  return bin;
 }
+
+function recordGitCommand(t: { after(fn: () => void): void }, root: string, command: 'fetch' | 'push') {
+  // Pushes are recorded and short-circuited. Reads use the disposable repository.
+  const bin = installGitRecorder(t, root, ['for arg do', '  if [ "$arg" = ' + command + ' ]; then',
+    '    echo "$*" >> "${0%/*}/trace"', command === 'push' ? '    exit 0' : '    break', '  fi', 'done']);
+  return () => readFileSync(join(bin, 'trace'), 'utf8').trim().split('\n');
+}
+
+test('a batch rechecks its shared upstream once before authorization', async t => {
+  const f = setup(t);
+  const review = await preparePublish({ repository: f.repo, remote: 'origin', review_base: { remote: 'origin', branch: 'main' },
+    branches: [{ branch: 'review/a', head: f.head }, { branch: 'review/b', head: f.head }] }, f.root, signal());
+  const bin = installGitRecorder(t, f.root, ['for arg do', '  case "$arg" in',
+    '    --refs) echo upstream >> "${0%/*}/trace" ;;', '    push) exit 72 ;;', '  esac', 'done']);
+  await assert.rejects(pushReviewedBatch(review, signal(), async () => { throw Error('Stop before push'); }), /Stop before push/);
+  assert.deepEqual(readFileSync(join(bin, 'trace'), 'utf8').trimEnd().split('\n'), ['upstream']);
+});
+
+test('standing grants require an ordinary complete repository before reading objects or remotes', async t => {
+  const f = setup(t), included = join(f.root, 'included-config'), auditor = join(f.root, 'audit');
+  f.git('config', 'include.path', included);
+  writeFileSync(auditor, '#!/bin/sh\ntouch audited\n', { mode: 0o700 });
+  const bin = installGitRecorder(t, f.root, [
+    'for arg do', '  case "$arg" in',
+    '    *partialclone*) if test -f "${0%/*}/config-error"; then exit 2; fi ;;',
+    '    ls-remote|fetch|cat-file|merge-base|rev-list|diff|show|status|push) echo "$arg" >> "${0%/*}/trace"; exit 72 ;;',
+    '  esac', 'done',
+  ]);
+  const branches = [{ branch: 'review/a', head: f.head }, { branch: 'review/b', head: f.base }];
+  const inputs = [{ ...f.input, branch: branches[0].branch }, { repository: f.repo, remote: 'origin', branches }];
+  const settings = [['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'], ['remote.origin.partialCloneFilter', 'blob:none']];
+  for (const [key, value] of settings) {
+    f.git('config', '--file', included, key, value);
+    for (const exclusive of [false, true]) {
+      const mode = publicationMode([{ workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'review/', exclusive, allowBatch: true, auditor }]);
+      for (const input of inputs) {
+        await assert.rejects(requestPublish(input, f.repo, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'),
+          async () => {}, mode), /partial.clone/i);
+      }
+    }
+    f.git('config', '--file', included, '--unset-all', key);
+  }
+  writeFileSync(join(bin, 'config-error'), '');
+  const mode = publicationMode([{ workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'review/', auditor }]);
+  await assert.rejects(requestPublish(inputs[0], f.repo, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'),
+    async () => {}, mode), /operation: config/);
+  assert.equal(existsSync(join(bin, 'trace')), false);
+  assert.equal(existsSync(join(f.repo, 'audited')), false);
+  assert.equal(f.git('--git-dir=' + f.remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/review/'), '');
+});
+
+test('standing grants recheck clone eligibility after the auditor and before further transport', async t => {
+  const f = setup(t), auditor = join(f.root, 'audit'), changed = join(f.root, 'changed-config');
+  f.git('config', 'include.path', changed);
+  const bin = installGitRecorder(t, f.root, [
+    'if test -f "${0%/*}/audited"; then', '  for arg do', '    case "$arg" in',
+    '      --is-shallow-repository) if test -f "${0%/*}/now-shallow"; then echo true; exit 0; fi ;;',
+    '      ls-remote|fetch|cat-file|merge-base|rev-list|diff|show|status|push) echo "$arg" >> "${0%/*}/trace"; exit 72 ;;',
+    '    esac', '  done', 'fi',
+  ]);
+  const mode = publicationMode([{ workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'review/', exclusive: true, allowBatch: true, auditor }]);
+  const inputs = [{ ...f.input, branch: 'review/a' }, { repository: f.repo, remote: 'origin',
+    branches: [{ branch: 'review/a', head: f.head }, { branch: 'review/b', head: f.base }] }];
+  for (const input of inputs) for (const change of ['promisor', 'shallow']) {
+    writeFileSync(changed, '');
+    const mark = change === 'shallow' ? 'touch "${0%/*}/bin/now-shallow"' : "printf '[remote \"origin\"]\\n  promisor = true\\n' > \"${0%/*}/changed-config\"";
+    writeFileSync(auditor, '#!/bin/sh\ntouch "${0%/*}/bin/audited"\n' + mark + '\n', { mode: 0o700 });
+    await assert.rejects(requestPublish(input, f.repo, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'),
+      async () => {}, mode), change === 'shallow' ? /shallow/ : /partial.clone/i);
+    assert.ok(existsSync(join(bin, 'audited')));
+    assert.equal(existsSync(join(bin, 'trace')), false);
+    rmSync(join(bin, 'audited'));
+    rmSync(join(bin, 'now-shallow'), { force: true });
+  }
+  assert.equal(f.git('--git-dir=' + f.remote, 'for-each-ref', '--format=%(refname)', 'refs/heads/review/'), '');
+});
+
+for (const stage of ['audit', 'authorization']) for (const shape of ['single', 'batch']) {
+  test('a worktree moved during ' + stage + ' invalidates granted ' + shape + ' publication', async t => {
+    const f = setup(t), auditor = join(f.root, 'audit'), audited = join(f.root, 'audit-branches');
+    const branches = [{ branch: 'review/a', head: f.head }, { branch: 'review/b', head: f.base }];
+    const move = 'if ! test -d "${0%/*}/moved"; then mv "${0%/*}/repo" "${0%/*}/moved" && mkdir "${0%/*}/repo"; fi';
+    writeFileSync(auditor, '#!/bin/sh\nprintf "%s\\n" "$1" >> "${0%/*}/audit-branches"\n' + (stage === 'audit' ? move : '') + '\n',
+      { mode: 0o700 });
+    const bin = installGitRecorder(t, f.root, [
+      'if test -d "${0%/*}/../moved"; then echo "$*" >> "${0%/*}/trace"; exit 72; fi',
+      'for arg do if test "$arg" = push; then exit 72; fi; done',
+    ]);
+    const mode = publicationMode([{ workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'review/', exclusive: true, allowBatch: true, auditor }]);
+    const input = { repository: f.repo, remote: 'origin', ...(shape === 'single' ? { branch: branches[0].branch } : { branches }) };
+    let authorizations = 0;
+    await assert.rejects(requestPublish(input, f.root, f.root, 1024 ** 2, signal(), async () => assert.fail('Manual review'), async () => {
+      authorizations++;
+      if (stage === 'authorization') { renameSync(f.repo, join(f.root, 'moved')); mkdirSync(f.repo); }
+    }, mode), /worktree.*changed/i);
+    assert.deepEqual(readFileSync(audited, 'utf8').trimEnd().split('\n'),
+      stage === 'audit' || shape === 'single' ? [branches[0].branch] : branches.map(entry => entry.branch));
+    assert.equal(authorizations, stage === 'authorization' ? 1 : 0);
+    assert.equal(existsSync(join(bin, 'trace')), false);
+  });
+}
+
+test('a submitted repository path must resolve through every directory component', async t => {
+  const f = setup(t);
+  const unresolved = 'repo/missing/..';
+  for (const repository of [unresolved, f.root + '/' + unresolved]) {
+    await assert.rejects(preparePublish({ ...f.input, repository }, f.root, signal()), { code: 'ENOENT' });
+  }
+});
+
+test('a repository name may end in a space', async t => {
+  const f = setup(t), repository = f.repo + ' ';
+  renameSync(f.repo, repository);
+  const review = await preparePublish({ ...f.input, repository }, f.root, signal());
+  assert.equal(review.repository, repository);
+});
+
+test('partial-clone settings preserve ordinary reviews and exclusive destination refusals', async t => {
+  const f = setup(t);
+  f.git('config', 'remote.origin.promisor', 'true');
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branchPrefix: 'review/', auditor: join(f.root, 'audit') };
+  assert.equal((await f.prepare()).head, f.head);
+  const submit = (exclusive: boolean) => requestPublish(f.input, f.root, f.root, 1024 ** 2, signal(),
+    async () => ({ publish: false }), async () => {}, publicationMode([{ ...grant, exclusive }]));
+  assert.match(await submit(false), /declined/);
+  await assert.rejects(submit(true), /outside this bot’s standing grant/);
+});
 
 test('single and batch pushes use a typed immutable source in each refspec', async t => {
   const f = setup(t), single = await f.prepare();
@@ -656,7 +800,14 @@ test('a default grant admits a whole atomic package and keeps mixed or rewriting
   assert.equal(f.git('ls-remote', 'origin', 'refs/heads/a', 'refs/heads/b'), '');
   writeFileSync(auditor, '#!/bin/sh\nexit 0\n');
   assert.match(await submit([a, b]), /standing grant/);
-  assert.match(await submit([{ ...a, head: f.base }, { ...b, branch: 'c' }]), /declined/);
+  const replacement = [{ ...a, head: f.base }, { ...b, branch: 'c' }];
+  assert.match(await submit(replacement), /declined/);
+  f.git('config', 'remote.origin.promisor', 'true');
+  await assert.rejects(submit(replacement), /full clone/);
+  f.git('config', '--unset', 'remote.origin.promisor');
+  f.git('config', 'url.' + f.remote + '.insteadOf', f.remote);
+  await assert.rejects(submit(replacement), /stable URL/);
+  assert.equal(f.git('ls-remote', 'origin', 'refs/heads/a').split('\t')[0], f.head);
   assert.equal(f.git('ls-remote', 'origin', 'refs/heads/c'), '');
 });
 
