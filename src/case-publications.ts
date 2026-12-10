@@ -113,7 +113,7 @@ export class CasePublications {
     }
     this.save({event, coordinator:s, case:input.case, dispatch:input.dispatch, source:input.source,
       ignored:this.handoffs.publicationBaseline(), closed:false, bindings, attempts:[]});
-    return 'Case task authorized for ' + input.case + ' at ' + input.source + '.';
+    return 'Authorized case task: ' + JSON.stringify({case:input.case, dispatch:input.dispatch, source:input.source, tips:input.tips}) + '.';
   }
   async publish(s:TaskScope, delivery:string, input:unknown, signal:AbortSignal, execute:Publish) {
     const t = this.task;

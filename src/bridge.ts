@@ -880,8 +880,10 @@ export class Bridge {
             const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
             if (!target) throw new PublicError('The agent session is not ready for publication.');
             turnLifetime.signal.throwIfAborted(); controller.signal.throwIfAborted();
-            if (o.caseTask && current.caseReceipt && selected.context.room === room)
+            if (o.caseTask && current.caseReceipt) {
+              if (selected.context.room !== room) throw new PublicError('Case publication must use the authorized home conversation.');
               return o.caseTask.publish(target,current.caseReceipt,input,signal);
+            }
             return o.publications.start(input, target, signal, origin);
           }
           if (selected.conversation) throw new PublicError('Selected-conversation publication requires connector-owned operations.');
