@@ -8,6 +8,7 @@ import { executorObservation, executorTerminal, validExecutorArgv, validId, type
 import { PublicError } from './errors.js';
 
 type Origin = BackgroundTarget & { event: string };
+type Retired = { id: string; requestId: string; origin: Pick<Origin, 'room' | 'sender' | 'key' | 'session' | 'thread'>; generation: string; outcome: string };
 type Run = { cwd: string; timeoutSeconds: number; argv?: string[]; sudo?: true; sudoAction?: string };
 type Op = ExecutorOperation & { txn: string; ciphertext?: unknown; request?: string; sentAt?: number; uncertain?: boolean; answered?: boolean };
 type Notice = { id: string; text: string };
@@ -22,10 +23,26 @@ export type ExecutorClientTransport = {
   send(room: string, txn: string, ciphertext: unknown): Promise<string>;
   notify(id: string, target: BackgroundTarget, text: string): void;
 };
+const clientJobLimit = 1000;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-const sameScope = (a: Origin, b: Origin) => a.sender === b.sender && a.room === b.room && a.thread === b.thread;
+const sameScope = (a: BackgroundTarget, b: BackgroundTarget) => a.sender === b.sender && a.room === b.room && a.thread === b.thread;
 const control = (op: Op) => op.action !== 'run';
 const operation = (jobId: string, action: Op['action']): Op => ({ jobId, action, token: randomUUID(), txn: randomUUID() });
+function readRetired(file: string): Retired[] {
+  let records: unknown;
+  try { records = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const text = (value: unknown) => typeof value === 'string' && value.length > 0;
+  if (!Array.isArray(records) || !records.every(r => record(r) && validId(r.id) && validId(r.requestId) &&
+      record(r.origin) && [r.origin.room, r.origin.sender, r.origin.key, r.origin.session, r.outcome, r.generation].every(text) &&
+      (r.origin.thread === undefined || text(r.origin.thread)))) {
+    throw Error('Invalid retired executor receipts. Restore the ledger before startup.');
+  }
+  return records;
+}
 function runInput(v: Record<string, unknown>): Run {
   if (Object.keys(v).some(k => !['action', 'request_id', 'executor', 'cwd', 'timeout_seconds', 'sudo', 'sudo_action', 'argv'].includes(k)) ||
     !validId(v.request_id) || (v.executor !== undefined && !validId(v.executor))) throw new PublicError('Invalid executor run fields or request_id.');
@@ -40,15 +57,18 @@ function runInput(v: Record<string, unknown>): Run {
   if (!validExecutorArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new PublicError('Supply argv starting with an absolute executable and optional boolean sudo.');
   return { cwd, timeoutSeconds, argv: [...v.argv], ...(v.sudo === true && { sudo: true }) };
 }
-function view(job: Job) {
+function view(job: Job, retained: number) {
   const result = job.observation, run = job.ops[0];
-  return JSON.stringify({ job_id: job.id, executor: job.route.alias, state: result?.state ?? (run.request ? 'sent' : run.uncertain ? 'send_uncertain' : 'pending_submission'),
+  return JSON.stringify({ request_id: job.requestId, timeout_seconds: job.run.timeoutSeconds, job_id: job.id, executor: job.route.alias,
+    capacity_warning: retained >= clientJobLimit * 0.8 ? `Client journal: ${retained}/${clientJobLimit} jobs.` : undefined,
+    state: result?.state ?? (run.request ? 'sent' : run.uncertain ? 'send_uncertain' : 'pending_submission'),
     code: result?.code, signal: result?.signal, tail: result?.tail, detail: result?.detail, control_error: job.controlError,
     refresh_pending: job.ops.some(op => (op.action === 'status' || op.action === 'log') && !op.answered), cancel_requested: !!job.cancelRequested });
 }
 
 export class ExecutorJobs {
   private jobs: Job[];
+  private readonly retired: Retired[];
   private pumping = false;
   private cursor = 0;
   private storageError?: PublicError;
@@ -57,6 +77,9 @@ export class ExecutorJobs {
     const data = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, jobs: [] };
     if (data.version !== 1 || !Array.isArray(data.jobs) || data.jobs.some((j: Job) => j.bot !== bot || j.backend !== backend ||
       !validId(j.id) || !j.origin?.session || !j.route?.room || !j.ops?.length || j.ops[0].action !== 'run')) throw Error('Invalid executor client journal. Restore it before startup.');
+    this.retired = readRetired(file + '.retired');
+    const activeIds = new Set(data.jobs.map((job: Job) => job.id));
+    if (this.retired.some(receipt => activeIds.has(receipt.id))) throw Error('Finish executor journal rotation before startup.');
     this.jobs = data.jobs;
     for (const job of this.jobs as (Job & { notice?: Notice })[]) {
       if (job.notice) { job.notices = [job.notice]; delete job.notice; }
@@ -90,6 +113,9 @@ export class ExecutorJobs {
     if (input.action === 'run') {
       const run = runInput(input);
       const existing = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
+      if (!existing && this.retired.some(j => j.requestId === input.request_id && sameScope(j.origin, origin))) {
+        throw new PublicError('This request_id is archived. Only the originating native session can inspect its disposition using the saved job_id.');
+      }
       const alias = input.executor ?? existing?.route.alias ?? this.policy!.default;
       const route = typeof alias === 'string' && this.policy!.routes.get(alias);
       if (!route) throw new PublicError('Choose an executor alias from ' + [...this.policy!.routes.keys()].join(', ') + '.');
@@ -97,23 +123,27 @@ export class ExecutorJobs {
         if (existing.route.alias !== alias || !this.granted(origin.sender, existing.route) || JSON.stringify(existing.run) !== JSON.stringify(run)) {
           throw new PublicError('This request_id is bound to a different executor or command.');
         }
-        return view(existing);
+        return view(existing, this.jobs.length);
       }
       const id = randomUUID();
-      if (this.jobs.length >= 1000) throw new PublicError('The executor client journal is full.');
+      if (this.jobs.length >= clientJobLimit) throw new PublicError('The executor client journal is full.');
       if (requestBody(route, id, 'run', run).length > 16000) throw new PublicError('Executor request exceeds 16000 characters.');
       const job: Job = { id, bot: this.bot, backend: this.backend, origin: { ...origin }, route, requestId: input.request_id as string, run, ops: [operation(id, 'run')] };
-      this.jobs.push(job); this.save(); return view(job);
+      this.jobs.push(job); this.save(); return view(job, this.jobs.length);
     }
     const action = input.action;
     if ((action !== 'status' && action !== 'log' && action !== 'cancel') || !validId(input.job_id) ||
       Object.keys(input).some(k => k !== 'job_id' && k !== 'action')) throw new PublicError('Use status, log or cancel with the returned job_id.');
     const job = this.jobs.find(j => j.id === input.job_id && sameScope(j.origin, origin));
+    if (!job && (action === 'status' || action === 'log')) {
+      const old = this.retired.find(j => j.id === input.job_id && sameScope(j.origin, origin));
+      if (old && old.origin.session === origin.session && old.origin.key === origin.key) return JSON.stringify({ job_id: old.id, request_id: old.requestId, state: 'archived', outcome: old.outcome, generation: old.generation });
+    }
     if (!job || !this.granted(origin.sender, job.route)) throw new PublicError('No accessible executor job with that ID in this conversation.');
-    if (executorTerminal.has(job.observation?.state ?? '')) return view(job);
+    if (executorTerminal.has(job.observation?.state ?? '')) return view(job, this.jobs.length);
     const pending = job.ops.filter(op => op.action === action).at(-1);
     // A correlated cancel reply retires the operation. Only then is another cancel redundant.
-    if (action === 'cancel' && job.cancelRequested && !pending) return view(job);
+    if (action === 'cancel' && job.cancelRequested && !pending) return view(job, this.jobs.length);
     // A Matrix acknowledgement does not guarantee that the agent decrypted the reply.
     // Coalesce recent inspections, then allow an explicit new read against the same job.
     if (!pending || (pending.sentAt !== undefined && (action === 'cancel' || Date.now() - pending.sentAt >= 30000))) {
@@ -123,7 +153,7 @@ export class ExecutorJobs {
       if (action === 'cancel') job.cancelRequested = true;
       this.save();
     }
-    return view(job);
+    return view(job, this.jobs.length);
   }
   private notify(job: Job) {
     while (job.notices?.length) {

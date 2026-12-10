@@ -527,3 +527,106 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   const exposed = check(f.dir);
   assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
 });
+
+test('startup checks the identity and disposition of each archived receipt', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json.retired');
+  const row = { id: 'job-1', requestId: 'original', origin: { ...origin, thread: undefined }, outcome: 'uncertain', generation: 'previous' };
+  for (const records of [{}, [{ ...row, requestId: 'invalid id' }], [{ ...row, outcome: '' }], [{ ...row, generation: '' }],
+    ...[{ session: undefined }, { key: undefined }, { thread: '' }].map(change => [{ ...row, origin: { ...row.origin, ...change } }])]) {
+    writeFileSync(file, JSON.stringify(records));
+    assert.throws(f.open, /Invalid retired/);
+  }
+  writeFileSync(file, JSON.stringify([row]));
+  assert.doesNotThrow(f.open);
+});
+
+test('a live request can still be inspected when an older archived job used the same request ID', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json');
+  const live = JSON.parse(f.open().call(run, origin));
+  const retired = { id: 'older-job', requestId: run.request_id, origin, outcome: 'uncertain', generation: 'previous' };
+  writeFileSync(file + '.retired', JSON.stringify([retired]));
+  const journal = readFileSync(file, 'utf8'), jobs = f.open();
+  assert.equal(JSON.parse(jobs.call(run, origin)).job_id, live.job_id);
+  assert.throws(() => jobs.call({ ...run, argv: ['/bin/false'] }, origin), /bound to a different/);
+  assert.equal(readFileSync(file, 'utf8'), journal);
+  assert.equal(JSON.parse(jobs.call({ action: 'status', job_id: retired.id }, origin)).state, 'archived');
+});
+
+test('rotation preserves diagnostic access for the original session and blocks request replay', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json');
+  const live = JSON.parse(f.open().call(run, origin));
+  assert.equal(live.request_id, run.request_id);
+  assert.equal(live.timeout_seconds, 3600);
+  const old = { id: live.job_id, requestId: run.request_id, origin, outcome: 'uncertain', generation: 'previous' };
+  writeFileSync(file + '.retired', JSON.stringify([old]));
+  assert.throws(f.open, /rotation/i);
+  writeFileSync(file, JSON.stringify({ version: 1, jobs: [] }));
+  writeFileSync(f.file, JSON.stringify({
+    executors: { replacement: '@worker:example.com' }, bots: { [bot]: { grants: { replacement: '!next:example.com' } } },
+  }));
+  const policy = loadExecutorClients(f.file, f.workspace).get(bot)!;
+  const jobs = new ExecutorJobs(file, bot, 'codex', policy, human, f.io);
+  const sameSession = { ...origin, event: '$later' }, reset = { ...origin, session: 'new' };
+  for (const action of ['status', 'log']) {
+    const query = { action, job_id: old.id };
+    assert.deepEqual(JSON.parse(jobs.call(query, sameSession)), {
+      job_id: old.id, request_id: old.requestId, state: 'archived', outcome: old.outcome, generation: old.generation,
+    });
+    for (const other of [reset, { ...origin, thread: '$other' }, { ...origin, key: 'other' }]) {
+      assert.throws(() => jobs.call(query, other), /No accessible/);
+    }
+  }
+  for (const caller of [sameSession, reset]) assert.throws(() => jobs.call(run, caller), /archived/);
+  assert.throws(() => jobs.call({ action: 'cancel', job_id: old.id }, origin));
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).jobs, []);
+  const next = JSON.parse(jobs.call({ ...run, request_id: 'new-id', timeout_seconds: 90 }, origin));
+  assert.equal(next.timeout_seconds, 90);
+});
+
+test('a submission warns on reaching eighty percent of client journal capacity', t => {
+  const f = setup(t);
+  f.open().call(run, origin);
+  const file = join(f.dir, 'jobs.json');
+  const sample = JSON.parse(readFileSync(file, 'utf8')).jobs[0];
+  const jobs = Array.from({ length: 798 }, (_, i) => ({ ...sample, id: 'job-' + i, requestId: 'request-' + i }));
+  writeFileSync(file, JSON.stringify({ version: 1, jobs }));
+  const client = f.open();
+  assert.equal(JSON.parse(client.call(run, origin)).capacity_warning, undefined);
+  const receipt = JSON.parse(client.call({ ...run, request_id: 'another' }, origin));
+  assert.match(receipt.capacity_warning, /800\/1000/);
+});
+
+for (const counter of ['events', 'jobs', 'outbox'] as const) {
+  test('executor capacity warning includes the incoming entry at the threshold for ' + counter, async t => {
+    const f = setup(t), dir = join(f.dir, 'host'), file = join(dir, 'queue.json');
+    const open = () => new ExecutorQueue(dir, host, { workspace: f.workspace, rooms: [room], senders: [bot], mode: 'limited', sudoActions: {} });
+    let queue = open();
+    const submit = (id: string, cwd = '.') => queue.receive(room, {
+      type: 'm.room.message', sender: bot, event_id: '$' + id, origin_server_ts: Date.now(),
+      content: { msgtype: 'm.text', body: '!exec ' + host + ' ' + JSON.stringify({ action: 'run', id, argv: run.argv, cwd }),
+        'riftjack.executor_request': { action: 'run', jobId: id, token: id } },
+    }, async () => true);
+    await submit('seed');
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    const limit = counter === 'events' ? 10000 : 1000, threshold = limit * 0.8;
+    const job = saved.jobs[0], reply = saved.outbox[0];
+    saved[counter] = Array.from({ length: threshold - 2 }, (_, index) => {
+      const id = 'old' + index;
+      if (counter === 'events') return '$' + id;
+      if (counter === 'jobs') return { ...job, request: { ...job.request, id } };
+      return { ...reply, id };
+    });
+    writeFileSync(file, JSON.stringify(saved));
+    queue = open();
+    await submit('below');
+    await submit('crossing');
+    await submit('rejected', 'missing');
+    const [below, crossing, rejected] = JSON.parse(readFileSync(file, 'utf8')).outbox.slice(-3);
+    const label = { events: 'control messages', jobs: 'jobs', outbox: 'pending replies' }[counter];
+    assert.equal(below.observation.detail, undefined);
+    assert.ok(crossing.observation.detail.includes(`${threshold}/${limit} ${label}`));
+    assert.equal(rejected.observation.state, 'rejected');
+    assert.match(rejected.observation.detail, /missing|directory|ENOENT/i);
+    assert.ok(rejected.observation.detail.includes(`${counter === 'jobs' ? threshold : threshold + 1}/${limit} ${label}`));
+  });
+}

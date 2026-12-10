@@ -19,6 +19,7 @@ export type ExecutorTransport = {
   prepare(post: ExecutorPost): Promise<unknown>;
   send(post: ExecutorPost): Promise<void>;
 };
+const jobLimit = 1000, eventLimit = 10000, replyLimit = 1000;
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit']);
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 export function saveExecutorJson(path: string, value: unknown) {
@@ -61,20 +62,27 @@ export class ExecutorQueue {
     }
   }
   private post(room: string, sender: string, event: string, body: string, file?: string, wake?: ExecutorPost['wake'],
-    correlation?: { operation: ExecutorOperation; job?: Job }) {
+    correlation?: { operation: ExecutorOperation; job?: Job; incoming?: true }) {
     const sequence = ++this.data.sequence;
-    const observation = correlation && this.observation(correlation.operation, correlation.job, event, sequence, body);
+    const observation = correlation && this.observation(correlation.operation, correlation.job, event, sequence, body, this.data.events.length + (correlation.incoming ? 1 : 0));
     this.data.outbox.push({ id: hash(this.bot + ':' + this.data.since + ':' + sequence), room, sender, event, body,
       ...(observation ? { observation } : { ...(file && { file }), ...(wake && { wake }) }) });
   }
   private postJob(job: Job, body: string, file?: string, wake?: ExecutorPost['wake']) {
     this.post(job.room, job.sender, job.event, body, file, wake, job.operation && { operation: job.operation, job });
   }
-  private observation(operation: ExecutorOperation, job: Job | undefined, request: string, sequence: number, body: string): ExecutorObservation {
+  private observation(operation: ExecutorOperation, job: Job | undefined, request: string, sequence: number, body: string, events: number): ExecutorObservation {
     const { action, jobId, token } = operation;
     const meta = { action, jobId, token, sequence, request };
-    if (!job) return { ...meta, state: 'rejected', detail: body.slice(0, 500) };
+    const replies = this.data.outbox.length + 1;
+    const warning = this.data.jobs.length >= jobLimit * 0.8 || events >= eventLimit * 0.8 || replies >= replyLimit * 0.8
+      ? `Executor journal: ${this.data.jobs.length}/${jobLimit} jobs, ${events}/${eventLimit} control messages, ${replies}/${replyLimit} pending replies.` : '';
+    if (!job) {
+      const suffix = warning ? ' ' + warning : '';
+      return { ...meta, state: 'rejected', detail: body.slice(0, 500 - suffix.length) + suffix };
+    }
     const result: ExecutorObservation = { ...meta, state: job.state, code: job.result?.code, signal: job.result?.signal };
+    if (warning) result.detail = warning;
     // A retry can acquire a new Matrix event ID after transaction deduplication expires.
     if (action === 'run' && job.operation?.token === token && job.event !== request) result.originalRequest = job.event;
     const path = join(job.dir, 'output.log');
@@ -106,11 +114,11 @@ export class ExecutorQueue {
     this.healthy();
     // Recheck after the asynchronous room check; sync and delivery can overlap.
     if (this.data.events.includes(event.event_id)) return;
-    if (this.data.events.length >= 10000 || this.data.outbox.length >= 1000) throw new Error('Executor journal is full; archive it locally before accepting more work.');
+    if (this.data.events.length >= eventLimit || this.data.outbox.length >= replyLimit) throw new Error('Executor journal is full; archive it locally before accepting more work.');
     let response: ExecutorPost['wake'];
     let observed: Job | undefined;
     const reply = (text: string, file?: string) => this.post(room, event.sender!, event.event_id!, text, file, response,
-      operation && { operation, job: observed });
+      operation && { operation, job: observed, incoming: true });
     try {
       const accepted = operation?.action === 'run' ? this.data.jobs.find(j => j.request.id === operation.jobId) : undefined;
       // A transport retry carries the original body. Recover its receipt even if the
@@ -131,7 +139,7 @@ export class ExecutorQueue {
             if (operation) job.bodyHash ??= hash(event.content.body);
             reply(this.describe(job) + ' Existing job retained; nothing was restarted.');
           }
-        } else if (this.data.jobs.length >= 1000) reply('Executor job journal is full; ask the owner to archive it.');
+        } else if (this.data.jobs.length >= jobLimit) reply('Executor job journal is full; ask the owner to archive it.');
         else {
           const directory = join(this.dir, 'jobs', hash(request.id)); mkdirSync(directory, { recursive: true, mode: 0o700 }); syncDirectory(join(this.dir, 'jobs')); syncDirectory(this.dir);
           observed = { operation, ...(operation && { bodyHash: hash(event.content.body) }), request, policy: hash(JSON.stringify(this.policy)), room, sender: event.sender!, event: event.event_id!, dir: directory, state: 'queued', offset: 0, progressAt: 0 };
