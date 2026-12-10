@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, symlinkSync, linkSync, renameSync } from 'node:fs';
+import { realpathSync, mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, symlinkSync, linkSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BackgroundTasks, handoffNotice } from '../src/background-tasks.js';
@@ -478,4 +478,57 @@ test('all five slots bind an immutable grant, transaction, revision and body', t
     confirmed.push(entry.grant.id);
   }
   assert.equal(new Set(confirmed).size, 5);
+});
+
+test('publication evidence requires confirmed delivery to the same pinned session and a live dispatch', t => {
+  const f = fixture(t), h = f.reload();
+  f.save({active:{...active,source:B}});
+  const entry = h.reserve(author,room,coordinator,report,'ready');
+  assert.equal(h.publicationEvidence(coordinator,entry.grant.id,home),undefined);
+  const event = {type:'m.room.message',event_id:'$echo',sender:author,content:{msgtype:'m.text',body:'ready',
+    'm.mentions':{user_ids:[coordinator]},[CASE_HANDOFF]:entry.grant}};
+  h.receive(room,coordinator,event,home);
+  h.deliverPending(coordinator,home,() => {});
+  assert.equal(f.reload().publicationEvidence(coordinator,entry.grant.id,home)?.revision,A);
+  assert.equal(f.reload().publicationEvidence(coordinator,entry.grant.id,{...home,session:'other'}),undefined);
+  f.save({pause:'owner',active:{...active,source:B}});
+  assert.equal(f.reload().publicationEvidence(coordinator,entry.grant.id,home),undefined);
+});
+
+test('one owner start admits an audited case update and then integration at its exact tip', async t => {
+  const {CasePublications} = await import('../src/case-publications.js');
+  const {publishVerifiedTask} = await import('../src/publish.js');
+  const {publicationMode} = await import('../src/publication-grant.js');
+  const {execFileSync} = await import('node:child_process');
+  const f = fixture(t), h = f.reload();
+  const repo = join(realpathSync(f.dir),'repo'), url = join(realpathSync(f.dir),'origin.git'), audit = join(f.dir,'audit');
+  mkdirSync(repo);
+  const git = (...args:string[]) => execFileSync('git',['-C',repo,'-c','user.name=Test','-c','user.email=test@example.com',...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git('init','-b','main'); git('init','--bare',url); git('remote','add','origin',url);
+  const commit = (subject:string) => { git('commit','--allow-empty','-m',subject); return git('rev-parse','HEAD'); };
+  const base = commit('reserve case'); git('push','origin','main');
+  const r = commit('record review');
+  f.save({active:{...active,source:B}});
+  const policy = {tracker:{bot:coordinator,repository:'.',remote:'origin',url,branch:'main',transitions:[
+    {phase:'report',name:'review'}, {phase:'report',name:'integrate',closes:true}]}};
+  const scope = {...home,bot:coordinator};
+  const open = () => new CasePublications(f.dir,policy,h,() => scope);
+  let tasks = open();
+  tasks.start(scope,'$owner',{...active,source:B,tips:{tracker:base}});
+  const entry = h.reserve(author,room,coordinator,report,'ready');
+  const event = {type:'m.room.message',event_id:'$echo',sender:author,content:{msgtype:'m.text',body:'ready',
+    'm.mentions':{user_ids:[coordinator]},[CASE_HANDOFF]:entry.grant}};
+  const delivery = '$timer-' + entry.grant.id;
+  writeFileSync(audit,'#!/bin/sh\ntest -n "$4"\n',{mode:0o700});
+  const mode = publicationMode([{workspace:repo,remote:'origin',url,branch:'main',exclusive:true,auditor:audit}]);
+  const publish = (head:string, branch='main') => tasks.publish(scope,delivery,{repository:'.',remote:'origin',branches:[{branch,head}]},
+    new AbortController().signal,(request,signal,context,recovery,authorize) =>
+      publishVerifiedTask(request,repo,mode,signal,authorize,recovery,context));
+  await assert.rejects(publish(r));
+  h.receive(room,coordinator,event,home); h.deliverPending(coordinator,home,() => {});
+  await assert.rejects(publish(r,'other'));
+  await publish(r); tasks = open(); await publish(r);
+  const merged = commit('integrate reviewed case'); await publish(merged);
+  assert.equal(git('ls-remote','origin','refs/heads/main').split('\t')[0],merged);
+  await assert.rejects(publish(merged));
 });

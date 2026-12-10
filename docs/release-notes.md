@@ -8,6 +8,10 @@ to the public project's notes and explain how to read the installed copy.
 
 The originating native session can inspect a retired job's archived disposition with `status` or `log`. Archived request IDs remain reserved across restarts and session resets. Run receipts show the effective timeout, and capacity warnings identify journals nearing their limits.
 
+## Owner-started task continuation
+
+Operators can configure bounded supervised tasks that advance on authenticated executor results. In an established owner conversation use `!task profiles` to see the configured commands. See [executor setup](executor.md#owner-started-task-continuation).
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The

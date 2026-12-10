@@ -1,4 +1,8 @@
+import { CasePublications } from './case-publications.js';
 import { bindCaseNotices, CaseHandoffs } from './case-handoffs.js';
+import { publishVerifiedTask } from './publish.js';
+import { loadTaskPolicies } from './task-policy.js';
+import { TaskWorkflows } from './task-workflows.js';
 import { ExecutorJobs } from './executor-jobs.js';
 import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
@@ -127,6 +131,7 @@ async function main() {
   }
   let config: Config;
   let handoffs: CaseHandoffs | undefined;
+  let taskPolicies: ReturnType<typeof loadTaskPolicies>;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let loadPolicy: ReturnType<typeof publicationPolicyLoader>;
   const publicationPolicies = new Map<string, ReturnType<typeof loadPolicy>>();
@@ -142,6 +147,10 @@ async function main() {
       handoffs?.assertOutsideWorkspace(workspace);
       if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
       if (config.taskBranchHelper) checkTaskBranchHelper(config.taskBranchHelper, workspace);
+      if (config.taskContinuationFile) {
+        operatorFileOutsideWorkspace(config.taskContinuationFile, workspace, 'TASK_CONTINUATION_FILE');
+        operatorFileOutsideWorkspace(join(config.dataDir, 'bots'), workspace, 'Task journals');
+      }
     }
     loadPolicy = publicationPolicyLoader(config.dataDir, roots);
     for (const file of loadPolicy().files) protectedPublicationFiles.add(file);
@@ -150,6 +159,7 @@ async function main() {
       publicationPolicies.set(account.userId, policy);
       for (const file of policy.files) protectedPublicationFiles.add(file);
     }
+    taskPolicies = loadTaskPolicies(config.taskContinuationFile, config.workspace);
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     if (args[0] === '--check-config' && handoffs?.evidenceEnabled) {
       configuredLinks(config, new Accounts(accountFile), new State(join(config.dataDir, 'sessions.json')), executorPolicies, handoffs);
@@ -225,6 +235,11 @@ async function main() {
   LogService.setLogger(matrixSdkLogger());
   const state = new State(join(config.dataDir, 'sessions.json'));
   const { links, executionRooms } = configuredLinks(config, accounts, state, executorPolicies, handoffs);
+  const caseTasks = CasePublications.load(config.dataDir,savedWorkspaces(config,accounts.list()),handoffs,bot => {
+    const a = links.agent(bot);
+    if (!a || a.owner !== access.owner || !access.has(a.owner,bot)) return;
+    return {bot,room:a.home,sender:a.owner,thread:a.thread,session:a.session,key:links.key(bot,a.home,{sender:a.owner})};
+  });
   handoffs?.startEvidence();
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
@@ -427,11 +442,24 @@ async function main() {
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
     const policy = executorPolicies.get(account.userId);
+    const taskFile = join(dir, 'continuation-tasks.json');
+    const profiles = taskPolicies.get(account.userId);
+    const workflows = (profiles || existsSync(taskFile)) ? new TaskWorkflows(taskFile, account.userId, access.owner,
+      profiles ?? new Map(), policy, target => authorized(target.sender) && botConfig.sandbox !== 'read-only' &&
+        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session,
+      async (request, target, signal, recovery, check) => {
+        await publishVerifiedTask(request,botConfig.workspace,publication,signal,async () => {
+          if (stopping || restart.pending || !await isPrivateRoom(client,target.room,account.userId,access.owner,authorized))
+            throw new PublicError('Task publication lost access to the owner conversation.');
+          await check();
+        },recovery);
+      }) : undefined;
     const executorFile = join(dir, 'executor-jobs.json');
     const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
+        taskAllowed: (id, target) => !!workflows?.permitsJob(id, target),
         dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
         roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
         encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
@@ -598,7 +626,21 @@ async function main() {
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
       taskBranch: config.taskBranchHelper && executor && policy ? taskBranchAction(config.taskBranchHelper, botConfig.workspace, account.userId, access.owner) : undefined,
-      executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
+      caseTask: caseTasks && linkedAgent && botConfig.sandbox !== 'read-only' ? {
+        start:(target,event,input) => caseTasks.start({...target,bot:account.userId},event,input),
+        revoke:target => caseTasks.revoke({...target,bot:account.userId}),
+        publish:(target,delivery,input,signal) => caseTasks.publish({...target,bot:account.userId},delivery,input,signal,
+          async (request,lifetime,context,recovery,check) => {
+            await publishVerifiedTask(request,botConfig.workspace,publication,lifetime,async () => {
+              const shared = handoffs?.noticeRoom(account.userId, delivery.slice('$timer-'.length));
+              if (!shared || stopping || restart.pending || !await privateRoom(shared,target.sender) ||
+                !await isPrivateRoom(client,target.room,account.userId,access.owner,authorized))
+                throw new PublicError('Case publication lost its authorized conversation.');
+              await check();
+            },recovery,context);
+          }),
+      } : undefined,
+      continuation: executor && workflows, executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
@@ -757,8 +799,9 @@ async function main() {
           if (workspace === null) return 'Bot creation cancelled. You can retry with a different folder.';
           signal.throwIfAborted();
           const requestedConfig = configForWorkspace(config, workspace);
-          checkPublicationWorkspace(requestedConfig.workspace);
           handoffs?.assertOutsideWorkspace(requestedConfig.workspace);
+          if (caseTasks) CasePublications.protect(config.dataDir,requestedConfig.workspace);
+          checkPublicationWorkspace(requestedConfig.workspace);
           if (request.kind === 'pi') await checkPi(requestedConfig, signal);
           if (request.kind === 'claude') await checkClaude(requestedConfig, signal);
           await tunnel?.waitUntilReady(signal);
@@ -904,7 +947,7 @@ async function main() {
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         void diagnosticOperation({ operation: 'message.drain', bot: account.userId }, () => codingBridge.drainQueued()).catch(report);
-        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, () => executor.pump()).catch(report);
+        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, async () => { await workflows?.pump(executor); await executor.pump(); }).catch(report);
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);

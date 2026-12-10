@@ -822,3 +822,23 @@ test('a fast-forward package may use its own published destination as the review
     async () => ({ publish: false }), async () => {}, publicationMode([grant]));
   assert.match(result, /standing grant/);
 });
+
+test('receipt publication requires the exact destination, base, candidate and auditor', async t => {
+  const {publishVerifiedTask} = await import('../src/publish.js');
+  const f = setup(t), auditor = join(f.root,'audit');
+  const grant = {workspace:f.repo,remote:'origin',url:f.remote,branch:'main',exclusive:true,auditor};
+  writeFileSync(auditor,'#!/bin/sh\nexit 1\n',{mode:0o700});
+  const args = {repository:f.repo,remote:'origin',url:f.remote,branch:'main',head:f.head,base:f.base};
+  let prepared = false;
+  const recovery = {prepared:() => prepared, record:() => { prepared = true; }};
+  const submit = (changes = {}) => publishVerifiedTask({...args,...changes},f.repo,publicationMode([grant]),signal(),async () => {},recovery);
+  await assert.rejects(submit());
+  assert.equal(f.remoteHead(), f.base);
+  writeFileSync(auditor,'#!/bin/sh\nexit 0\n');
+  for (const change of [{base:'a'.repeat(40)},{head:'b'.repeat(40)},{branch:'other'},{url:f.remote+'-other'}])
+    await assert.rejects(submit(change));
+  await submit();
+  assert.equal(f.remoteHead(), f.head);
+  await submit();
+  assert.equal(f.remoteHead(), f.head);
+});

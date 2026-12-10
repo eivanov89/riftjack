@@ -213,12 +213,12 @@ export function publicationEnvironment() {
     GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1' };
 }
 
-export async function auditGrantedPublication(grant: PublicationGrant, review: Destination & { head: string; base: string | null }, signal: AbortSignal): Promise<void> {
+export async function auditGrantedPublication(grant: PublicationGrant, review: Destination & { head: string; base: string | null }, signal: AbortSignal, receiptContext?: string): Promise<void> {
   signal.throwIfAborted();
   try {
     checkPublicationAuditor(grant.auditor);
     const grouped = process.platform !== 'win32';
-    const child = spawn(grant.auditor, [review.branch, review.head, review.base ?? 'new'], {
+    const child = spawn(grant.auditor, [review.branch, review.head, review.base ?? 'new', ...(receiptContext ? [receiptContext] : [])], {
       cwd: review.repository, env: publicationEnvironment(), stdio: 'ignore', detached: grouped,
     });
     let stopped = false;
