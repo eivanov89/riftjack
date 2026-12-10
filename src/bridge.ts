@@ -88,6 +88,7 @@ type Options = {
   publish?: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) => Promise<string>;
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
+  continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
   taskBranch?: (input: unknown, origin: BackgroundTarget & { event: string }, signal: AbortSignal) => Promise<string>;
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
@@ -563,6 +564,14 @@ export class Bridge {
         : 'The connector is restarting or stopping. Please retry in a few seconds.');
       return;
     }
+    if (!media && /^!task(?:\s|$)/.test(prompt)) {
+      if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || event.sender !== o.owner || o.shared?.(room)) return;
+      const target = this.publicationTarget(room, event, backendKey);
+      if (!target || !o.continuation) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
+      try { await reply(o.continuation.command(prompt, target, event.event_id)); }
+      catch (error) { await reply(errorMessage(error, 'Task command failed')); }
+      return;
+    }
     if (verb === 'pending') {
       const items = this.pendingConfirmations({ room, event, key: backendKey });
       await this.reply(room, event, items.length ? items.map(item => pendingLine(room, item)).join('\n\n')
@@ -694,6 +703,7 @@ export class Bridge {
     }
     if (verb === 'cancel') {
       const target = this.publicationTarget(room, event, backendKey);
+      const revoked = target && o.continuation?.revoke(target);
       const cancelledPublication = target ? this.approvalJobs().map(jobs => jobs.cancel(target)).some(Boolean) : false;
       if (this.restartNotice?.key === key) this.restartNotice = undefined;
       const relation = event.content?.['m.relates_to'];
@@ -705,7 +715,7 @@ export class Bridge {
         this.active.cancelled = true;
         this.active.controller.abort();
         await reply('Cancellation requested. Changes already made are retained.');
-      } else await reply(cancelledPublication ? 'Operation cancellation requested. Effects already started may have completed; inspect their saved results.' : removed || saved ? `Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.` : 'No active task in your conversation.');
+      } else await reply(revoked ? 'Task continuation cancelled.' : cancelledPublication ? 'Operation cancellation requested. Effects already started may have completed; inspect their saved results.' : removed || saved ? `Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.` : 'No active task in your conversation.');
       return;
     }
     if (!prompt || prompt.length > 16_000) { await this.reply(room, event, 'Supply a prompt of 1–16,000 characters.\n' + help(o.kind), true); return; }
@@ -749,6 +759,7 @@ export class Bridge {
         relation?.rel_type === 'm.thread' ? relation.event_id ?? null : null);
       const target = this.publicationTarget(room, event, backendKey);
       if (target) for (const jobs of this.approvalJobs()) jobs.cancel(target);
+      if (target) o.continuation?.revoke(target);
       o.state.reset(key); await reply('Your conversation state has been reset.'); return;
     }
     const controller = new AbortController();

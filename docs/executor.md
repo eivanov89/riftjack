@@ -359,3 +359,43 @@ must use crash-consistent records and manage its descendants and deadline. An ab
 connector exit can leave a submission in progress. Inspect its durable helper
 record and the remote ref before retrying an interrupted operation.
 Ordinary publication continues to use the connector's approval workflow.
+## Owner-started task continuation
+
+A bot can run an ordered, bounded sequence of supervised executor commands.
+Set `TASK_CONTINUATION_FILE` to an operator-owned JSON file outside every agent
+workspace and restart the connector. Use one profile per approved sequence.
+This example uses one coding bot with an existing encrypted executor route
+named `build`. The two executable paths refer to programs on that executor.
+
+```json
+{
+  "@builder:example.com": {
+    "feature-check": [
+      {"after":"owner","action":"supervised_run","executor":"build","argv":["/opt/demo/build","{branch}","{revision}"],"timeoutSeconds":900},
+      {"after":"succeeded","action":"supervised_run","executor":"build","argv":["/opt/demo/review","{revision}"],"timeoutSeconds":300}
+    ]
+  }
+}
+```
+
+In the bot's encrypted private conversation, establish a native session and
+use `!task profiles` to inspect the available commands. For example, send
+`!task start feature-check feature/parser 0123456789abcdef0123456789abcdef01234567`.
+The start authorizes these two commands for this branch and revision. Arguments
+are separate strings. Programs must check out and validate the supplied exact
+revision. Keep the executable, disclosure destination and review options fixed
+in the operator policy. Each listed stage runs at most once. Configure a
+separate stage for each authorized review attempt, up to 16 total stages.
+
+A matching terminal observation in the executor journal admits the next
+command. The connector checks the original bot, owner, room, thread, native
+session, task, executor route and revision. The executor retains its normal
+host policy. Process output and Matrix message text are never interpreted as
+authorization. A command in flight can finish after cancellation. Use
+`!task pause`, `!task close`, `!cancel` or a session reset to revoke further
+dispatch. Starting a new workflow requires a fresh owner command.
+
+For a model-free example with an existing executor checkout in `projects/demo`,
+use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`
+for the first command and `["/usr/bin/git","-C","projects/demo","show","--stat","--oneline","{revision}"]`
+for the review. The second job inspects exactly the object that passed the first.

@@ -1,4 +1,5 @@
 import { checkTaskBranchHelper } from './task-branch.js';
+import { operatorFileOutsideWorkspace } from './operator-file.js';
 import { executorFileOutsideWorkspace } from './executor-clients.js';
 import { drawioOutsideWorkspace } from './drawio.js';
 import { realpathSync, statSync, accessSync, mkdirSync, constants } from 'node:fs';
@@ -29,6 +30,10 @@ export function resolveWorkspace(path: string, base: string): string {
 export function configForWorkspace(config: Config, workspace?: string): Config {
   const selected = workspace === undefined ? config : { ...config, workspace: resolveWorkspace(workspace, config.workspace) };
   if (selected.taskBranchHelper) checkTaskBranchHelper(selected.taskBranchHelper, selected.workspace);
+  if (selected.taskContinuationFile) {
+    operatorFileOutsideWorkspace(selected.taskContinuationFile, selected.workspace, 'TASK_CONTINUATION_FILE');
+    operatorFileOutsideWorkspace(join(selected.dataDir, 'bots'), selected.workspace, 'Task journals');
+  }
   if (selected.executorClientsFile) executorFileOutsideWorkspace(selected.executorClientsFile, selected.workspace);
   if (selected.drawio) drawioOutsideWorkspace(selected.drawio, selected.workspace);
   if (selected.audioTranscription) {

@@ -81,6 +81,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     compactionFiles: compactionFiles(env.RIFTJACK_COMPACTION_FILES),
     workerInitiativeIntervalMs,
     ...(env.TASK_BRANCH_HELPER?.trim() && { taskBranchHelper: env.TASK_BRANCH_HELPER.trim() }),
+    ...(env.TASK_CONTINUATION_FILE?.trim() && { taskContinuationFile: env.TASK_CONTINUATION_FILE.trim() }),
     ...(env.EXECUTOR_CLIENTS_FILE?.trim() && { executorClientsFile: env.EXECUTOR_CLIENTS_FILE.trim() }),
     githubSubscriptionsFile: env.GITHUB_SUBSCRIPTIONS_CONFIG?.trim() || undefined,
     homeserver: homeserver.toString().replace(/\/$/, ''),

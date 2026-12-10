@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Owner-started task continuation
+
+Operators can configure bounded supervised tasks that advance on authenticated executor results. In an established owner conversation use `!task profiles` to see the configured commands. See [executor setup](executor.md#owner-started-task-continuation).
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
