@@ -17,7 +17,7 @@ type Phase = string;
 export type Handoff = { case: string; phase: Phase; revision: string; round?: 2 };
 class CasePaused extends PublicError {}
 type Grant = Handoff & { id: string };
-type Receipt = { grant: Grant; from: string; room: string; to: string; textHash: string; event?: string | null; notified?: boolean;
+type Receipt = { grant: Grant; from: string; room: string; to: string; textHash: string; event?: string | null; notified?: boolean; deliveredTo?: BackgroundTarget;
   pending?: { target: BackgroundTarget; body: string } };
 type PhaseRule = {
   phase: string; from: string; to: string; room: string;
@@ -555,6 +555,16 @@ export class CaseHandoffs {
     return [...rooms];
   }
 
+  publicationBaseline() { return Object.keys(this.receipts()); }
+  publicationCoordinator() { return this.policy.coordinator; }
+  publicationEvidence(to: string, id: string, target: BackgroundTarget) {
+    const records = this.receipts(), entry = records[id], saved = entry?.deliveredTo;
+    if (!saved || !entry.notified || !isEventId(entry.event) || entry.to !== to || this.current(entry, records) !== true ||
+      !(['room','sender','thread','key','session'] as const).every(k => saved[k] === target[k])) return;
+    const state = read(this.policy.state);
+    if (state.pause || !state.active || state.active.case !== entry.grant.case || !sha.test(state.active.source)) return;
+    return {...entry.grant, from:entry.from, to, room:entry.room, dispatch:String(state.active.dispatch), source:String(state.active.source)};
+  }
   noticeRoom(to: string, id: string) {
     const entry = this.receipts()[id];
     if (entry?.to === to) return this.matchingRoute(entry.grant.phase, entry.from, entry.room, to)?.room;
@@ -582,6 +592,7 @@ export class CaseHandoffs {
         const message = 'Authenticated report handoff from ' + entry.from + ' in ' + entry.room + '\n' + JSON.stringify(entry.grant) + '\n' + body;
         try { notify(entry.grant.id, message); }
         catch (error) { if (error instanceof NotificationQueueFullError) return; throw error; }
+        entry.deliveredTo = {...target};
         entry.notified = true;
       }
       delete entry.pending;

@@ -1,3 +1,4 @@
+import { CasePublications } from './case-publications.js';
 import { bindCaseNotices, CaseHandoffs } from './case-handoffs.js';
 import { publishVerifiedTask } from './publish.js';
 import { loadTaskPolicies } from './task-policy.js';
@@ -229,6 +230,11 @@ async function main() {
   LogService.setLogger(matrixSdkLogger());
   const state = new State(join(config.dataDir, 'sessions.json'));
   const { links, executionRooms } = configuredLinks(config, accounts, state, executorPolicies, handoffs);
+  const caseTasks = CasePublications.load(config.dataDir,savedWorkspaces(config,accounts.list()),handoffs,bot => {
+    const a = links.agent(bot);
+    if (!a || a.owner !== access.owner || !access.has(a.owner,bot)) return;
+    return {bot,room:a.home,sender:a.owner,thread:a.thread,session:a.session,key:links.key(bot,a.home,{sender:a.owner})};
+  });
   handoffs?.startEvidence();
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
@@ -611,6 +617,20 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
+      caseTask: caseTasks && linkedAgent && botConfig.sandbox !== 'read-only' ? {
+        start:(target,event,input) => caseTasks.start({...target,bot:account.userId},event,input),
+        revoke:target => caseTasks.revoke({...target,bot:account.userId}),
+        publish:(target,delivery,input,signal) => caseTasks.publish({...target,bot:account.userId},delivery,input,signal,
+          async (request,lifetime,context,recovery,check) => {
+            await publishVerifiedTask(request,botConfig.workspace,publication,lifetime,async () => {
+              const shared = handoffs?.noticeRoom(account.userId, delivery.slice('$timer-'.length));
+              if (!shared || stopping || restart.pending || !await privateRoom(shared,target.sender) ||
+                !await isPrivateRoom(client,target.room,account.userId,access.owner,authorized))
+                throw new PublicError('Case publication lost its authorized conversation.');
+              await check();
+            },recovery,context);
+          }),
+      } : undefined,
       continuation: executor && workflows, executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
@@ -771,6 +791,7 @@ async function main() {
           signal.throwIfAborted();
           const requestedConfig = configForWorkspace(config, workspace);
           handoffs?.assertOutsideWorkspace(requestedConfig.workspace);
+          if (caseTasks) CasePublications.protect(config.dataDir,requestedConfig.workspace);
           checkPublicationWorkspace(requestedConfig.workspace);
           if (request.kind === 'pi') await checkPi(requestedConfig, signal);
           if (request.kind === 'claude') await checkClaude(requestedConfig, signal);

@@ -416,17 +416,17 @@ export async function pushReviewed(review: PublishReview, signal: AbortSignal, a
   }
 }
 
-export type TaskPublication = Pick<PublishReview, 'repository' | 'remote' | 'url' | 'branch' | 'head'> & {base:string};
+export type TaskPublication = Pick<PublishReview, 'repository' | 'remote' | 'url' | 'branch' | 'head'> & {base:string | null};
 
 // The caller supplies immutable task parameters. This path admits a single exact,
 // audited fast-forward and never falls back to interactive or batch publication.
 export async function publishVerifiedTask(task: TaskPublication, workspace: string, mode: PublicationMode,
-  signal: AbortSignal, authorize: () => Promise<void>, recovery?: { prepared(): boolean; record(): void }) {
+  signal: AbortSignal, authorize: () => Promise<void>, recovery?: { prepared(): boolean; record(): void }, receiptContext?: string) {
   await authorize();
   const {repository,remote,url,branch,head,base} = task;
   const input = publishInput({repository,remote,branch});
   if (!('branch' in input) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head) || head === base ||
-    base.length !== head.length || !/^[a-f0-9]+$/.test(base)) throw new PublicError('Expected exact publication revisions.');
+    (base === null ? !receiptContext : base.length !== head.length || !/^[a-f0-9]+$/.test(base))) throw new PublicError('Expected exact publication revisions.');
   const worktree = await publicationRepository(workspace,repository,signal);
   const grant = selectPublicationGrant(mode,[{repository:worktree.path,remote,url,branch,upstreamReference:null}]);
   if (!grant || await publicationDestination(worktree,remote,signal) !== url)
@@ -438,10 +438,10 @@ export async function publishVerifiedTask(task: TaskPublication, workspace: stri
     (await git(context.repository,['rev-parse','--verify','HEAD^{commit}'],signal)).trim() !== head)
     throw new PublicError('Task worktree or HEAD changed.');
   if (tip === head && recovery?.prepared()) { await authorize(); return; }
-  if (tip !== base) throw new PublicError('Task destination tip changed.');
+  if ((tip ?? null) !== base) throw new PublicError('Task destination tip changed.');
   const review = await prepareBranch(input,context,head,signal);
   if (review.historyReplacement || review.base !== base) throw new PublicError('Expected an exact fast-forward update.');
-  await auditGrantedPublication(grant,review,signal);
+  await auditGrantedPublication(grant,review,signal,receiptContext);
   await checkPublicationClone(context.repository,signal,true);
   await pushReviewed(review,signal,async () => { await authorize(); recovery?.record(); },context.repository);
 }

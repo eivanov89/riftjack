@@ -88,6 +88,8 @@ type Options = {
   publish?: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) => Promise<string>;
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
+  caseTask?: { start(target:BackgroundTarget,event:string,input:unknown):string; revoke(target:BackgroundTarget):boolean;
+    publish(target:BackgroundTarget,delivery:string,input:unknown,signal:AbortSignal):Promise<string> };
   continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
@@ -130,6 +132,7 @@ function publicationOrigin(active: Active) {
 
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
+  caseReceipt?: string;
   humanRequest?: ReturnType<typeof originatingHuman>;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
@@ -568,10 +571,22 @@ export class Bridge {
     if (!media && /^!task(?:\s|$)/.test(prompt)) {
       if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || event.sender !== o.owner || o.shared?.(room)) return;
       const target = this.publicationTarget(room, event, backendKey);
-      if (!target || !o.continuation) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
-      try { await reply(o.continuation.command(prompt, target, event.event_id)); }
-      catch (error) { await reply(errorMessage(error, 'Task command failed')); }
-      return;
+      if (target && o.caseTask && prompt.startsWith('!task case ')) {
+        if (this.busy) { await reply('Wait until the coordinator is idle before starting a case.'); return; }
+        try {
+          const input = JSON.parse(prompt.slice('!task case '.length));
+          const authorization = o.caseTask.start(target,event.event_id,input);
+          prompt = authorization + ' Begin this case using its assigned workflow. Stop after integration.';
+        } catch (error) { await reply(errorMessage(error,'Case task failed')); return; }
+      } else {
+        if (target && (prompt === '!task pause' || prompt === '!task close') && o.caseTask?.revoke(target)) {
+          await reply('Case task revoked.'); return;
+        }
+        if (!target || !o.continuation) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
+        try { await reply(o.continuation.command(prompt, target, event.event_id)); }
+        catch (error) { await reply(errorMessage(error, 'Task command failed')); }
+        return;
+      }
     }
     if (verb === 'pending') {
       const items = this.pendingConfirmations({ room, event, key: backendKey });
@@ -704,7 +719,8 @@ export class Bridge {
     }
     if (verb === 'cancel') {
       const target = this.publicationTarget(room, event, backendKey);
-      const revoked = target && o.continuation?.revoke(target);
+      const revokedCase = target && o.caseTask?.revoke(target);
+      const revoked = target && (o.continuation?.revoke(target) || revokedCase);
       const cancelledPublication = target ? this.approvalJobs().map(jobs => jobs.cancel(target)).some(Boolean) : false;
       if (this.restartNotice?.key === key) this.restartNotice = undefined;
       const relation = event.content?.['m.relates_to'];
@@ -760,7 +776,7 @@ export class Bridge {
         relation?.rel_type === 'm.thread' ? relation.event_id ?? null : null);
       const target = this.publicationTarget(room, event, backendKey);
       if (target) for (const jobs of this.approvalJobs()) jobs.cancel(target);
-      if (target) o.continuation?.revoke(target);
+      if (target) { o.caseTask?.revoke(target); o.continuation?.revoke(target); }
       o.state.reset(key); await reply('Your conversation state has been reset.'); return;
     }
     const controller = new AbortController();
@@ -852,6 +868,7 @@ export class Bridge {
             if (o.confirmation) await this.deliver(room, () => o.confirmation!(room, requestEvent, text, controls, markdown));
             else await this.reply(room, requestEvent, text);
           });
+        current.caseReceipt = background && requestEvent === event && !includeRestart && requestEvent.event_id?.startsWith('$timer-case-') ? requestEvent.event_id : undefined;
         const publish: PublishAction | undefined = o.publish || o.publications ? async (input, callSignal) => {
           const origin = publicationOrigin(current);
           const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
@@ -861,6 +878,8 @@ export class Bridge {
             const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
             if (!target) throw new PublicError('The agent session is not ready for publication.');
             turnLifetime.signal.throwIfAborted(); controller.signal.throwIfAborted();
+            if (o.caseTask && current.caseReceipt && selected.context.room === room)
+              return o.caseTask.publish(target,current.caseReceipt,input,signal);
             return o.publications.start(input, target, signal, origin);
           }
           if (selected.conversation) throw new PublicError('Selected-conversation publication requires connector-owned operations.');
@@ -1274,6 +1293,7 @@ export class Bridge {
       // Withdraw the turn's host grant before the backend can act on mixed input.
       // A steering acknowledgement can be lost even after the input was accepted.
       const original = active.humanRequest;
+      if (active.running) active.caseReceipt = undefined;
       if (active.running && active.humanRequest) {
         const human = originatingHuman(room, event);
         if (human?.sender !== active.humanRequest.sender || human.room !== active.humanRequest.room) active.humanRequest = undefined;
