@@ -1,3 +1,7 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { saveJson } from '../scripts/executor-storage.mjs';
+import type { TaskPublication } from './publish.js';
 import type { BackgroundTarget } from './background-tasks.js';
 import { PublicError } from './errors.js';
 import type { ExecutorClientPolicy } from './executor-clients.js';
@@ -5,14 +9,23 @@ import type { ExecutorJobs } from './executor-jobs.js';
 import { ContinuationTasks, type TaskProfile, type TaskScope } from './task-continuation.js';
 
 export class TaskWorkflows {
+  private intents: string;
   private journal: ContinuationTasks;
   constructor(file: string, private bot: string, owner: string, private profiles: Map<string, TaskProfile>,
-    policy: ExecutorClientPolicy | undefined, private sessionValid: (target: BackgroundTarget) => boolean) {
+    policy: ExecutorClientPolicy | undefined, private sessionValid: (target: BackgroundTarget) => boolean,
+    private publish?: (request:TaskPublication, scope:TaskScope, signal:AbortSignal, recovery:{prepared():boolean; record():void},
+      authorize:() => Promise<void>) => Promise<void>) {
+    this.intents = join(dirname(file),'task-publications');
     this.journal = new ContinuationTasks(file, bot, owner, name => {
       const profile = profiles.get(name);
       if (!profile) return;
       const stages = [];
       for (const stage of profile.stages) {
+        if (stage.action === 'audited_publish') {
+          if (!this.publish) return;
+          stages.push(stage);
+          continue;
+        }
         const route = policy?.routes.get(stage.executor!);
         if (!route) return;
         stages.push({...stage, room:route.room, recipient:route.recipient});
@@ -43,7 +56,27 @@ export class TaskWorkflows {
       if (!this.sessionValid(t.scope)) { this.journal.revoke(t.scope); continue; }
       await this.journal.advance(t.scope, t.id, t.source, source => t.cursor === 0 ?
         {scope:t.scope, task:t.id, source, revision:t.revision, outcome:'owner'} : jobs.taskReceipt(source),
-        async request => ({source:jobs.taskRun(request), revision:request.revision}));
+        async (request,signal) => {
+          if (request.action === 'supervised_run') return {source:jobs.taskRun(request), revision:request.revision};
+          const dest = request.destination;
+          if (!dest || !this.publish || request.action !== 'audited_publish') throw new PublicError('Unknown task action.');
+          const publication = {...dest, branch:dest.branch === '{branch}' ? request.branch : dest.branch, head:request.revision};
+          const file = join(this.intents, request.id + '.json');
+          const authorize = async () => {
+            signal.throwIfAborted();
+            if (!this.permitsJob(t.id,t.scope) || !jobs.taskReceipt(t.source)) throw new PublicError('Publication receipt expired.');
+          };
+          try {
+            await this.publish(publication,t.scope,signal,{
+              prepared:() => existsSync(file) && readFileSync(file,'utf8') === JSON.stringify(publication),
+              record:() => { mkdirSync(this.intents,{recursive:true, mode:0o700}); saveJson(file,publication); },
+            }, authorize);
+          } catch (error) {
+            this.revoke(t.scope);
+            throw error;
+          }
+          return {source:request.id, revision:request.revision};
+        });
     }
   }
 }

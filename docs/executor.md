@@ -372,3 +372,21 @@ For a model-free example with an existing executor checkout in `projects/demo`,
 use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`
 for the first command and `["/usr/bin/git","-C","projects/demo","show","--stat","--oneline","{revision}"]`
 for the review. The second job inspects exactly the object that passed the first.
+
+An audited publication can be the final stage of a task:
+
+```json
+{"after":"succeeded","action":"audited_publish","destination":{
+  "repository":".","remote":"origin","url":"https://example.com/demo.git",
+  "branch":"{branch}","base":"0123456789abcdef0123456789abcdef01234567"
+}}
+```
+
+The owner selects the feature branch and full candidate revision at start.
+The operator pins the expected current destination tip and configures a
+matching publication grant and auditor. After the successful check Riftjack
+audits the exact fast-forward before pushing with a lease. A changed tip,
+different local HEAD, declined audit or unavailable grant stops the task.
+A durable record written immediately before push allows restart to recognize
+the exact update already on the destination. An uncertain error reported by
+the running connector revokes the task for owner inspection.

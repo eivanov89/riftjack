@@ -1,10 +1,20 @@
 import { readFileSync, statSync } from 'node:fs';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
+import { publicationUrlError, validPublicationBranch, validPublicationRemote } from './publication-grant.js';
+import { exactRevision } from './task-continuation.js';
 import { validExecutorArgv, validId } from './executor-protocol.js';
 import type { Stage, TaskProfile } from './task-continuation.js';
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 function stage(value: unknown, index: number): Stage {
+  if (index > 0 && object(value) && value.action === 'audited_publish' && value.after === 'succeeded' &&
+    Object.keys(value).every(k => ['after','action','destination'].includes(k)) && object(value.destination)) {
+    const {repository,remote,url,branch,base} = value.destination;
+    if (Object.keys(value.destination).every(k => ['repository','remote','url','branch','base'].includes(k)) &&
+      typeof repository === 'string' && repository && validPublicationRemote(remote) && typeof url === 'string' && !publicationUrlError(url) &&
+      typeof branch === 'string' && (branch === '{branch}' || validPublicationBranch(branch)) && typeof base === 'string' && exactRevision(base))
+      return {action:value.action,after:value.after,destination:{repository,remote,url,branch,base}};
+  }
   if (!object(value) || Object.keys(value).some(k => !['action','after','executor','argv','timeoutSeconds'].includes(k)) ||
     value.action !== 'supervised_run' || !(index === 0 ? value.after === 'owner' : ['succeeded','failed'].includes(String(value.after))) ||
     !validId(value.executor) || !validExecutorArgv(value.argv) || !value.argv.includes('{revision}') ||
@@ -27,7 +37,9 @@ export function loadTaskPolicies(file: string | undefined, workspace: string) {
     for (const [name, stages] of Object.entries(profiles)) {
       if (!validId(name) || !Array.isArray(stages) || stages.length < 2 || stages.length > 16)
         throw Error('A named task profile requires 2 to 16 ordered stages.');
-      parsed.set(name, {stages:stages.map(stage)});
+      const steps = stages.map(stage);
+      if (steps.slice(0,-1).some(step => step.action === 'audited_publish')) throw Error('Audited publication must be the final stage.');
+      parsed.set(name, {stages:steps});
     }
     policies.set(bot, parsed);
   }

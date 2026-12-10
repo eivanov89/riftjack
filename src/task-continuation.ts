@@ -6,7 +6,8 @@ import { PublicError } from './errors.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
 export type TaskScope = Pick<BackgroundTarget, 'room' | 'sender' | 'key' | 'session' | 'thread'> & { bot: string };
-export type Stage = { after: string; action: string; argv?: string[]; executor?: string; room?: string; recipient?: string; timeoutSeconds?: number };
+export type TaskDestination = { repository: string; remote: string; url: string; branch: string; base: string };
+export type Stage = { destination?: TaskDestination; after: string; action: string; argv?: string[]; executor?: string; room?: string; recipient?: string; timeoutSeconds?: number };
 export type TaskProfile = { stages: Stage[] };
 export type Receipt = { scope: TaskScope; task: string; source: string; revision: string; outcome: string };
 type Task = { id: string; scope: TaskScope; profile: string; authorization: TaskProfile; branch: string;

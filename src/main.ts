@@ -1,3 +1,4 @@
+import { publishVerifiedTask } from './publish.js';
 import { loadTaskPolicies } from './task-policy.js';
 import { TaskWorkflows } from './task-workflows.js';
 import { ExecutorJobs } from './executor-jobs.js';
@@ -412,7 +413,14 @@ async function main() {
     const profiles = taskPolicies.get(account.userId);
     const workflows = (profiles || existsSync(taskFile)) ? new TaskWorkflows(taskFile, account.userId, access.owner,
       profiles ?? new Map(), policy, target => authorized(target.sender) && botConfig.sandbox !== 'read-only' &&
-        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session) : undefined;
+        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session,
+      async (request, target, signal, recovery, check) => {
+        await publishVerifiedTask(request,botConfig.workspace,publication,signal,async () => {
+          if (stopping || restart.pending || !await isPrivateRoom(client,target.room,account.userId,access.owner,authorized))
+            throw new PublicError('Task publication lost access to the owner conversation.');
+          await check();
+        },recovery);
+      }) : undefined;
     const executorFile = join(dir, 'executor-jobs.json');
     const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
