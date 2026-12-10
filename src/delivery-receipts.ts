@@ -6,7 +6,7 @@ import type { BackgroundTarget } from './background-tasks.js';
 
 type Receipt = { id: string; scope: BackgroundTarget; kind: string; fingerprint: string; created: number;
   status: 'sent' | 'uncertain' | 'not_sent'; result: string };
-export type ScopedReceipts = { run(id: string, content: string, send: () => Promise<string>): Promise<string>; read(id?: string): string };
+export type ScopedReceipts = { run(id: string, content: string, send: () => Promise<string>, retryUncertain?: boolean): Promise<string>; read(id?: string): string };
 const same = (a: BackgroundTarget, b: BackgroundTarget) => (['room', 'sender', 'thread', 'key', 'session'] as const).every(k => a[k] === b[k]);
 export const deliveryId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 
@@ -72,20 +72,23 @@ export class DeliveryReceipts {
         const describe = (r: Receipt) => ({ id: r.id, status: r.status, created: r.created, result: JSON.parse(r.result) });
         return JSON.stringify(id ? describe(matches[0]) : matches.slice(-20).reverse().map(describe));
       },
-      run: (id, content, send) => {
+      run: (id, content, send, retryUncertain = false) => {
         if (!deliveryId(id)) throw new PublicError('Supply a unique delivery id (1–80 letters, digits, underscore or hyphen).');
         const fingerprint = createHash('sha256').update(content).digest('hex');
         const previous = this.records.find(r => visible(r) && r.id === id) ?? this.archived(scope, kind, id);
         if (previous) {
           if (previous.fingerprint !== fingerprint) throw new PublicError('This delivery id was already used with different content.');
-          return this.pending.get(previous) ?? Promise.resolve(previous.result);
+          const pending = this.pending.get(previous);
+          if (pending || !retryUncertain || previous.status !== 'uncertain') return pending ?? Promise.resolve(previous.result);
         }
-        this.archiveCompleted();
-        if (this.records.length >= 1000) throw new PublicError('Delivery receipt index is full of pending or uncertain outcomes. Inspect those outcomes before sending; no retained id was evicted.');
-        const receipt: Receipt = { id, kind, scope: { ...scope }, fingerprint, created: Date.now(), status: 'uncertain',
+        if (!previous) this.archiveCompleted();
+        if (!previous && this.records.length >= 1000) throw new PublicError('Delivery receipt index is full of pending or uncertain outcomes. Inspect those outcomes before sending; no retained id was evicted.');
+        const receipt: Receipt = previous ?? { id, kind, scope: { ...scope }, fingerprint, created: Date.now(), status: 'uncertain',
           result: JSON.stringify({ delivery_id: id, status: 'uncertain', note: 'Delivery was admitted but its outcome is not recorded. Inspect the destination; this id will never be automatically resent.' }) };
-        this.records.push(receipt);
-        try { this.save(); } catch (error) { this.records.pop(); throw error; }
+        if (!previous) {
+          this.records.push(receipt);
+          try { this.save(); } catch (error) { this.records.pop(); throw error; }
+        }
         const result = Promise.resolve().then(async () => {
           try {
             const value = JSON.parse(await send());

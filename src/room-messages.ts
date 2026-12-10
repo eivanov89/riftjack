@@ -1,3 +1,4 @@
+import { CASE_HANDOFF, isHandoff, type CaseHandoffs, type Handoff } from './case-handoffs.js';
 import type { ScopedReceipts } from './delivery-receipts.js';
 import { createHash } from 'node:crypto';
 import type { BackgroundTarget } from './background-tasks.js';
@@ -13,10 +14,10 @@ class DestinationUnavailable extends PublicError {}
 // Use explicit recipients in groups; mention=true selects the sole peer in a pair room.
 export type MessageRequest = { action: 'list' }
   | { action: 'continue_private'; text: string; id: string }
-  | { action: 'send'; room: string; text: string; id: string; mention?: boolean; mentions?: string[] }
+  | { action: 'send'; room: string; text: string; id: string; mention?: boolean; mentions?: string[]; handoff?: Handoff }
   | { action: 'receive_attachment'; room: string; event_id: string }
   | { action: 'send_files'; room: string; id: string; files: { path: string; name?: string }[]; outbox: string };
-export type MessageAction = (request: MessageRequest, signal: AbortSignal) => Promise<string>;
+export type MessageAction = (request: MessageRequest, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
 export type RoomMessageTool = (input: unknown, signal: AbortSignal, outbox?: string) => Promise<string>;
 
 export function linkedRoomMessages(links: ConversationLinks, bot: string,
@@ -24,13 +25,16 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     allowed(room: string, sender: string): Promise<boolean>;
     stopping(): boolean;
     continuePrivate?(id: string, target: BackgroundTarget, message: string): void;
+    handoffs?: CaseHandoffs;
+    evidenceTag?(room: string, body: string): string | undefined;
+    sendHandoff?(room: string, content: object, transaction: string, authorize: () => Promise<void>): Promise<string>;
     send(room: string, content: { msgtype: 'm.text'; body: string; format?: 'org.matrix.custom.html'; formatted_body?: string; 'm.mentions': { user_ids: string[] }; [GRANT]?: ReturnType<ConversationLinks['reserve']> | ReturnType<ConversationLinks['reserveMentions']> }): Promise<string>;
     read?(room: string, eventId: string): Promise<MatrixEvent | undefined>;
     receive?(event: MatrixEvent, key: string, signal: AbortSignal, authorize: () => Promise<void>): Promise<IncomingAttachment>;
     maxBytes?: number;
     sendFiles?(room: string, files: OutgoingAttachment[], signal: AbortSignal, authorize: () => Promise<void>): Promise<void>;
   }): MessageAction {
-  return async (request, signal) => {
+  return async (request, signal, store) => {
     // The agent's own DM with the same human is also a destination, so a result
     // that arrived in a shared room can be returned where the human asked for it.
     const home = links.agent(bot)?.home;
@@ -106,14 +110,42 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     if (request.mention && peers.length !== 1) throw new PublicError('Select recipients with mentions in a room with more than two agents.');
     const recipients = request.mention ? peers : [...new Set(request.mentions ?? [])];
     if (!recipients.every(id => peers.includes(id))) throw new PublicError('Only other agents of this shared room can be mentioned.');
+    if (request.handoff) {
+      const { handoffs, sendHandoff } = transport;
+      if (!handoffs || !sendHandoff || request.mentions?.length !== 1 || request.mention !== undefined
+        || Buffer.byteLength(request.text) > 2500 || /[\x00-\x08\x0b-\x1f]/.test(request.text)) {
+        throw new PublicError('A configured handoff requires one explicit recipient and up to 2500 UTF-8 bytes of text.');
+      }
+      if (request.text.startsWith('!exec ')) throw new PublicError('A report handoff cannot start with an executor command.');
+      const handoff = request.handoff, recipient = recipients[0];
+      const prepared = handoffs.prepare(bot, request.room, recipient, handoff, request.text);
+      const id = prepared.grant.id;
+      const deliver = async () => {
+        const entry = handoffs.reserve(bot, request.room, recipient, handoff, request.text, id);
+        const event_id = entry.event ?? await sendHandoff(request.room, {
+          msgtype: 'm.text', body: request.text, 'm.mentions': { user_ids: recipients }, [CASE_HANDOFF]: entry.grant,
+        }, entry.grant.id, async () => {
+          if (context.room !== request.room) await allowed(context.room);
+          await allowed(request.room);
+          handoffs.recheck(entry);
+        });
+        handoffs.confirm(entry.grant.id, event_id);
+        return JSON.stringify({ status: 'sent', room: request.room, event_id, transaction_id: entry.grant.id, handoff: entry.grant });
+      };
+      const fingerprint = JSON.stringify([id, bot, request.room, recipient, handoff.case, handoff.revision, request.text]);
+      return store ? store.run(request.id, fingerprint, deliver, true) : deliver();
+    }
     const grants = recipients.length ? links.reserveMentions(bot, request.room, recipients) : undefined;
     if (recipients.length && !grants) throw new PublicError('Room message withheld: no peer credit is available for all recipients. It is restored when the human next writes to you; select fewer recipients or send without mention.');
     // Use the running client's encryption state. Do not inherit private thread
     // relations, approvals or a human origin from the source room.
     const executorOrigin = request.text.startsWith('!exec ') ? links.executorOrigin(bot, context) : undefined;
+    const content = recipients.length ? mentionContent(request.text, recipients.map(id => ({ id, name: links.displayName(id) })))
+      : { msgtype: 'm.text' as const, body: request.text };
+    const dispatch = transport.evidenceTag?.(request.room, content.body);
     const eventId = await transport.send(request.room, {
-      ...(recipients.length ? mentionContent(request.text, recipients.map(id => ({ id, name: links.displayName(id) })))
-        : { msgtype: 'm.text' as const, body: request.text }),
+      ...(dispatch && { 'riftjack.case_dispatch': dispatch }),
+      ...content,
       'm.mentions': { user_ids: recipients },
       ...(links.room(bot, request.room) && { [PEER_FIELD]: links.announcement(bot, request.room) }),
       ...(grants && { [GRANT]: grants.length === 1 ? grants[0] : grants }),
@@ -171,18 +203,23 @@ export function roomMessageDelivery(send: MessageAction, receipts?: () => Scoped
       const files = r.files.map(file => ({ path: file.path as string, ...(file.name !== undefined && { name: file.name as string }) }));
       return attempt(r.id, { action: 'send_files', room: r.room as string, id: r.id, files, outbox }, signal);
     }
-    if (r.action !== 'send' || Object.keys(r).some(k => !['action', 'room', 'text', 'id', 'mention', 'mentions'].includes(k)) ||
+    if (r.action !== 'send' || Object.keys(r).some(k => !['action', 'room', 'text', 'id', 'mention', 'mentions', 'handoff'].includes(k)) ||
         typeof r.room !== 'string' || !/^![^\s:]+:[^\s]+$/.test(r.room) ||
         typeof r.text !== 'string' || !r.text.trim() || Buffer.byteLength(r.text, 'utf8') > (r.mention || r.mentions !== undefined ? 6000 : 8000) ||
         typeof r.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(r.id) || (r.mention !== undefined && typeof r.mention !== 'boolean') ||
         (r.mentions !== undefined && (!Array.isArray(r.mentions) || !r.mentions.length || r.mentions.length > PEER_CREDIT ||
           !r.mentions.every(id => typeof id === 'string' && /^@[^\s:]+:[^\s]+$/.test(id)))) ||
+        (r.handoff !== undefined && (!isHandoff(r.handoff) || !Array.isArray(r.mentions) || r.mentions.length !== 1)) ||
         (r.mention !== undefined && r.mentions !== undefined)) {
       // A mentioning message must fit whole into the notice that quotes it.
       throw new PublicError('Use action=list, or action=send with room, text (up to 8000 UTF-8 bytes, or 6000 with mention), a unique id (letters, digits, underscore or hyphen; up to 80 characters) and optional mentions (recipient Matrix IDs), or mention=true for a two-agent room.');
     }
     const request: MessageRequest = { action: 'send', room: r.room, text: r.text, id: r.id, ...(r.mention && { mention: true }),
       ...(r.mentions !== undefined && { mentions: [...r.mentions as string[]] }) };
+    if (isHandoff(r.handoff)) {
+      const { case: caseId, phase, revision, round } = r.handoff;
+      return attempt(r.id, { ...request, handoff: { case: caseId, phase, revision, ...(round && { round }) } }, signal);
+    }
     return attempt(r.id, request, signal);
   };
   async function attempt(id: string, request: MessageRequest, signal: AbortSignal) {
@@ -193,13 +230,15 @@ export function roomMessageDelivery(send: MessageAction, receipts?: () => Scoped
     const store = await receipts?.();
     signal.throwIfAborted();
     const previous = attempts.get(id);
+    const handoff = request.action === 'send' && request.handoff;
     if (previous) {
       if (previous.content !== content) throw new PublicError('This message id was already used with different content.');
-      return previous.result;
+      if (!handoff) return previous.result;
     }
-    if (attempts.size >= 32) throw new PublicError('Room message limit reached for this turn.');
+    if (!previous && attempts.size >= 32) throw new PublicError('Room message limit reached for this turn.');
     const result = Promise.resolve().then(() => {
       signal.throwIfAborted();
+      if (handoff) return send(request, signal, store);
       return store ? store.run(id, content, () => send(request, signal)) : send(request, signal);
     });
     attempts.set(id, { content, result });

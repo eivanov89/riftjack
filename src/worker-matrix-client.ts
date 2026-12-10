@@ -11,8 +11,31 @@ const RETRY_BATCH_SIZE = 50;
 export class WorkerMatrixClient extends RateLimitedMatrixClient {
   inbox?: (room: string, event: any) => Promise<void>;
   protocol?: (room: string, event: any) => Promise<void>;
+  evidence?: {
+    room: string;
+    loadSettled: (limit: number) => Set<string>;
+    saveSettled: (events: string[]) => void;
+    observe: (event: any, awaiting: (request: string) => boolean) => Promise<boolean>;
+  };
   private decrypted = new WeakSet<object>();
   private failures?: FailedDecryption[];
+  private settledOriginals?: Set<string>;
+
+  private awaitingEvidence(room: string, id: string) {
+    return !this.settledOriginals?.has(id) && !!this.failures?.some(item => item.room === room && item.event === id);
+  }
+
+  private async checkpointEvidenceLookup(settled?: string) {
+    if (!this.evidence || !this.settledOriginals) return;
+    const room = this.evidence.room;
+    // Persist only settled IDs the ordinary journal still has to retry. Update
+    // in-memory authority after the write so a failed admission can be replayed.
+    const events = (await this.failedDecryptions()).filter(item => item.room === room &&
+      (item.event === settled || this.settledOriginals!.has(item.event))).map(item => item.event);
+    if (events.length === this.settledOriginals.size && events.every(id => this.settledOriginals!.has(id))) return;
+    this.evidence.saveSettled(events);
+    this.settledOriginals = new Set(events);
+  }
 
   private async failedDecryptions() {
     if (this.failures) return this.failures;
@@ -88,6 +111,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
     const emit = emitFn ?? (async (type: string, ...args: any[]) => { this.emit(type, ...args); });
     const pendingBefore = (await this.failedDecryptions()).length;
+    this.settledOriginals ??= this.evidence?.loadSettled(MAX_FAILED_DECRYPTIONS);
     let retried = false;
     const retry = async () => {
       if (retried) return;
@@ -101,6 +125,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     // The SDK processes to-device room keys before room timelines. Also retry
     // on the first sync after restart, when the key may already be stored.
     if (pendingBefore || raw?.to_device?.events?.length) await retry();
+    await this.checkpointEvidenceLookup();
   }
 
   protected override async startSyncInternal() {
@@ -143,7 +168,14 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
   private async admit(type: string, ...args: any[]) {
     if (type === 'room.decrypted_event' && args[1] && typeof args[1] === 'object') this.decrypted.add(args[1]);
     if (type === 'room.message' || (type === 'room.event' && args[1]?.type !== 'm.room.message')) {
-      if (this.decrypted.has(args[1])) await this.protocol?.(args[0], args[1]);
+      if (this.decrypted.has(args[1])) {
+        if (this.evidence && args[0] === this.evidence.room) {
+          const room = args[0], id = args[1].event_id;
+          const settled = await this.evidence.observe(args[1], request => this.awaitingEvidence(room, request));
+          if (settled && this.awaitingEvidence(room, id)) await this.checkpointEvidenceLookup(id);
+        }
+        await this.protocol?.(args[0], args[1]);
+      }
       if (type === 'room.message' || args[1]?.type === 'm.reaction') await this.inbox?.(args[0], args[1]);
     }
     this.emit(type, ...args);
