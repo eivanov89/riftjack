@@ -90,6 +90,7 @@ type Options = {
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
+  resumeTaskBranch?: (input: unknown, target: BackgroundTarget & {event:string}, signal: AbortSignal) => Promise<string>;
   taskBranch?: (input: unknown, origin: BackgroundTarget & { event: string }, signal: AbortSignal) => Promise<string>;
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
   // Account usage and limits of the engine.
@@ -130,7 +131,7 @@ function originatingHuman(room: string, event: MatrixEvent) {
 
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
-  branchGrant?: { live: boolean };
+  branchGrant?: { live: boolean; receipt: boolean };
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
@@ -816,7 +817,7 @@ export class Bridge {
         const includeRestart = verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
             o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session;
         const inputs = requestEvent === event && batch.length ? batch : [requestEvent];
-        const branchGrant = { live: !includeRestart && !replayingAttempt &&
+        const branchGrant = { receipt: !!background && requestEvent === event && !includeRestart && !replayingAttempt, live: !includeRestart && !replayingAttempt &&
           inputs.every(input => originatingHuman(room, input)?.sender === o.owner) };
         current.branchGrant = branchGrant;
         const turnLifetime = new AbortController();
@@ -902,6 +903,8 @@ export class Bridge {
             const action = (input as { action?: string } | null)?.action;
             if (o.taskBranch && (action === 'publish_task_branch' || action === 'finish_task_branch')) {
               if (o.isStopping?.()) throw new PublicError('The connector is stopping.');
+              if (taskBranches && branchGrant.receipt && o.resumeTaskBranch && o.executorJobs!.permitted(origin.sender))
+                return o.resumeTaskBranch(input, origin, signal);
               if (!taskBranches || !branchGrant.live || !o.executorJobs!.permitted(origin.sender)) throw new PublicError('Task branches require a fresh owner request.');
               return o.taskBranch(input, origin, signal);
             }
@@ -1281,6 +1284,7 @@ export class Bridge {
       // Withdraw the turn's host grant before the backend can act on mixed input.
       // A steering acknowledgement can be lost even after the input was accepted.
       const grant = active.branchGrant;
+      if (grant && active.running) grant.receipt = false;
       const mixed = active.running && grant?.live && (room !== active.room || originatingHuman(room, event)?.sender !== o.owner);
       if (mixed) grant.live = false;
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,

@@ -600,3 +600,42 @@ test('owner-started build admits one exact supervised review across forged resul
   await flow.pump(jobs); await jobs.pump();
   assert.equal(f.sent.length,2);
 });
+
+test('failed build resumes its binding, validates the fix and closes it from the final receipt', async t => {
+  const {TaskWorkflows} = await import('../src/task-workflows.js');
+  const f = setup(t), head = 'a'.repeat(40), fixed = 'b'.repeat(40);
+  const run = (after:string, name:string) => ({after,action:'supervised_run',executor:'build',
+    argv:['/opt/demo/' + name,'{revision}'],timeoutSeconds:60});
+  const profile = {stages:[run('owner','test'), {after:'failed',action:'publish_task_branch'},
+    run('branch_updated','test'), run('succeeded','review'), {after:'succeeded',action:'finish_task_branch'}]};
+  const open = () => new TaskWorkflows(join(f.dir,'tasks.json'),bot,human,new Map([['repair',profile]]),
+    loadExecutorClients(f.file,f.workspace).get(bot),() => true);
+  let flow = open(), jobs = f.open(), effects = 0;
+  f.io.taskAllowed = (id,target) => flow.permitsJob(id,target);
+  flow.command('!task start repair feature/demo ' + head,origin,'$start');
+  const complete = async (state:string) => {
+    await flow.pump(jobs); await jobs.pump();
+    const op = f.sent.at(-1)!.content['riftjack.executor_request'];
+    await jobs.receive(room,{type:'m.room.message',sender:host,event_id:'$observation',content:{msgtype:'m.text',
+      'm.relates_to':{rel_type:'m.thread',event_id:'$submission'},
+      'riftjack.executor_observation':{...op,state,sequence:1,request:'$submission'}}});
+    return '$timer-' + f.notices.at(-1)!.id;
+  };
+  const publish = (event:string, action:string, branch:string, expectedTip:string) =>
+    flow.branch(jobs,{action,branch,head:fixed},origin,event,new AbortController().signal,async tip => {
+      assert.equal(tip,expectedTip); effects++; return 'confirmed';
+    });
+  const failed = await complete('failed');
+  await assert.rejects(publish('$timer-other','publish_task_branch','feature/demo',head));
+  await assert.rejects(publish(failed,'publish_task_branch','feature/other',head));
+  await publish(failed,'publish_task_branch','feature/demo',head);
+  flow = open(); jobs = f.open();
+  await assert.rejects(publish(failed,'publish_task_branch','feature/demo',head));
+  await complete('succeeded');
+  const reviewed = await complete('succeeded');
+  await publish(reviewed,'finish_task_branch','feature/demo',fixed);
+  await assert.rejects(publish(reviewed,'finish_task_branch','feature/demo',fixed));
+  assert.equal(effects,2);
+  assert.equal(f.sent.length,3);
+  assert.ok(f.sent.at(-1)!.content.body.includes(fixed));
+});

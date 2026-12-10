@@ -148,3 +148,14 @@ if (process.argv[4] === 'running') setTimeout(() => process.exit(1), 10000);
     }
     assert.equal(existsSync(join(dir, 'expired')), false, 'The call waited for the descendant to close its pipes');
   });
+
+test('a continuation invokes only the existing-binding protocol with a pinned remote tip', async () => {
+  const calls: string[][] = [];
+  const publish = taskBranchAction('/trusted/helper', '/workspace', '@bot:example.org', origin.sender,
+    async (_file,args) => { calls.push(args); return JSON.stringify({branch:request.branch,sha:request.head,closed:false}); });
+  const expected = 'c'.repeat(40);
+  await publish(request, origin, undefined, expected);
+  assert.equal(calls[0][0], 'resume_task_branch');
+  assert.equal(calls[0].at(-1), expected);
+  await assert.rejects(publish({...request, expected_tip: expected}, origin));
+});

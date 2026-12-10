@@ -13,6 +13,7 @@ export class TaskWorkflows {
       if (!profile) return;
       const stages = [];
       for (const stage of profile.stages) {
+        if (stage.action !== 'supervised_run') { stages.push(stage); continue; }
         const route = policy?.routes.get(stage.executor!);
         if (!route) return;
         stages.push({...stage, room:route.room, recipient:route.recipient});
@@ -38,11 +39,33 @@ export class TaskWorkflows {
     const id = this.journal.start(this.scope(target), event, profile, revision, branch, event);
     return 'Started task ' + id + ' with profile ' + profile + ' at ' + revision + '.';
   }
+  async branch(jobs: ExecutorJobs, input: unknown, target: BackgroundTarget, delivery: string, signal: AbortSignal,
+    publish: (expectedTip: string, signal: AbortSignal) => Promise<string>) {
+    const {action, branch, head} = (input ?? {}) as Record<string, unknown>;
+    let result: string | undefined;
+    for (const t of this.journal.waiting()) {
+      if (action !== t.action || !this.sessionValid(target)) continue;
+      const used = await this.journal.advance(this.scope(target), t.id, t.source, source => {
+        const receipt = jobs.taskReceipt(source);
+        return receipt?.delivery === delivery ? receipt : undefined;
+      }, async (request, revoked) => {
+        if (branch !== request.branch || typeof head !== 'string' || (action === 'finish_task_branch' && head !== request.revision))
+          throw new PublicError('Task branch or revision differs from the authorized operation.');
+        const lifetime = AbortSignal.any([signal, revoked]);
+        lifetime.throwIfAborted();
+        result = await publish(request.revision, lifetime);
+        return {source:request.id, revision:head, outcome:'branch_updated'};
+      });
+      if (used && result !== undefined) return result;
+    }
+    throw new PublicError('No verified task receipt authorizes this branch operation.');
+  }
   async pump(jobs: ExecutorJobs) {
     for (const t of this.journal.waiting()) {
       if (!this.sessionValid(t.scope)) { this.journal.revoke(t.scope); continue; }
-      await this.journal.advance(t.scope, t.id, t.source, source => t.cursor === 0 ?
-        {scope:t.scope, task:t.id, source, revision:t.revision, outcome:'owner'} : jobs.taskReceipt(source),
+      if (t.action !== 'supervised_run') continue;
+      await this.journal.advance(t.scope, t.id, t.source, source => t.cursor === 0 || t.outcome === 'branch_updated' ?
+        {scope:t.scope, task:t.id, source, revision:t.revision, outcome:t.outcome ?? 'owner'} : jobs.taskReceipt(source),
         async request => ({source:jobs.taskRun(request), revision:request.revision}));
     }
   }

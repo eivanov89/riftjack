@@ -399,3 +399,18 @@ For a model-free example with an existing executor checkout in `projects/demo`,
 use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`
 for the first command and `["/usr/bin/git","-C","projects/demo","show","--stat","--oneline","{revision}"]`
 for the review. The second job inspects exactly the object that passed the first.
+
+A profile can include `{"after":"failed","action":"publish_task_branch"}`
+after a supervised build. In the verified result turn, the agent can fix the
+build, commit and call the existing branch tool with the new head, original
+base and the branch selected at task start. The next supervised stage uses
+`"after":"branch_updated"` to validate the confirmed head. A final successful
+review may authorize `{"after":"succeeded","action":"finish_task_branch"}`.
+
+The configured helper must implement `resume_task_branch` and
+`resume_finish_task_branch`. Each takes the original scope, branch, candidate
+head, original base and the receipt's expected remote tip. Under the same lock
+as ordinary publication, require an existing open binding, check ancestry and
+the leased remote tip, then return JSON with `branch`, `sha` and `closed`.
+Preserve the result of an identical retry. A helper that has only the ordinary
+owner operations must reject the new operation names.
