@@ -99,7 +99,7 @@ type Options = {
   compaction?: (phase: CompactionPhase, context: { room: string; sender: string }) => Promise<void>;
   linkedSession?: (room: string, event: MatrixEvent) => string;
   toolConversation?: (selection: ToolConversation, source: ToolContext, signal: AbortSignal) => Promise<ToolContext>;
-  decoratePrompt?: (room: string, event: MatrixEvent, prompt: string, steering?: boolean) => string;
+  decoratePrompt?: (room: string, event: MatrixEvent, prompt: string, steering?: boolean, supplemental?: () => void) => string;
   promptDelivered?: () => void;
   // Unfinished background work of the conversation this restart notice is delivered in.
   restartContext?: (room: string, event: MatrixEvent, key: string, session: string) => string | undefined;
@@ -127,9 +127,14 @@ function originatingHuman(room: string, event: MatrixEvent) {
     ? { sender: event.sender, room } : undefined;
 }
 
+function originatingSender(event: MatrixEvent): string | undefined {
+  return event.type === 'm.room.message' && event.content && !isConnectorInput(event) ? event.sender : undefined;
+}
+
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
   branchGrant?: { live: boolean };
+  originatingSender?: string;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
@@ -808,6 +813,7 @@ export class Bridge {
         const branchGrant = { live: !includeRestart && !replayingAttempt &&
           inputs.every(input => originatingHuman(room, input)?.sender === o.owner) };
         current.branchGrant = branchGrant;
+        current.originatingSender = includeRestart || replayingAttempt ? undefined : originatingSender(requestEvent);
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
         // a previous turn's output. The transport reports each delivered part.
@@ -908,7 +914,7 @@ export class Bridge {
                 if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Use only action and optional id.');
                 return o.detachedJobs.status(target, request.id);
               }
-              return o.detachedJobs.start(input, target, signal);
+              return o.detachedJobs.start(input, target, signal, current.originatingSender);
             }
             if (selected.conversation && ['start', 'close'].includes(request?.action ?? '')) throw new PublicError('Selected-conversation runs require connector-owned operations.');
             return o.detached!(input, selected.context, signal, interact, async () => {
@@ -978,7 +984,7 @@ export class Bridge {
           },
         };
         let modelPrompt = next.prompt.startsWith('!') ? next.prompt
-          : o.decoratePrompt?.(room, next.event, next.prompt) ?? next.prompt;
+          : o.decoratePrompt?.(room, next.event, next.prompt, false, () => { current.originatingSender = undefined; }) ?? next.prompt;
         if (next.event.content?.[NOTICE] === 'restart' && !o.decoratePrompt) {
           modelPrompt = 'Connector restart notice (not a human message):\n' + modelPrompt;
         }
@@ -1269,6 +1275,8 @@ export class Bridge {
       await this.authorize(room, active);
       // Withdraw the turn's host grant before the backend can act on mixed input.
       // A steering acknowledgement can be lost even after the input was accepted.
+      const original = active.originatingSender;
+      if (active.running && originatingSender(event) !== active.originatingSender) active.originatingSender = undefined;
       const grant = active.branchGrant;
       const mixed = active.running && grant?.live && (room !== active.room || originatingHuman(room, event)?.sender !== o.owner);
       if (mixed) grant.live = false;
@@ -1276,6 +1284,8 @@ export class Bridge {
         active.backendKey, active.controller.signal, active.sender, attachments);
       if (!accepted) {
         if (mixed && active.running && active.branchGrant === grant) grant.live = true;
+        // A definitive refusal queues the input without adding it to this turn.
+        if (active.running) active.originatingSender = original;
         if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);
         active.followups.push({ prompt, event, attachments });
       }

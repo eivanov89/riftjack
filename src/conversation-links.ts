@@ -591,7 +591,7 @@ export class ConversationLinks {
     delete log.backlog[bot];
     this.saveHistory();
   }
-  prompt(bot: string, room: string, event: MatrixEvent, prompt: string, steering = false): string {
+  prompt(bot: string, room: string, event: MatrixEvent, prompt: string, steering = false, supplemental?: () => void): string {
     const trigger = event.content?.[AGENT_TRIGGER], notice = event.content?.[NOTICE];
     const shared = this.room(bot, room);
     const shownBefore = !!trigger && !!shared && this.shownBefore(bot, room, trigger.events?.length ? trigger.events : [trigger.event]);
@@ -614,6 +614,7 @@ export class ConversationLinks {
       remainingMessages += batch.remaining;
     }
     if (!steering) this.deliveries.set(bot, delivery);
+    if (unread.length || connectorNotes.length) supplemental?.();
     return 'Matrix message context:\n'
       // A background result or timer is written by the connector; reaction feedback describes the human's reaction.
       + JSON.stringify({ room, visibility: shared ? 'shared' : 'private',

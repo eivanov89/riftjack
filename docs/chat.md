@@ -198,7 +198,7 @@ The connector uses the Codex App Server JSONL protocol over private stdio pipes,
 
 ## Confirmations and answers
 
-With the default `CODEX_APPROVALS_REVIEWER=user`, the Codex bot forwards command approvals, file-change approvals (with the available diff), turn-scoped permission requests, agent questions, and standard MCP form/URL requests to the active encrypted DM or thread. With `CODEX_APPROVALS_REVIEWER=auto_review`, Codex reviews eligible escalation requests automatically; any remaining interactive requests still use Matrix. See [automatic approval configuration](setup.md#configuration-values-and-automatic-approval). Connector-owned publication, detached-run and explicit confirmation tools retain human confirmation. Each Matrix request has a random, single-use ID. When exactly one request is pending in this conversation, you can omit its ID:
+With the default `CODEX_APPROVALS_REVIEWER=user`, the Codex bot forwards command approvals, file-change approvals (with the available diff), turn-scoped permission requests, agent questions, and standard MCP form/URL requests to the active encrypted DM or thread. With `CODEX_APPROVALS_REVIEWER=auto_review`, Codex reviews eligible escalation requests automatically; any remaining interactive requests still use Matrix. See [automatic approval configuration](setup.md#configuration-values-and-automatic-approval). Connector-owned confirmations follow their own policy. The host can preapprove specific [detached launch commands](configuration.md#detached-launch-approval). Each Matrix request has a random, single-use ID. When exactly one request is pending in this conversation, you can omit its ID:
 
 ```text
 !approve

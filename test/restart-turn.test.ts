@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, NOTICE, RESTART_PROMPT, sessionKey, type MatrixEvent } from '../src/bridge.js';
+import { createRunApprovalJobs } from '../src/decision-jobs.js';
+import { DetachedRuns } from '../src/detached-runs.js';
 import { State } from '../src/state.js';
 
 const room = '!home:example.com', sender = '@alice:example.com', bot = '@bot:example.com';
@@ -49,6 +51,37 @@ test('recovering an unfinished human message consumes the notice without a secon
   assert.equal(f.prompts.length, 1); assert.match(f.prompts[0], /continue/);
   assert.ok(f.prompts[0].endsWith(RESTART_PROMPT));
   assert.equal(f.contexts[0].content?.[NOTICE], undefined);
+});
+
+test('a restart instruction merged into a human turn carries no standing grant', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-origin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runs = new DetachedRuns(join(dir, 'runs'), dir, { notify() {}, processTable: () => [] },
+    { owner: sender, prefixes: [[process.execPath]] });
+  const outcomes: string[] = [];
+  let decision = gate(), prompts = 0;
+  const jobs = createRunApprovalJobs(join(dir, 'jobs.json'), {
+    valid: () => true, authorize: async () => {}, notify: () => decision.resolve(), timeoutMs: 2000,
+    send: async () => { prompts++; decision.resolve(); }, report: error => { throw error; },
+  }, runs);
+  t.after(() => jobs.stop());
+  const f = fixture(t, { detachedJobs: jobs, detached: async () => assert.fail('Expected a durable operation'),
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      decision = gate();
+      const operation = JSON.parse(await hooks!.detached!({ action: 'start', cwd: dir, label: 'Check', argv: [process.execPath, '--version'] }, signal));
+      await decision.promise;
+      outcomes.push(JSON.parse(jobs.status({ room, sender, key, session: 'session' }, operation.operation_id)).state);
+      return 'Done';
+    } });
+  f.bridge.capture(room, event());
+  await f.bridge.recoverMessages();
+  assert.deepEqual(outcomes, ['awaiting_approval']);
+  decision = gate();
+  await f.bridge.handle(room, event('$deny', '!deny'));
+  await decision.promise;
+  await f.bridge.handle(room, event('$next'));
+  assert.deepEqual(outcomes, ['awaiting_approval', 'prepared']);
+  assert.equal(prompts, 1);
 });
 
 test('background result gets the pending restart notice instead of a separate turn', async t => {

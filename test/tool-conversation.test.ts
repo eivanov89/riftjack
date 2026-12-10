@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { Bridge, type MatrixEvent } from '../src/bridge.js';
+import { AGENT_TRIGGER, Bridge, type MatrixEvent } from '../src/bridge.js';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { linkedToolConversation, splitToolConversation, type ToolContext } from '../src/tool-conversation.js';
 import { createConfirmationJobs, createRunApprovalJobs } from '../src/decision-jobs.js';
@@ -168,14 +168,15 @@ test('without linked routing an explicit selector fails before delegated work', 
   assert.equal(delegated, 1);
 });
 
-for (const kind of ['confirmation', 'publication', 'detached'] as const) test(`${kind} review, decision and notification stay in the selected private conversation`, async t => {
+for (const scenario of ['confirmation', 'publication', 'detached', 'peer-detached', 'owner-detached', 'observed-detached', 'noted-detached'] as const) test(`${scenario} decision and notification stay in the selected private conversation`, async t => {
+  const kind = scenario === 'confirmation' || scenario === 'publication' ? scenario : 'detached';
   const f = linkedToolsFixture(t), sent: BackgroundTarget[] = [], notified: BackgroundTarget[] = [];
   const options: Pick<ApprovalJobOptions, 'timeoutMs' | 'valid' | 'authorize' | 'send' | 'notify' | 'report'> = {
     timeoutMs: 5000, valid: destination => f.state.session(destination.key).codex === destination.session,
     authorize: async () => {}, send: async (destination, _request, _text, controls) => { controls.bind('$review'); sent.push(destination); },
     notify: (_id, destination) => { notified.push(destination); }, report: e => { throw e; },
   };
-  const runs = new DetachedRuns(join(f.dir, 'runs'), f.dir, { notify() {}, processTable: () => [] });
+  const runs = new DetachedRuns(join(f.dir, 'runs'), f.dir, { notify() {}, processTable: () => [] }, { owner, prefixes: [[process.execPath, ...(scenario === 'detached' ? ['--version'] : [])]] });
   const jobs = kind === 'confirmation' ? createConfirmationJobs(join(f.dir, 'jobs.json'), options)
     : kind === 'detached' ? createRunApprovalJobs(join(f.dir, 'jobs.json'), options, runs)
     : new PublicationJobs(join(f.dir, 'jobs.json'), { ...options,
@@ -184,6 +185,8 @@ for (const kind of ['confirmation', 'publication', 'detached'] as const) test(`$
   let id = '', turn = 0;
   const bridge = new Bridge({ botId: bot, owner, kind: 'codex', since: 0, state: f.state, timeoutMs: 5000,
     linkedSession: (room, e) => f.links.key(bot, room, e), isAuthorized: s => s === owner, isPrivateRoom: async () => true,
+    decoratePrompt: (room, event, prompt, steering, supplemental) => f.links.prompt(bot, room, event, prompt, steering, supplemental),
+    promptDelivered: () => f.links.acknowledge(bot),
     toolConversation: (selection, source, s) => linkedToolConversation(f.links, bot, source, selection, s, access),
     ...(kind === 'confirmation' ? { confirmationJobs: jobs } : kind === 'detached' ? { detachedJobs: jobs,
       detached: (input: unknown, context: ToolContext, s: AbortSignal) => runs.action(input, target(context), s, async () => ({}), async () => {}) }
@@ -206,7 +209,24 @@ for (const kind of ['confirmation', 'publication', 'detached'] as const) test(`$
     },
   });
   t.after(async () => { bridge.stop(); jobs.stop(); await new Promise(r => setImmediate(r)); });
-  await bridge.handle(shared, event()); await until(() => sent.length === 1);
+  if (scenario === 'observed-detached') assert.ok(f.links.observe(bot, shared, { ...event(null, '$observation'), sender: peer }));
+  if (scenario === 'noted-detached') {
+    // A bot's own observed message initializes the room log without adding unread peer text.
+    assert.ok(f.links.observe(bot, shared, { ...event(null, '$prior'), sender: bot }));
+    f.links.note(bot, shared, 'Delivery update');
+  }
+  const source = event();
+  if (scenario === 'peer-detached') source.content![AGENT_TRIGGER] = { agent: peer, event: '$peer' };
+  if (scenario === 'peer-detached') await bridge.handleAgentMention(shared, source);
+  else await bridge.handle(shared, source);
+  if (scenario === 'owner-detached') {
+    await until(() => notified.length === 1);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(notified, [homeTarget]);
+    assert.equal(JSON.parse(jobs.status(homeTarget, id)).state, 'prepared');
+    return;
+  }
+  await until(() => sent.length === 1);
   assert.deepEqual(sent, [homeTarget]); assert.equal(bridge.busy, false);
   const reaction = (sender: string, id: string): MatrixEvent => ({ type: 'm.reaction', sender, event_id: id,
     origin_server_ts: Date.now(), content: { 'm.relates_to': { rel_type: 'm.annotation', event_id: '$review', key: '✅' } } });
