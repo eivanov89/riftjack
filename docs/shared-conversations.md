@@ -32,8 +32,7 @@ room timeline, to choose a different scope explicitly.
 The selected conversation owns new registrations, approval requests and result
 notifications, including after restart. Existing records keep their original
 room and thread: select that scope to read or manage them. This does not move
-records or reuse consent across proposals. Publication still requires its full
-review and human approval; detached launch approval still prepares a launch for
+records or reuse consent across proposals. Publication uses the standing grant only on a fresh owner message in the configured home room. Shared observations can accompany that message. They confer no standing grant of their own. Otherwise the connector applies the usual review or exclusive-grant restriction; detached launch approval still prepares a launch for
 the ordinary command tool and sandbox. `!status`, `!approve` and `!cancel` stay
 in the operation's conversation. The model turn, progress and final reply remain
 in the calling conversation, so private tool results must not be quoted into a

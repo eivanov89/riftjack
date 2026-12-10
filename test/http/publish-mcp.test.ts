@@ -1,8 +1,9 @@
+import { interactivePublication } from '../../src/publication-grant.js';
 import { claudeHelp } from '../fixtures/claude-help.js';
 import { PublicationJobs } from '../../src/publication-jobs.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -47,6 +48,85 @@ test('publication MCP advertises the tool, validates requests, and prevents repl
   assert.equal((await (await post(server, 'anything', 6)).json()).error.code, -32601);
 });
 
+test('the publication MCP registers a PR and restores its saved GitHub result', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'publication-pr-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'jobs.json'), finished = deferred(), executing = deferred(), release = deferred();
+  t.after(() => release.resolve());
+  const target = { room: '!home:example.com', sender: '@alice:example.com', key: 'demo', session: 'one' };
+  const proposal = { repository: '.', remote: 'origin', pull_request: {
+    branch: 'topic', head: 'a'.repeat(40), base_repository: 'project/demo', base: 'main', title: 'Review demo', body: 'Review details. '.repeat(4000),
+  } };
+  const url = 'https://github.com/project/demo/pull/42';
+  let submissions = 0;
+  const options: ConstructorParameters<typeof PublicationJobs>[1] = {
+    timeoutMs: 10000, valid: () => true, authorize: async () => {},
+    execute: async (input, _signal, _interact, authorize) => {
+      assert.deepEqual(input, { ...proposal, pull_request: { ...proposal.pull_request, draft: false } });
+      await authorize();
+      executing.resolve();
+      await release.promise;
+      submissions++;
+      return 'Created pull request ' + url;
+    },
+    send: async () => assert.fail('Unexpected confirmation'),
+    report: error => assert.fail(String(error)), notify: () => finished.resolve(),
+  };
+  const jobs = new PublicationJobs(path, options);
+  t.after(() => jobs.stop());
+  const server = await startPublishMcp((input, signal) => jobs.start(input, target, signal), signal());
+  t.after(() => server.close());
+  const listing = await (await post(server, 'tools/list', 1)).json();
+  const schema = listing.result.tools[0].inputSchema;
+  assert.ok(schema.properties.pull_request);
+  assert.deepEqual(schema.oneOf, ['branch', 'branches', 'pull_request'].map(key => ({ required: [key] })));
+  assert.deepEqual(schema.not, { required: ['pull_request', 'review_base'] });
+  const review_base = { remote: 'upstream', branch: 'main' };
+  const entry = { branch: 'topic', head: proposal.pull_request.head };
+  let requestId = 3;
+  for (const extra of [{ review_base }, { branch: 'topic', review_base }, { branches: [entry], review_base }]) {
+    const invalid = await (await call(server, requestId++, { ...proposal, ...extra })).json();
+    assert.equal(invalid.result.isError, true);
+  }
+  const oversized = { ...proposal, pull_request: { ...proposal.pull_request, base_repository: 'project/' + 'a'.repeat(193) } };
+  const invalidRepo = await (await call(server, requestId++, oversized)).json();
+  assert.equal(invalidRepo.result.isError, true);
+  assert.equal(existsSync(path), false);
+  const response = await (await call(server, 2, proposal)).json();
+  assert.equal(response.result.isError, undefined);
+  const receipt = JSON.parse(response.result.content[0].text);
+  assert.equal(receipt.status, 'preparing');
+  await executing.promise;
+  const active = JSON.parse(readFileSync(path, 'utf8')).jobs[0];
+  assert.equal('body' in active.input.pull_request, false);
+  release.resolve();
+  await finished.promise;
+  const saved = JSON.parse(readFileSync(path, 'utf8')).jobs[0];
+  assert.equal(saved.id, receipt.publication_id);
+  assert.equal('body' in saved.input.pull_request, false);
+  assert.equal(saved.input.pull_request.head, proposal.pull_request.head);
+  assert.equal(saved.state, 'succeeded');
+  assert.ok(saved.result.includes(url));
+  const recovered = new PublicationJobs(path, options);
+  recovered.pump();
+  assert.equal(recovered.confirmationState(target, saved.id), 'succeeded');
+  assert.equal(submissions, 1);
+});
+
+test('publication MCP accepts a full-sized pull request description', async t => {
+  const body = '\u0001'.repeat(64_000);
+  let received: unknown;
+  const server = await startPublishMcp(async input => { received = input; return 'Registered'; }, signal());
+  t.after(() => server.close());
+  const proposal = { repository: '.', remote: 'origin', pull_request: {
+    branch: 'topic', head: 'a'.repeat(40), base_repository: 'project/demo', base: 'main', title: 'Review demo', body,
+  } };
+  const response = await call(server, 1, proposal);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).result.isError, undefined);
+  assert.deepEqual(received, { ...proposal, pull_request: { ...proposal.pull_request, draft: false } });
+});
+
 test('publication MCP requires its task credential and rejects browser, oversized and foreign requests', async t => {
   let calls = 0;
   const server = await startPublishMcp(async () => { calls++; return 'unexpected'; }, signal());
@@ -60,7 +140,7 @@ test('publication MCP requires its task credential and rejects browser, oversize
   assert.equal(foreignHost, 403);
   assert.equal((await call({ ...server, url: server.url + '/other' })).status, 404);
   assert.equal((await fetch(server.url, { headers: server.headers })).status, 405);
-  assert.equal((await post(server, 'tools/list', 1, {}, { body: 'x'.repeat(20_000) })).status, 413);
+  assert.equal((await post(server, 'tools/list', 1, {}, { body: 'x'.repeat(600_000) })).status, 413);
   assert.equal((await (await post(server, 'tools/list', 1, {}, { body: '{' })).json()).error.code, -32700);
   assert.equal(calls, 0);
 });
@@ -165,7 +245,7 @@ if (args.includes('--print')) {
   const bridge = new Bridge({ botId: '@bot:test', kind, owner: config.owner, isAuthorized: () => true,
     isPrivateRoom: async () => true, since: 0, timeoutMs: 10_000, state, run: backend, steer: backend.steer,
     reply: async (_r, _e, text) => { messages.push(text); }, report: () => {},
-    publish: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize),
+    publish: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize, interactivePublication),
     sendAttachments: async (_r, _e, files) => {
       deliveries++;
       assert.match(readFileSync(files[0].path, 'utf8'), new RegExp(f.head));
@@ -210,7 +290,7 @@ for (const approved of [true, false]) test(`MCP batch waits for one approval and
     assert.match(readFileSync(request.attachments![0].path, 'utf8'), /Atomic publication package/);
     ready.resolve(); await decide.promise;
     return { publish: approved };
-  }, async () => {}), signal());
+  }, async () => {}, interactivePublication), signal());
   t.after(() => server.close());
   const schema = (await (await post(server, 'tools/list', 1)).json()).result.tools[0].inputSchema;
   assert.equal(schema.properties.branches.maxItems, 20);
@@ -244,7 +324,7 @@ for (const decision of ['approve', 'deny', 'changed'] as const) test(`connector-
   let result = '';
   const jobs = new PublicationJobs(join(f.root, 'publications.json'), {
     timeoutMs: 10000, valid: () => true, authorize: async () => {},
-    execute: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize),
+    execute: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize, interactivePublication),
     send: async (_target, request, _text, controls) => {
       assert.equal(request.attachments?.length, 1);
       assert.match(readFileSync(request.attachments![0].path, 'utf8'), /Update/);

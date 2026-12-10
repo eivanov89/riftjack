@@ -1,6 +1,6 @@
 import { SAVE_INTENT } from './approval-intent.js';
 
-const connectorApprovals = 'Publication and explicit confirmation tools retain their Matrix approval requirements. Detached launches require Matrix confirmation unless the owner’s host policy covers the request.';
+const connectorApprovals = 'Publication follows the connector’s grant or confirmation policy. Explicit confirmation tools require Matrix approval. Detached launches require Matrix confirmation unless the owner’s host policy covers the request.';
 
 // Guidance for the agent's decision before it asks for approval. This is not
 // a command classifier or an enforcement boundary.

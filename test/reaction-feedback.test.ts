@@ -1,3 +1,4 @@
+import { PublicationJobs } from '../src/publication-jobs.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -241,4 +242,38 @@ test('Grok feedback enters the durable worker queue in the target thread and ded
   queue.close(); queue = new WorkerQueue(path);
   await new WorkerBridge({ ...config, queue }).handle(room, reaction('👍'));
   assert.equal(queue.list().length, 1); assert.equal(queue.list()[0].id, task.id);
+});
+
+for (const timing of ['during acceptance', 'during refusal', 'after refusal']) test('publication authority ' + timing + ' of reaction feedback', async t => {
+  const started = deferred(), release = deferred(), submitted = deferred(), updates: string[] = [];
+  const dir = directory(t), state = new State(join(dir, 'state.json'));
+  let origin: unknown = 'no submission', publish!: () => Promise<string>;
+  const publications = new PublicationJobs(join(dir, 'publications.json'), {
+    valid: () => true, authorize: async () => {}, notify: () => {}, send: async () => {}, timeoutMs: 2000,
+    report: error => { throw error; },
+    execute: async (_input, _signal, _interact, _authorize, _target, humanRequest) => {
+      origin = humanRequest; submitted.resolve(); return 'Publication declined.';
+    },
+  });
+  const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state, publications,
+    isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, reactionTarget: options().read,
+    run: async (_mode, _prompt, key, signal, _sender, _attachments, _interact, action) => {
+      state.update(key, { claude: 'session' });
+      publish = () => action!({ repository: '.', remote: 'origin', branch: 'topic' }, signal);
+      started.resolve(); await release.promise; return 'Done';
+    },
+    steer: async prompt => {
+      updates.push(prompt);
+      if (timing !== 'after refusal') await publish();
+      return timing === 'during acceptance';
+    },
+    reply: async () => {}, report: error => { throw error; } });
+  const task = bridge.handle(room, message()); await started.promise;
+  try {
+    await bridge.handle(room, reaction('👎'));
+    assert.equal(updates.length, 1);
+    if (timing === 'after refusal') await publish();
+    await submitted.promise;
+    assert.deepEqual(origin, timing === 'after refusal' ? { sender: owner, room } : undefined);
+  } finally { release.resolve(); await task; publications.stop(); }
 });

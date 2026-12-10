@@ -6,6 +6,7 @@ import { markdownText } from './manager-format.js';
 import { PublicError, errorMessage } from './errors.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
+export type HumanRequest = Pick<BackgroundTarget, 'sender' | 'room'>;
 export type ApprovalState = 'preparing' | 'awaiting_approval' | 'publishing' | 'executing' | 'succeeded' | 'declined' | 'failed' | 'cancelled' | 'expired' | 'interrupted' | 'approved' | 'prepared' | 'closed';
 type Job = { id: string; target: BackgroundTarget; input: unknown; state: ApprovalState;
   created: number; expires: number; result?: string; notified?: boolean; confirmationId?: string };
@@ -15,6 +16,8 @@ export type ApprovalJobOptions = {
   label: string;
   idField: string;
   validate: (input: unknown) => unknown;
+  interruptedHint?: (input: unknown) => string | undefined;
+  journalInput?: (input: unknown) => unknown;
   outcome: (result: string) => ApprovalState;
   receipt: string;
   guidance: string;
@@ -22,7 +25,7 @@ export type ApprovalJobOptions = {
   timeoutMs: number;
   valid: (target: BackgroundTarget) => boolean;
   authorize: (target: BackgroundTarget) => Promise<void>;
-  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget, originatingSender?: string) => Promise<string>;
+  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget, humanRequest?: HumanRequest) => Promise<string>;
   send: (target: BackgroundTarget, request: Interaction, text: string, controls: ReactionControls, markdown: string, signal: AbortSignal) => Promise<void>;
   notify: (id: string, target: BackgroundTarget, message: string) => void;
   report: (error: unknown) => void;
@@ -49,11 +52,15 @@ export class ApprovalJobs {
         (j.target.thread !== undefined && !text(j.target.thread)) || !Number.isFinite(j.created) || !Number.isFinite(j.expires) ||
         !['preparing', 'awaiting_approval', 'publishing', 'executing', 'succeeded', 'declined', 'failed', 'cancelled', 'expired', 'interrupted', 'approved', 'prepared', 'closed'].includes(j.state) ||
         (j.notified !== undefined && typeof j.notified !== 'boolean') || (j.result !== undefined && typeof j.result !== 'string')) throw new Error('Invalid approval job.');
-      this.options.validate(j.input);
+      const parsed = this.options.validate(j.input);
+      if (this.options.journalInput) j.input = this.options.journalInput(parsed);
       // Never restore approval or replay push. Even a publishing record cannot
       // tell us whether Git completed before a crash; inspection is required.
-      if (active(j.state)) return { ...j, state: 'interrupted' as const, notified: false,
-        result: `${this.options.label}: connector restarted before completion. Previous confirmation expired. Inspect saved results before repeating an operation. No action was retried.` };
+      if (active(j.state)) {
+        const hint = j.state === 'publishing' ? this.options.interruptedHint?.(parsed) : undefined;
+        return { ...j, state: 'interrupted' as const, notified: false,
+          result: `${this.options.label}: connector restarted before completion. Previous confirmation expired. ${hint ?? 'Inspect saved results before repeating an operation.'} No action was retried.` };
+      }
       return j;
     });
     this.save();
@@ -72,7 +79,7 @@ export class ApprovalJobs {
     live.controller.signal.throwIfAborted();
     if (!this.options.valid(live.job.target)) throw new PublicError(`${this.options.label} access or session changed.`);
   }
-  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, originatingSender?: string): Promise<string> {
+  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, getHumanRequest?: () => HumanRequest | undefined): Promise<string> {
     signal.throwIfAborted();
     const parsed = this.options.validate(input);
     await this.options.authorize(target);
@@ -85,7 +92,9 @@ export class ApprovalJobs {
     if (this.jobs.length >= 100) throw new PublicError('Approval history is full of undelivered results.');
     const now = Date.now(), timeout = this.options.timeoutFor?.(parsed) ?? this.options.timeoutMs;
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86_400_000) throw new PublicError('Invalid operation timeout.');
-    const job: Job = { id: randomUUID(), target: { ...target }, input: parsed, state: 'preparing', created: now, expires: now + timeout };
+    const humanRequest = getHumanRequest?.();
+    const journalInput = this.options.journalInput ? this.options.journalInput(parsed) : parsed;
+    const job: Job = { id: randomUUID(), target: { ...target }, input: journalInput, state: 'preparing', created: now, expires: now + timeout };
     this.jobs.push(job);
     try { this.save(); } catch (error) { this.jobs.pop(); throw error; }
     const controller = new AbortController();
@@ -93,10 +102,10 @@ export class ApprovalJobs {
     timer.unref();
     const live = { job, controller, timer, interactions: new Interactions() };
     this.live.set(job.id, live);
-    void this.run(live, originatingSender).catch(this.options.report);
+    void this.run(live, parsed, humanRequest).catch(this.options.report);
     return JSON.stringify({ [this.options.idField]: job.id, status: 'preparing', message: this.options.receipt });
   }
-  private async run(live: Live, originatingSender?: string) {
+  private async run(live: Live, input: unknown, humanRequest?: HumanRequest) {
     const { job, controller, interactions } = live;
     try {
       await this.authorize(live);
@@ -111,7 +120,11 @@ export class ApprovalJobs {
         if (decision === request.approve) { job.state = this.options.kind === 'publication' ? 'publishing' : 'executing'; this.save(); }
         return decision;
       };
-      const result = await this.options.execute(job.input, controller.signal, interact, () => this.authorize(live), job.target, originatingSender);
+      const authorizeAction = async () => {
+        await this.authorize(live);
+        if (this.options.kind === 'publication' && job.state === 'preparing') { job.state = 'publishing'; this.save(); }
+      };
+      const result = await this.options.execute(input, controller.signal, interact, authorizeAction, job.target, humanRequest);
       // A successful Git response is evidence even if cancellation raced with it.
       job.result = result;
       job.state = this.options.outcome(result);
@@ -128,8 +141,9 @@ export class ApprovalJobs {
   private cancelOne(id: string, state: 'cancelled' | 'expired' | 'interrupted', quiet: boolean) {
     const live = this.live.get(id);
     if (!live || live.controller.signal.aborted) return false;
+    const hint = live.job.state === 'publishing' ? this.options.interruptedHint?.(live.job.input) : undefined;
     live.job.state = state;
-    live.job.result = `${this.options.label} ${state}. ${this.options.guidance}`;
+    live.job.result = `${this.options.label} ${state}. ${hint ?? this.options.guidance}`;
     if (quiet) live.job.notified = true; // !cancel/reset/revocation must not wake a new agent turn.
     live.controller.abort(new PublicError(`${this.options.label} ${state}.`));
     live.interactions.close();

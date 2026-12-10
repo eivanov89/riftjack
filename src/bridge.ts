@@ -131,10 +131,17 @@ function originatingSender(event: MatrixEvent): string | undefined {
   return event.type === 'm.room.message' && event.content && !isConnectorInput(event) ? event.sender : undefined;
 }
 
+function publicationOrigin(active: Active) {
+  const submitted = active.humanRequest;
+  // Only an eligible submission that stays eligible through admission gets the grant.
+  return () => submitted === active.humanRequest ? submitted : undefined;
+}
+
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
   branchGrant?: { live: boolean };
   originatingSender?: string;
+  humanRequest?: ReturnType<typeof originatingHuman>;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
@@ -784,7 +791,7 @@ export class Bridge {
       background?.admitted();
       try { await o.turnStarted?.(); } catch (error) { o.report(error); }
       runId = o.journal?.begin(key, event.event_id);
-      if (verb === 'publish') await reply('Preparing the complete publication review…');
+      if (verb === 'publish') await reply('Preparing the publication request…');
       const attachments: IncomingAttachment[] = [];
       for (const input of batch.length ? batch : [event]) attachments.push(...await this.receive(room, input, current));
       const initialPrompt = batch.length > 1 ? 'Queued messages from the same human in this conversation, in order:\n'
@@ -814,6 +821,9 @@ export class Bridge {
           inputs.every(input => originatingHuman(room, input)?.sender === o.owner) };
         current.branchGrant = branchGrant;
         current.originatingSender = includeRestart || replayingAttempt ? undefined : originatingSender(requestEvent);
+        const human = originatingHuman(room, requestEvent);
+        current.humanRequest = !includeRestart && !replayingAttempt && human &&
+          inputs.every(input => originatingHuman(room, input)?.sender === human.sender) ? human : undefined;
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
         // a previous turn's output. The transport reports each delivered part.
@@ -847,6 +857,7 @@ export class Bridge {
             else await this.reply(room, requestEvent, text);
           });
         const publish: PublishAction | undefined = o.publish || o.publications ? async (input, callSignal) => {
+          const origin = publicationOrigin(current);
           const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
           const selected = await selectConversation(input, signal);
           input = selected.input;
@@ -854,7 +865,7 @@ export class Bridge {
             const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
             if (!target) throw new PublicError('The agent session is not ready for publication.');
             turnLifetime.signal.throwIfAborted(); controller.signal.throwIfAborted();
-            return o.publications.start(input, target, AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]));
+            return o.publications.start(input, target, signal, origin);
           }
           if (selected.conversation) throw new PublicError('Selected-conversation publication requires connector-owned operations.');
           if (current.publication) throw new PublicError('A publication review is already pending.');
@@ -914,7 +925,9 @@ export class Bridge {
                 if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Use only action and optional id.');
                 return o.detachedJobs.status(target, request.id);
               }
-              return o.detachedJobs.start(input, target, signal, current.originatingSender);
+              const sender = current.originatingSender;
+              return o.detachedJobs.start(input, target, signal, () =>
+                sender && sender === current.originatingSender ? { sender, room } : undefined);
             }
             if (selected.conversation && ['start', 'close'].includes(request?.action ?? '')) throw new PublicError('Selected-conversation runs require connector-owned operations.');
             return o.detached!(input, selected.context, signal, interact, async () => {
@@ -998,7 +1011,7 @@ export class Bridge {
         }
         const manualTarget = verb === 'publish' ? this.publicationTarget(room, requestEvent, backendKey) : undefined;
         const task = verb === 'publish' ? (o.publications && manualTarget
-          ? o.publications.start(publication, manualTarget, controller.signal)
+          ? o.publications.start(publication, manualTarget, controller.signal, publicationOrigin(current))
           : o.publish!(publication, controller.signal, interact, () => this.authorize(room, current)))
           : o.run(verb as Mode, modelPrompt,
             backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);
@@ -1275,6 +1288,11 @@ export class Bridge {
       await this.authorize(room, active);
       // Withdraw the turn's host grant before the backend can act on mixed input.
       // A steering acknowledgement can be lost even after the input was accepted.
+      const originalHuman = active.humanRequest;
+      if (active.running && active.humanRequest) {
+        const human = originatingHuman(room, event);
+        if (human?.sender !== active.humanRequest.sender || human.room !== active.humanRequest.room) active.humanRequest = undefined;
+      }
       const original = active.originatingSender;
       if (active.running && originatingSender(event) !== active.originatingSender) active.originatingSender = undefined;
       const grant = active.branchGrant;
@@ -1286,6 +1304,7 @@ export class Bridge {
         if (mixed && active.running && active.branchGrant === grant) grant.live = true;
         // A definitive refusal queues the input without adding it to this turn.
         if (active.running) active.originatingSender = original;
+        if (active.running) active.humanRequest = originalHuman;
         if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);
         active.followups.push({ prompt, event, attachments });
       }

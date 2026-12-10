@@ -12,6 +12,29 @@ const target: BackgroundTarget = { room: '!room:test', sender: '@alice:test', ke
 const input = { repository: '.', remote: 'origin', branch: 'main' };
 const deferred = () => { let resolve!: () => void; return { promise: new Promise<void>(r => { resolve = r; }), resolve: () => resolve() }; };
 async function until(check: () => boolean) { for (let i = 0; i < 200; i++) { if (check()) return; await new Promise(r => setTimeout(r, 5)); } assert.fail('Condition not reached'); }
+test('publication samples turn eligibility after asynchronous admission checks', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'publication-timing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const entered = deferred(), allowed = deferred(), seen = deferred();
+  let checked = false, sampled = false;
+  const jobs = new PublicationJobs(join(dir, 'jobs.json'), {
+    valid: () => true, authorize: async () => { entered.resolve(); await allowed.promise; checked = true; },
+    execute: async (_input, _signal, _interact, _authorize, _target, origin) => {
+      assert.deepEqual(origin, { sender: target.sender, room: target.room }); seen.resolve(); return 'Publication declined.';
+    }, send: async () => {}, notify: () => {}, report: error => { throw error; }, timeoutMs: 2000,
+  });
+  t.after(() => jobs.stop());
+  const call = jobs.start(input, target, new AbortController().signal, () => {
+    assert.equal(checked, true); sampled = true; return { sender: target.sender, room: target.room };
+  });
+  await entered.promise;
+  assert.equal(sampled, false);
+  allowed.resolve();
+  await call;
+  assert.equal(sampled, true);
+  await seen.promise;
+});
+
 function fixture(t: { after(fn: () => void): void }, timeoutMs = 10000) {
   const dir = mkdtempSync(join(tmpdir(), 'publication-jobs-'));
   const path = join(dir, 'jobs.json');
@@ -46,6 +69,65 @@ function fixture(t: { after(fn: () => void): void }, timeoutMs = 10000) {
     records: () => JSON.parse(readFileSync(path, 'utf8')).jobs,
   };
 }
+
+test('a grant-authorized operation reports the push while awaiting its result', async t => {
+  const f = fixture(t), entered = deferred(), release = deferred();
+  const jobs = new PublicationJobs(join(f.dir, 'granted.json'), { ...f.options,
+    execute: async (_input, _signal, _interact, authorize) => {
+      await authorize(); entered.resolve(); await release.promise; return 'Published exact commit.';
+    } });
+  try {
+    const { publication_id } = JSON.parse(await jobs.start(input, target, new AbortController().signal));
+    await entered.promise;
+    assert.equal(jobs.confirmationState(target, publication_id), 'publishing');
+  } finally { release.resolve(); await new Promise(resolve => setImmediate(resolve)); jobs.stop(); }
+});
+
+for (const state of ['preparing', 'publishing']) test('PR restart from ' + state + ' reports the submission phase without replay', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'publication-interruption-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'jobs.json');
+  const id = '00000000-0000-4000-8000-000000000001';
+  const target = { room: '!home:example.com', sender: '@alice:example.com', key: 'demo', session: 'one' };
+  const pr = { branch: 'topic', head: 'a'.repeat(40), base_repository: 'project/demo', base: 'main', title: 'Review demo', body: 'Previously retained description' };
+  writeFileSync(path, JSON.stringify({ version: 1, jobs: [{ id, target, input: { repository: '.', remote: 'origin', pull_request: pr },
+    state, created: 1, expires: 2 }] }));
+  let submissions = 0;
+  const jobs = new PublicationJobs(path, {
+    timeoutMs: 10000, valid: () => true, authorize: async () => {},
+    execute: async () => { submissions++; return ''; }, send: async () => {}, notify: () => {}, report: error => assert.fail(String(error)),
+  });
+  jobs.pump();
+  const saved = JSON.parse(jobs.status(target, id));
+  assert.equal(saved.state, 'interrupted');
+  assert.equal('body' in JSON.parse(readFileSync(path, 'utf8')).jobs[0].input.pull_request, false);
+  assert.equal(saved.result.includes('https://github.com/project/demo/pulls'), state === 'publishing');
+  if (state === 'publishing') for (const value of [pr.branch, pr.base, pr.head]) assert.ok(saved.result.includes(value));
+  assert.equal(submissions, 0);
+});
+
+test('a verified PR response received during shutdown supersedes the provisional interruption', async t => {
+  const f = fixture(t), entered = deferred(), release = deferred();
+  const url = 'https://github.com/project/demo/pull/42';
+  f.options.execute = async (_input, _signal, _interact, authorize) => {
+    await authorize();
+    entered.resolve();
+    await release.promise;
+    return 'Created pull request ' + url;
+  };
+  const proposal = { repository: '.', remote: 'origin', pull_request: {
+    branch: 'topic', head: 'a'.repeat(40), base_repository: 'project/demo', base: 'main', title: 'Review demo',
+  } };
+  await f.jobs.start(proposal, target, new AbortController().signal);
+  await entered.promise;
+  f.jobs.stop();
+  assert.equal(f.records()[0].state, 'interrupted');
+  release.resolve();
+  await until(() => f.notifications.length === 1);
+  assert.equal(f.records()[0].state, 'succeeded');
+  assert.ok(f.records()[0].result.includes(url));
+  assert.ok(f.notifications[0].includes(url));
+});
 
 test('publication survives its submitting signal, accepts a later approval and persists a deduplicated result', async t => {
   const f = fixture(t), turn = new AbortController();
