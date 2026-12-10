@@ -506,11 +506,11 @@ test('one owner start admits an audited case update and then integration at its 
   const git = (...args:string[]) => execFileSync('git',['-C',repo,'-c','user.name=Test','-c','user.email=test@example.com',...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   git('init','-b','main'); git('init','--bare',url); git('remote','add','origin',url);
   const commit = (subject:string) => { git('commit','--allow-empty','-m',subject); return git('rev-parse','HEAD'); };
-  const base = commit('reserve case'); git('push','origin','main');
-  const r = commit('record review');
+  const base = commit('before owner start'); git('push','origin','main');
+  const reservation = commit('reserve case');
   f.save({active:{...active,source:B}});
   const policy = {tracker:{bot:coordinator,repository:'.',remote:'origin',url,branch:'main',transitions:[
-    {phase:'report',name:'review'}, {phase:'report',name:'integrate',closes:true}]}};
+    {phase:'owner-start',name:'reserve'}, {phase:'report',name:'review'}, {phase:'report',name:'integrate',closes:true}]}};
   const scope = {...home,bot:coordinator};
   const open = () => new CasePublications(f.dir,policy,h,() => scope);
   let tasks = open();
@@ -521,9 +521,13 @@ test('one owner start admits an audited case update and then integration at its 
   const delivery = '$timer-' + entry.grant.id;
   writeFileSync(audit,'#!/bin/sh\ntest -n "$4"\n',{mode:0o700});
   const mode = publicationMode([{workspace:repo,remote:'origin',url,branch:'main',exclusive:true,auditor:audit}]);
-  const publish = (head:string, branch='main') => tasks.publish(scope,delivery,{repository:'.',remote:'origin',branches:[{branch,head}]},
+  const publish = (head:string, branch='main', origin=delivery, transition?:string) => tasks.publish(scope,origin,{repository:'.',remote:'origin',branches:[{branch,head}],...(transition ? {case_transition:transition} : {})},
     new AbortController().signal,(request,signal,context,recovery,authorize) =>
       publishVerifiedTask(request,repo,mode,signal,authorize,recovery,context));
+  await assert.rejects(publish(reservation,'main','$other','reserve'));
+  await publish(reservation,'main','$owner','reserve');
+  tasks = open();
+  const r = commit('record review');
   await assert.rejects(publish(r));
   h.receive(room,coordinator,event,home); h.deliverPending(coordinator,home,() => {});
   await assert.rejects(publish(r,'other'));

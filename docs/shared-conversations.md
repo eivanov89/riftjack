@@ -494,6 +494,11 @@ In the linked coordinator's owner DM send
 `!task case {"case":"demo/0001_report","dispatch":"demo-dispatch","source":"0123456789abcdef0123456789abcdef01234567","tips":{"tracker":"fedcba9876543210fedcba9876543210fedcba98"}}`.
 Include only destinations authorized for this case. Use `"new"` only for an
 explicitly selected free ref. This command starts the coordinator turn.
+To authorize a reservation or other initial tracker update, configure its named
+transition with phase `owner-start`. In the original coordinator turn use
+`prepare_publish` with that `case_transition` and the single exact branch
+and head. The auditor receives the pinned source as the revision during this
+phase. The journal advances the same destination lease used by later handoffs.
 The operator's dispatch state must expose the same case, dispatch and source
 revision when a handoff is used. Each selected participant is bound to its
 current linked home conversation and native session.

@@ -568,6 +568,7 @@ export class Bridge {
         : 'The connector is restarting or stopping. Please retry in a few seconds.');
       return;
     }
+    let caseStartEvent: string | undefined;
     if (!media && /^!task(?:\s|$)/.test(prompt)) {
       if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || event.sender !== o.owner || o.shared?.(room)) return;
       const target = this.publicationTarget(room, event, backendKey);
@@ -576,6 +577,7 @@ export class Bridge {
         try {
           const input = JSON.parse(prompt.slice('!task case '.length));
           const authorization = o.caseTask.start(target,event.event_id,input);
+          caseStartEvent = event.event_id;
           prompt = authorization + ' Begin this case using its assigned workflow. Stop after integration.';
         } catch (error) { await reply(errorMessage(error,'Case task failed')); return; }
       } else {
@@ -868,7 +870,7 @@ export class Bridge {
             if (o.confirmation) await this.deliver(room, () => o.confirmation!(room, requestEvent, text, controls, markdown));
             else await this.reply(room, requestEvent, text);
           });
-        current.caseReceipt = background && requestEvent === event && !includeRestart && requestEvent.event_id?.startsWith('$timer-case-') ? requestEvent.event_id : undefined;
+        current.caseReceipt = requestEvent === event && !includeRestart && caseStartEvent ? caseStartEvent : background && requestEvent === event && !includeRestart && requestEvent.event_id?.startsWith('$timer-case-') ? requestEvent.event_id : undefined;
         const publish: PublishAction | undefined = o.publish || o.publications ? async (input, callSignal) => {
           const origin = publicationOrigin(current);
           const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
