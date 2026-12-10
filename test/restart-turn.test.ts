@@ -145,3 +145,25 @@ test('revision information survives both a standalone restart and recovery into 
     assert.equal(f.prompts[0].split(version).length, 2);
   }
 });
+
+test('a merged restart notice withdraws task-branch access for exactly one turn', async t => {
+  const calls: string[] = [], results: string[] = [], advertised: boolean[] = [];
+  const f = fixture(t, { executorJobs: { permitted: () => true, call: () => 'ordinary' },
+    taskBranch: async (_input, origin) => { calls.push(origin.session); return 'published'; },
+    run: async (_mode, _prompt, _key, signal, _sender, _files, _interact, _publish, hooks) => {
+      advertised.push(!!hooks?.taskBranches);
+      assert.ok(hooks?.executorJobs);
+      try { results.push(await hooks.executorJobs({ action: 'publish_task_branch' }, signal)); }
+      catch (error) {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /fresh owner/);
+        results.push('denied');
+      }
+      return 'NO_REPLY';
+    } });
+  await f.bridge.handle(room, event());
+  await f.bridge.handle(room, event('$next'));
+  assert.deepEqual(results, ['denied', 'published']);
+  assert.deepEqual(advertised, [true, true]);
+  assert.deepEqual(calls, ['session']);
+});

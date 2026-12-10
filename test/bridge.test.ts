@@ -435,6 +435,59 @@ test('a human check requested while the previous turn is finishing runs as soon 
   assert.equal(turns[3], 'Second');
 });
 
+for (const replay of ['explicit', 'quota']) test(replay + ' replay gets no task branch grant until the next fresh owner message', async t => {
+  const available: boolean[] = [];
+  const f = fixture(t, 'codex', async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+    f.state.update(key, { codex: 'native-session' });
+    assert.ok(hooks?.executorJobs);
+    try { available.push(await hooks.executorJobs({ action: 'publish_task_branch' }, signal) === 'published'); }
+    catch (error) {
+      assert.ok(error instanceof PublicError);
+      assert.match(error.message, /fresh owner/);
+      available.push(false);
+    }
+    return 'Done';
+  }, true, { recoverMessages: true, executorJobs: { permitted: () => true, call: () => 'ordinary' }, taskBranch: async () => 'published' });
+  const room = '!home:test', first = event('Check status', '$first');
+  const bot = '@bot:test';
+  if (replay === 'explicit') {
+    f.bridge.capture(room, first);
+    f.state.setAttempted(bot, [first.event_id!], true);
+    await f.bridge.handle(room, event('!recover', '$list'));
+    const retry = f.replies.at(-1)?.match(/!recover [0-9a-f]{12}/)?.[0];
+    assert.ok(retry);
+    await f.bridge.handle(room, event(retry, '$retry'));
+  } else {
+    f.state.holdForQuota(bot, { key: sessionKey(room, first) }, [first.event_id!], { room, event: first, feedback: false });
+    f.state.clearQuota(bot);
+    await f.bridge.drainQueued();
+  }
+  await f.bridge.handle(room, event('New request', '$new'));
+  assert.deepEqual(available, [false, true]);
+});
+
+test('queued service and owner inputs keep independent task branch eligibility', async t => {
+  const available: boolean[] = [];
+  const f = fixture(t, 'codex', async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+    f.state.update(key, { codex: 'native-session' });
+    assert.ok(hooks?.executorJobs);
+    try { available.push(await hooks.executorJobs({ action: 'publish_task_branch' }, signal) === 'published'); }
+    catch (error) {
+      assert.ok(error instanceof PublicError);
+      assert.match(error.message, /fresh owner/);
+      available.push(false);
+    }
+    return 'Done';
+  }, true, { recoverMessages: true, executorJobs: { permitted: () => true, call: () => 'ordinary' }, taskBranch: async () => 'published' });
+  const room = '!home:test', service = event('Connector status', '$service');
+  service.content!['riftjack.service'] = 'status';
+  for (const msg of [event('Read the update', '$owner'), service]) {
+    f.state.enqueue('@bot:test', { room, event: msg, feedback: false });
+  }
+  await f.bridge.drainQueued();
+  assert.deepEqual(available, [true, false]);
+});
+
 test('quota recovery honors a replaced session and a cancelled message', async t => {
   let exhausted = true;
   const turns: string[] = [];

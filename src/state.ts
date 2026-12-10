@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import type { EngineReport } from './bot-status.js';
 import type { CheckpointState } from './context-checkpoints.js';
-import { AGENT_TRIGGER, NOTICE, type MatrixEvent } from './bridge.js';
+import { isConnectorInput, type MatrixEvent } from './bridge.js';
 
 export type Session = { codex?: string; codexInstructionsHash?: string; pi?: string; piReport?: EngineReport; claude?: string; grok?: string; codexReport?: EngineReport; claudeReport?: EngineReport; codexCheckpoint?: CheckpointState; claudeCheckpoint?: CheckpointState };
 export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
@@ -191,7 +191,7 @@ export class State {
     // Peer mentions and other connector notices are never merged with human text.
     const scope = (m: Pending) => JSON.stringify([m.room, m.event.sender,
       m.event.content?.['m.relates_to']?.rel_type === 'm.thread' ? m.event.content['m.relates_to'].event_id : null,
-      m.event.content?.[AGENT_TRIGGER] || m.event.content?.[NOTICE] ? m.event.event_id : null]);
+      isConnectorInput(m.event) ? m.event.event_id : null]);
     const batch: Pending[] = [];
     let size = 0;
     // Preserve admission order across rooms. Only adjacent messages in the
