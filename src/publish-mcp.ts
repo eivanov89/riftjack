@@ -12,7 +12,7 @@ const tool = {
   name: 'prepare_publish',
   description: 'Register a Git publication or a pull request from an already published branch, return its ID, and send any required approval prompt to the current or explicitly selected linked Matrix conversation. After the applicable standing grant or human approval, publish exactly the reviewed commits and deliver the saved result in a background turn. Rebased branches require explicit approval of history replacement, with outgoing and removed history shown and an exact remote-tip lease. A branches package publishes exact SHAs in one atomic push; unsupported atomic push fails without fallback. The operation outlives this call and model turn; it has its own deadline. A pending receipt is not publication success. Respect human declines and cancellations. After a technical interruption, verify the destination and that no previous request remains active before submitting a fresh request under the current policy. Do not repeat a completed push; clarify unresolved state before retrying.',
   inputSchema: { type: 'object', additionalProperties: false,
-    properties: { conversation: conversationSchema, repository: { type: 'string', description: 'Git repository path within the bot workspace.' }, remote: { type: 'string', description: 'Named Git remote, for example origin.' }, branch: { type: 'string', description: 'Destination branch for current HEAD, for example main.' },
+    properties: { conversation: conversationSchema, case_transition: {type:'string', description:'Named tracker transition during the original owner-started case turn.'}, repository: { type: 'string', description: 'Git repository path within the bot workspace.' }, remote: { type: 'string', description: 'Named Git remote, for example origin.' }, branch: { type: 'string', description: 'Destination branch for current HEAD, for example main.' },
       review_base: { type: 'object', additionalProperties: false, description: 'Optional published upstream base for rebases onto a fork with a stale default branch. Its remote URL and branch SHA are shown and rechecked before publication.', properties: { remote: { type: 'string' }, branch: { type: 'string' } }, required: ['remote', 'branch'] },
       branches: { type: 'array', minItems: 1, maxItems: 20, description: 'Atomic package of exact destination branch/commit pairs. Do not also supply branch.',
         items: { type: 'object', additionalProperties: false, properties: {
@@ -29,7 +29,14 @@ const tool = {
 export function startPublishMcp(publish: PublishAction, signal: AbortSignal) {
   return startToolMcp(tool, (input, callSignal) => {
     const selected = splitToolConversation(input);
-    const request = publicationRequest(selected.input);
+    const raw = selected.input;
+    let request: ReturnType<typeof publicationRequest> & {case_transition?:unknown};
+    if (raw && typeof raw === 'object' && 'case_transition' in raw) {
+      const {case_transition, ...rest} = raw;
+      request = {...publicationRequest(rest), case_transition};
+    } else {
+      request = publicationRequest(raw);
+    }
     return publish(selected.conversation ? { ...request, conversation: selected.conversation } : request, callSignal);
   }, signal, {
     server: 'riftjack-publish',

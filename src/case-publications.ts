@@ -117,10 +117,21 @@ export class CasePublications {
   }
   async publish(s:TaskScope, delivery:string, input:unknown, signal:AbortSignal, execute:Publish) {
     const t = this.task;
-    if (!t || !this.current(t) || this.running || !delivery.startsWith('$timer-case-')) return fail('No active case publication for this result.');
-    const id = delivery.slice('$timer-'.length);
-    const evidence = () => this.handoffs.publicationEvidence(s.bot,id,s);
-    const matches = (e?:Evidence) => e && e.case === t.case && e.dispatch === t.dispatch && e.source === t.source;
+    if (!t || !this.current(t) || this.running) return fail('No active case publication for this result.');
+    const ownerStart = delivery === t.event && sameTaskScope(s,t.coordinator);
+    if (!ownerStart && !delivery.startsWith('$timer-case-')) return fail('Unrecognized case event.');
+    const id = ownerStart ? delivery : delivery.slice('$timer-'.length);
+    let requestedTransition: string | undefined;
+    if (ownerStart) {
+      if (!object(input) || !validId(input.case_transition)) return fail('Specify an authorized owner-start case_transition.');
+      const {case_transition, ...request} = input;
+      requestedTransition = case_transition;
+      input = request;
+    }
+    const evidence = () => ownerStart
+      ? {case:t.case, dispatch:t.dispatch, source:t.source, revision:t.source, phase:'owner-start'}
+      : this.handoffs.publicationEvidence(s.bot,id,s);
+    const matches = (e?:Pick<Evidence,'case'|'dispatch'|'source'>) => e && e.case === t.case && e.dispatch === t.dispatch && e.source === t.source;
     const receipt = evidence();
     if (!receipt || !matches(receipt) || t.ignored.includes(id)) return fail('Handoff does not match the authorized case.');
     const parsed = publishInput(input);
@@ -131,7 +142,7 @@ export class CasePublications {
     if (!pair) return fail('Destination is outside the owner-started case.');
     const [destination,b] = pair;
     const prior = t.attempts.find(a => a.destination === destination && a.receipt === id && a.head === head);
-    const transition = b.rule.transitions.find(step => step.phase === receipt.phase && (prior ? prior.transition === step.name :
+    const transition = b.rule.transitions.find(step => step.phase === receipt.phase && (!requestedTransition || step.name === requestedTransition) && (prior ? prior.transition === step.name :
       !t.attempts.some(a => a.destination === destination && a.receipt === id && a.transition === step.name)));
     if (!transition || (prior?.done && head !== b.tip)) return fail('No remaining authorized transition for this handoff.');
     if (!prior && t.attempts.some(a => !a.done)) return fail('Inspect the pending case publication before continuing.');
