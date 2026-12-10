@@ -1,3 +1,6 @@
+import { loadTaskPolicies } from './task-policy.js';
+import { TaskWorkflows } from './task-workflows.js';
+import { operatorFileOutsideWorkspace } from './operator-file.js';
 import { ExecutorJobs } from './executor-jobs.js';
 import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
@@ -92,12 +95,13 @@ async function main() {
     return;
   }
   let config: Config;
+  let taskPolicies: ReturnType<typeof loadTaskPolicies>;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
-    if (config.executorClientsFile && existsSync(accountFile)) {
+    if ((config.executorClientsFile || config.taskContinuationFile) && existsSync(accountFile)) {
       for (const account of new Accounts(accountFile).list()) {
         if (!account.workspace) continue;
         let workspace: string;
@@ -106,9 +110,14 @@ async function main() {
           if (!(error instanceof PublicError)) throw error;
           continue; // An unavailable workspace is reported when this account starts.
         }
-        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        if (config.taskContinuationFile) {
+          operatorFileOutsideWorkspace(config.taskContinuationFile, workspace, 'TASK_CONTINUATION_FILE');
+          operatorFileOutsideWorkspace(join(config.dataDir, 'bots'), workspace, 'Task journals');
+        }
+        if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
       }
     }
+    taskPolicies = loadTaskPolicies(config.taskContinuationFile, config.workspace);
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
@@ -375,11 +384,17 @@ async function main() {
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
     const policy = executorPolicies.get(account.userId);
+    const taskFile = join(dir, 'continuation-tasks.json');
+    const profiles = taskPolicies.get(account.userId);
+    const workflows = (profiles || existsSync(taskFile)) ? new TaskWorkflows(taskFile, account.userId, access.owner,
+      profiles ?? new Map(), policy, target => authorized(target.sender) && botConfig.sandbox !== 'read-only' &&
+        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session) : undefined;
     const executorFile = join(dir, 'executor-jobs.json');
     const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
+        taskAllowed: (id, target) => !!workflows?.permitsJob(id, target),
         dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
         roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
         encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
@@ -538,7 +553,7 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
-      executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
+      continuation: executor && workflows, executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
@@ -830,7 +845,7 @@ async function main() {
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         void diagnosticOperation({ operation: 'message.drain', bot: account.userId }, () => codingBridge.drainQueued()).catch(report);
-        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, () => executor.pump()).catch(report);
+        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, async () => { await workflows?.pump(executor); await executor.pump(); }).catch(report);
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);

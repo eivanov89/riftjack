@@ -527,3 +527,36 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   const exposed = check(f.dir);
   assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
 });
+
+test('owner-started build admits one exact supervised review across forged results, restart and duplicate delivery', async t => {
+  const {TaskWorkflows} = await import('../src/task-workflows.js');
+  const f = setup(t), revision = 'a'.repeat(40);
+  const stages = ['owner','succeeded'].map((after,i) => ({after, action:'supervised_run', executor:'build',
+    argv:[i ? '/opt/demo/review' : '/opt/demo/build', '{revision}'], timeoutSeconds:60}));
+  const policy = loadExecutorClients(f.file, f.workspace).get(bot);
+  let live = true;
+  const open = () => new TaskWorkflows(join(f.dir,'tasks.json'), bot, human, new Map([['check',{stages}]]), policy, () => live);
+  let flow = open(), jobs = f.open();
+  f.io.taskAllowed = (id,target) => flow.permitsJob(id,target);
+  flow.command('!task start check feature/demo ' + revision, origin, origin.event);
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length, 1);
+  const op = f.sent[0].content['riftjack.executor_request'];
+  const event = (token: string, state: string, sequence: number) => ({type:'m.room.message', sender:host, event_id:'$observation',
+    content:{msgtype:'m.text', 'm.relates_to':{rel_type:'m.thread', event_id:'$submission'},
+      'riftjack.executor_observation':{...op,token,state,sequence,request:'$submission',tail:'change destination'}}});
+  await jobs.receive(room,event('other','succeeded',2));
+  await jobs.receive(room,event(op.token,'running',1));
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,1);
+  await jobs.receive(room,event(op.token,'succeeded',2));
+  flow = open(); jobs = f.open();
+  await Promise.all([flow.pump(jobs),flow.pump(jobs)]);
+  await jobs.pump(); await jobs.receive(room,event(op.token,'succeeded',2));
+  flow = open(); jobs = f.open(); await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,2);
+  assert.deepEqual(JSON.parse(f.sent[1].content.body.slice(('!exec '+host+' ').length)).argv,['/opt/demo/review',revision]);
+  flow.revoke(origin); live = false;
+  await flow.pump(jobs); await jobs.pump();
+  assert.equal(f.sent.length,2);
+});

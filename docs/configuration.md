@@ -202,3 +202,7 @@ inbox processing, the affected bot resumes from its last committed sync token.
 Other bots continue polling. A failed inbox or checkpoint write still stops the
 connector so its supervisor can recover the durable state. Riftjack does not
 automatically repeat a Matrix write after a lost response.
+
+`TASK_CONTINUATION_FILE` optionally selects the operator JSON policy for owner-started
+tasks. Each bot has its own named action sequences. With the variable unset,
+no continuation profile can authorize a command. See [task continuation](executor.md#owner-started-task-continuation).

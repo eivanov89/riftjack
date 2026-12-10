@@ -549,3 +549,8 @@ The indicator belongs to the room, not an individual thread. Element controls
 how it is displayed, and clients may hide it. It indicates an active run, not
 continuous model output or completion of the objective; an active run waiting
 for confirmation still counts as active. No persistent status message is added.
+
+A configured coding bot accepts `!task profiles` and `!task start PROFILE BRANCH FULL_SHA`
+in an established owner DM session. Use `!task pause` or `!task close` to revoke
+that task. [Owner-started task continuation](executor.md#owner-started-task-continuation)
+describes the verified results and permitted operations.
