@@ -1,3 +1,4 @@
+import { sameTaskScope, type Receipt, type TaskAction } from './task-continuation.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { saveJson } from '../scripts/executor-storage.mjs';
@@ -12,10 +13,11 @@ type Run = { cwd: string; timeoutSeconds: number; argv?: string[]; sudo?: true; 
 type Op = ExecutorOperation & { txn: string; ciphertext?: unknown; request?: string; sentAt?: number; uncertain?: boolean; answered?: boolean };
 type Notice = { id: string; text: string };
 type Job = { id: string; bot: string; backend: 'claude' | 'codex'; origin: Origin; route: ExecutorRoute; requestId: string; run: Run;
-  ops: Op[]; observation?: ExecutorObservation; cancelRequested?: boolean; controlError?: string; notices?: Notice[] };
+  taskCancelled?: boolean; task?: { id: string; revision: string }; ops: Op[]; observation?: ExecutorObservation; cancelRequested?: boolean; controlError?: string; notices?: Notice[] };
 export type ExecutorClientTransport = {
   authorized(sender: string): boolean;
   stopping(): boolean;
+  taskAllowed?(id: string, origin: BackgroundTarget): boolean;
   dmAllowed(target: BackgroundTarget): Promise<boolean>;
   roomAllowed(route: ExecutorRoute): Promise<boolean>;
   encrypt(room: string, content: object): Promise<unknown>;
@@ -81,7 +83,27 @@ export class ExecutorJobs {
   executionRoom(room: string) {
     return this.jobs.some(j => j.route.room === room) || [...this.policy?.routes.values() ?? []].some(route => route.room === room);
   }
+  // These two methods are connector-only. Model tool input cannot set task metadata.
+  taskRun(request: TaskAction) {
+    const {scope, task, id, revision, argv, executor, timeoutSeconds} = request;
+    if (scope.bot !== this.bot || scope.sender !== this.owner || !this.io.taskAllowed?.(task, scope) || !argv)
+      throw new PublicError('Task is no longer authorized.');
+    const input = {action:'run', request_id:id, executor, timeout_seconds:timeoutSeconds,
+      argv:argv.map(arg => arg === '{revision}' ? revision : arg === '{branch}' ? request.branch : arg)};
+    return JSON.parse(this.submit(input, {...scope, event:task}, {id:task, revision})).job_id as string;
+  }
+  taskReceipt(id: string): Receipt | undefined {
+    this.healthy();
+    const job = this.jobs.find(j => j.id === id);
+    if (!job?.task || !this.granted(job.origin.sender, job.route) || !this.io.taskAllowed?.(job.task.id, job.origin) ||
+      !job.observation || !['succeeded','failed'].includes(job.observation.state) || job.cancelRequested || job.taskCancelled) return;
+    return {source:id, scope:{...job.origin, bot:this.bot}, task:job.task.id,
+      revision:job.task.revision, outcome:job.observation.state};
+  }
   call(input: unknown, origin: Origin): string {
+    return this.submit(input, origin);
+  }
+  private submit(input: unknown, origin: Origin, task?: Job['task']): string {
     this.healthy();
     if (this.io.stopping()) throw new PublicError('The connector is stopping.');
     if (!this.permitted(origin.sender)) throw new PublicError('Executor access denied.');
@@ -94,7 +116,9 @@ export class ExecutorJobs {
       const route = typeof alias === 'string' && this.policy!.routes.get(alias);
       if (!route) throw new PublicError('Choose an executor alias from ' + [...this.policy!.routes.keys()].join(', ') + '.');
       if (existing) {
-        if (existing.route.alias !== alias || !this.granted(origin.sender, existing.route) || JSON.stringify(existing.run) !== JSON.stringify(run)) {
+        if (existing.task?.id !== task?.id || existing.task?.revision !== task?.revision ||
+          (task && !sameTaskScope({...existing.origin,bot:this.bot}, {...origin,bot:this.bot})) ||
+          existing.route.alias !== alias || !this.granted(origin.sender, existing.route) || JSON.stringify(existing.run) !== JSON.stringify(run)) {
           throw new PublicError('This request_id is bound to a different executor or command.');
         }
         return view(existing);
@@ -102,7 +126,7 @@ export class ExecutorJobs {
       const id = randomUUID();
       if (this.jobs.length >= 1000) throw new PublicError('The executor client journal is full.');
       if (requestBody(route, id, 'run', run).length > 16000) throw new PublicError('Executor request exceeds 16000 characters.');
-      const job: Job = { id, bot: this.bot, backend: this.backend, origin: { ...origin }, route, requestId: input.request_id as string, run, ops: [operation(id, 'run')] };
+      const job: Job = { id, bot: this.bot, backend: this.backend, origin: { ...origin }, ...(task && {task}), route, requestId: input.request_id as string, run, ops: [operation(id, 'run')] };
       this.jobs.push(job); this.save(); return view(job);
     }
     const action = input.action;
@@ -120,7 +144,7 @@ export class ExecutorJobs {
       // Keep sent cancels correlated until any attempt is acknowledged.
       if (pending && action !== 'cancel') job.ops = job.ops.filter(op => op !== pending);
       job.ops.push(operation(job.id, action));
-      if (action === 'cancel') job.cancelRequested = true;
+      if (action === 'cancel') { job.cancelRequested = true; if (job.task) job.taskCancelled = true; }
       this.save();
     }
     return view(job);
@@ -152,7 +176,8 @@ export class ExecutorJobs {
         this.notify(job);
         const op = job.ops.find(o => !o.request);
         if (!op) continue;
-        const allowed = async () => await this.io.dmAllowed(job.origin) && await this.io.roomAllowed(job.route) && this.granted(job.origin.sender, job.route);
+        const allowed = async () => await this.io.dmAllowed(job.origin) && await this.io.roomAllowed(job.route) && this.granted(job.origin.sender, job.route) &&
+          (op.action !== 'run' || !job.task || !!this.io.taskAllowed?.(job.task.id, job.origin));
         if (!await allowed()) continue;
         if (this.io.stopping()) return;
         this.healthy();

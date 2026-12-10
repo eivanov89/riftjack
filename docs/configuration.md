@@ -240,3 +240,7 @@ Before pushing, the connector runs the auditor in the repository once per destin
 Each audit has a 120-second deadline. Its output is discarded. The auditor receives the same reduced host environment as publication Git commands, including the host path, home directory and SSH agent socket when set. Cancellation or expiry terminates the auditor and its foreground process group on macOS and Linux. Run checks in that group. The auditor manages the lifetime of any work it starts in a separate session or on another host.
 
 Set `reviewBaseBranch` to allow a published review base. Its remote must match the grant’s destination or `upstreamUrl`. The branch’s own published destination is also eligible. The auditor can decide whether to admit the actual old and new tips. History replacement is refused by default. Set `historyReplacement` to `"prompt"` to require interactive approval for such updates. Every matching route must satisfy the grant’s full-clone and URL requirements before Git reads history to determine whether the update needs that prompt. Requests outside a nonexclusive grant use the existing interactive review.
+
+`TASK_CONTINUATION_FILE` optionally selects the operator JSON policy for owner-started
+tasks. Each bot has its own named action sequences. With the variable unset,
+no continuation profile can authorize a command. See [task continuation](executor.md#owner-started-task-continuation).
