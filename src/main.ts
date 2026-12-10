@@ -539,6 +539,7 @@ async function main() {
           : !!linkedAgent && await isPrivateRoom(client, target, account.userId, linkedAgent.owner, authorized);
         return permitted && !stopping && !restart.pending && idle();
       });
+    const taskBranch = config.taskBranchHelper && executor && policy ? taskBranchAction(config.taskBranchHelper, botConfig.workspace, account.userId, access.owner) : undefined;
     let bridge: Bridge | WorkerBridge;
     let worker: { token: string; service: WorkerService } | undefined;
     if (account.kind === 'grok') {
@@ -625,7 +626,8 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
-      taskBranch: config.taskBranchHelper && executor && policy ? taskBranchAction(config.taskBranchHelper, botConfig.workspace, account.userId, access.owner) : undefined,
+      taskBranch, resumeTaskBranch: taskBranch && workflows && executor ? (input, origin, signal) =>
+        workflows.branch(executor, input, origin, origin.event, signal, (tip, lifetime) => taskBranch(input, origin, lifetime, tip)) : undefined,
       caseTask: caseTasks && linkedAgent && botConfig.sandbox !== 'read-only' ? {
         start:(target,event,input) => caseTasks.start({...target,bot:account.userId},event,input),
         revoke:target => caseTasks.revoke({...target,bot:account.userId}),

@@ -121,7 +121,7 @@ export class ExecutorJobs {
     if (!job?.task || !this.granted(job.origin.sender, job.route) || !this.io.taskAllowed?.(job.task.id, job.origin) ||
       !job.observation || !['succeeded','failed'].includes(job.observation.state) || job.cancelRequested || job.taskCancelled) return;
     return {source:id, scope:{...job.origin, bot:this.bot}, task:job.task.id,
-      revision:job.task.revision, outcome:job.observation.state};
+      delivery:'$timer-' + resultNotice(job.observation).id, revision:job.task.revision, outcome:job.observation.state};
   }
   call(input: unknown, origin: Origin): string {
     return this.submit(input, origin);

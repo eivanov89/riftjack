@@ -15,8 +15,11 @@ function stage(value: unknown, index: number): Stage {
       typeof branch === 'string' && (branch === '{branch}' || validPublicationBranch(branch)) && typeof base === 'string' && exactRevision(base))
       return {action:value.action,after:value.after,destination:{repository,remote,url,branch,base}};
   }
+  if (index > 0 && object(value) && ['publish_task_branch','finish_task_branch'].includes(String(value.action)) &&
+    ['failed','succeeded'].includes(String(value.after)) && Object.keys(value).every(k => ['after','action'].includes(k)))
+    return {action:String(value.action), after:String(value.after)};
   if (!object(value) || Object.keys(value).some(k => !['action','after','executor','argv','timeoutSeconds'].includes(k)) ||
-    value.action !== 'supervised_run' || !(index === 0 ? value.after === 'owner' : ['succeeded','failed'].includes(String(value.after))) ||
+    value.action !== 'supervised_run' || !(index === 0 ? value.after === 'owner' : ['succeeded','failed','branch_updated'].includes(String(value.after))) ||
     !validId(value.executor) || !validExecutorArgv(value.argv) || !value.argv.includes('{revision}') ||
     value.argv.some(arg => arg.includes('{') && !['{revision}','{branch}'].includes(arg)) ||
     !Number.isSafeInteger(value.timeoutSeconds) || Number(value.timeoutSeconds) < 1 || Number(value.timeoutSeconds) > 86400)
@@ -39,6 +42,9 @@ export function loadTaskPolicies(file: string | undefined, workspace: string) {
         throw Error('A named task profile requires 2 to 16 ordered stages.');
       const steps = stages.map(stage);
       if (steps.slice(0,-1).some(step => step.action === 'audited_publish')) throw Error('Audited publication must be the final stage.');
+      if (steps.some((step,i) => (step.action === 'finish_task_branch' && i !== steps.length - 1) ||
+        (i > 0 && (steps[i-1].action === 'publish_task_branch') !== (step.after === 'branch_updated'))))
+        throw Error('A branch update emits branch_updated. Closure must be the final stage.');
       parsed.set(name, {stages:steps});
     }
     policies.set(bot, parsed);

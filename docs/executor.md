@@ -364,6 +364,7 @@ connector exit can leave a submission in progress. Inspect its durable helper
 record and the remote ref before retrying an interrupted operation.
 Ordinary publication continues to use the connector's approval workflow.
 
+
 ## Owner-started task continuation
 
 A bot can run an ordered, bounded sequence of supervised executor commands.
@@ -422,3 +423,18 @@ different local HEAD, declined audit or unavailable grant stops the task.
 A durable record written immediately before push allows restart to recognize
 the exact update already on the destination. An uncertain error reported by
 the running connector revokes the task for owner inspection.
+
+A profile can include `{"after":"failed","action":"publish_task_branch"}`
+after a supervised build. In the verified result turn, the agent can fix the
+build, commit and call the existing branch tool with the new head, original
+base and the branch selected at task start. The next supervised stage uses
+`"after":"branch_updated"` to validate the confirmed head. A final successful
+review may authorize `{"after":"succeeded","action":"finish_task_branch"}`.
+
+The configured helper must implement `resume_task_branch` and
+`resume_finish_task_branch`. Each takes the original scope, branch, candidate
+head, original base and the receipt's expected remote tip. Under the same lock
+as ordinary publication, require an existing open binding, check ancestry and
+the leased remote tip, then return JSON with `branch`, `sha` and `closed`.
+Preserve the result of an identical retry. A helper that has only the ordinary
+owner operations must reject the new operation names.

@@ -65,7 +65,7 @@ export function checkTaskBranchHelper(file: string, workspace: string) {
 
 export function taskBranchAction(file: string, cwd: string, bot: string, owner: string, run = runHelper) {
   if (!isAbsolute(file)) throw new Error('TASK_BRANCH_HELPER must be an absolute path.');
-  return async (input: unknown, origin: Origin, signal?: AbortSignal) => {
+  return async (input: unknown, origin: Origin, signal?: AbortSignal, expectedTip?: string) => {
     if (origin.sender !== owner || !origin.session || !origin.event) throw new PublicError('Task publication requires the owner and an active native session.');
     const { action, branch, head, base } = (input ?? {}) as Record<string, unknown>;
     if ((action !== 'publish_task_branch' && action !== 'finish_task_branch') || !input || typeof input !== 'object'
@@ -74,6 +74,14 @@ export function taskBranchAction(file: string, cwd: string, bot: string, owner: 
       || typeof head !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)
       || typeof base !== 'string' || base.length !== head.length || !/^[0-9a-f]+$/.test(base)) throw new PublicError('Expected a task branch, exact head and original base.');
     const scope = createHash('sha256').update(JSON.stringify([bot, owner, origin.room, origin.thread ?? '', origin.key, origin.session])).digest('hex');
-    return run(file, [action, scope, branch, head, base], cwd, signal);
+    if (expectedTip === undefined) return run(file, [action, scope, branch, head, base], cwd, signal);
+    const finish = action === 'finish_task_branch';
+    if (expectedTip.length !== head.length || !/^[a-f0-9]+$/.test(expectedTip) || (finish && head !== expectedTip))
+      throw new PublicError('Task receipt revision differs from this branch operation.');
+    const result = await run(file, [finish ? 'resume_finish_task_branch' : 'resume_task_branch', scope, branch, head, base, expectedTip], cwd, signal);
+    const confirmed = JSON.parse(result);
+    if (confirmed?.branch !== branch || confirmed.sha !== head || confirmed.closed !== finish)
+      throw new PublicError('Helper did not confirm the requested revision and binding.');
+    return result;
   };
 }

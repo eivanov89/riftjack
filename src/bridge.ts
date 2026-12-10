@@ -92,6 +92,7 @@ type Options = {
     publish(target:BackgroundTarget,delivery:string,input:unknown,signal:AbortSignal):Promise<string> };
   continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
+  resumeTaskBranch?: (input: unknown, target: BackgroundTarget & {event:string}, signal: AbortSignal) => Promise<string>;
   taskBranch?: (input: unknown, origin: BackgroundTarget & { event: string }, signal: AbortSignal) => Promise<string>;
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
@@ -142,7 +143,7 @@ function publicationOrigin(active: Active) {
 
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
-  branchGrant?: { live: boolean };
+  branchGrant?: { live: boolean; receipt: boolean };
   originatingSender?: string;
   caseReceipt?: string;
   humanRequest?: ReturnType<typeof originatingHuman>;
@@ -844,7 +845,7 @@ export class Bridge {
         const includeRestart = verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
             o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session;
         const inputs = requestEvent === event && batch.length ? batch : [requestEvent];
-        const branchGrant = { live: !includeRestart && !replayingAttempt &&
+        const branchGrant = { receipt: !!background && requestEvent === event && !includeRestart && !replayingAttempt, live: !includeRestart && !replayingAttempt &&
           inputs.every(input => originatingHuman(room, input)?.sender === o.owner) };
         current.branchGrant = branchGrant;
         current.originatingSender = includeRestart || replayingAttempt ? undefined : originatingSender(requestEvent);
@@ -938,6 +939,8 @@ export class Bridge {
             const action = (input as { action?: string } | null)?.action;
             if (o.taskBranch && (action === 'publish_task_branch' || action === 'finish_task_branch')) {
               if (o.isStopping?.()) throw new PublicError('The connector is stopping.');
+              if (taskBranches && branchGrant.receipt && o.resumeTaskBranch && o.executorJobs!.permitted(origin.sender))
+                return o.resumeTaskBranch(input, origin, signal);
               if (!taskBranches || !branchGrant.live || !o.executorJobs!.permitted(origin.sender)) throw new PublicError('Task branches require a fresh owner request.');
               return o.taskBranch(input, origin, signal);
             }
@@ -1327,6 +1330,7 @@ export class Bridge {
       const original = active.originatingSender;
       if (active.running && originatingSender(event) !== active.originatingSender) active.originatingSender = undefined;
       const grant = active.branchGrant;
+      if (grant && active.running) grant.receipt = false;
       const mixed = active.running && grant?.live && (room !== active.room || originatingHuman(room, event)?.sender !== o.owner);
       if (mixed) grant.live = false;
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,
