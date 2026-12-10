@@ -632,10 +632,9 @@ async function main() {
         start:(target,event,input) => caseTasks.start({...target,bot:account.userId},event,input),
         revoke:target => caseTasks.revoke({...target,bot:account.userId}),
         publish:(target,delivery,input,signal) => caseTasks.publish({...target,bot:account.userId},delivery,input,signal,
-          async (request,lifetime,context,recovery,check) => {
+          async (request,lifetime,context,recovery,check,shared) => {
             await publishVerifiedTask(request,botConfig.workspace,publication,lifetime,async () => {
-              const shared = handoffs?.noticeRoom(account.userId, delivery.slice('$timer-'.length));
-              if (!shared || stopping || restart.pending || !await privateRoom(shared,target.sender) ||
+              if (stopping || restart.pending || (shared !== undefined && !await privateRoom(shared,target.sender)) ||
                 !await isPrivateRoom(client,target.room,account.userId,access.owner,authorized))
                 throw new PublicError('Case publication lost its authorized conversation.');
               await check();

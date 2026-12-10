@@ -19,7 +19,7 @@ type CaseTask = { event:string; coordinator:TaskScope; case:string; dispatch:str
   closed:boolean; bindings:Record<string,Binding>; attempts:Attempt[] };
 type Evidence = NonNullable<ReturnType<CaseHandoffs['publicationEvidence']>>;
 type Publish = (request:TaskPublication, signal:AbortSignal, context:string,
-  recovery:{prepared():boolean; record():void}, authorize:() => Promise<void>) => Promise<void>;
+  recovery:{prepared():boolean; record():void}, authorize:() => Promise<void>, sourceRoom:string | undefined) => Promise<void>;
 const object = (v:unknown): v is Record<string,unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const caseName = /^[a-z][a-z0-9_]{0,47}\/[0-9]{4}_[a-z][a-z0-9_]{0,63}$/;
 const fail = (message:string):never => { throw new PublicError(message); };
@@ -129,7 +129,7 @@ export class CasePublications {
       input = request;
     }
     const evidence = () => ownerStart
-      ? {case:t.case, dispatch:t.dispatch, source:t.source, revision:t.source, phase:'owner-start'}
+      ? {case:t.case, dispatch:t.dispatch, source:t.source, revision:t.source, phase:'owner-start', room:undefined}
       : this.handoffs.publicationEvidence(s.bot,id,s);
     const matches = (e?:Pick<Evidence,'case'|'dispatch'|'source'>) => e && e.case === t.case && e.dispatch === t.dispatch && e.source === t.source;
     const receipt = evidence();
@@ -158,7 +158,7 @@ export class CasePublications {
     try {
       await execute({repository:parsed.repository,remote:parsed.remote,url:b.rule.url,branch,head,base:attempt.base},lifetime,
         JSON.stringify({case:t.case,dispatch:t.dispatch,source:t.source,phase:receipt.phase,revision:receipt.revision,
-          transition:transition.name}), {prepared:() => attempt.prepared, record:() => { attempt.prepared = true; this.save(t); }}, authorize);
+          transition:transition.name}), {prepared:() => attempt.prepared, record:() => { attempt.prepared = true; this.save(t); }}, authorize, receipt.room);
       lifetime.throwIfAborted();
       attempt.done = true; b.tip = head;
       if (transition.closes) t.closed = true;
