@@ -110,8 +110,7 @@ operations. [Network setup](setup.md#optional-codex-command-network-access)
 explains limits. Pi does not provide an OS sandbox.
 
 `auto_review` uses Codex's own reviewer and requires CLI/policy support.
-`never` still denies escalations. Connector-owned publication, detached-run and
-explicit confirmation tools retain their human approval. Questions and login
+`never` still denies escalations. Detached runs and explicit confirmations require Matrix approval. Publication uses a matching audited grant or Matrix confirmation. Questions and login
 prompts remain interactive. [Automatic approval setup](setup.md#configuration-values-and-automatic-approval)
 explains how to select it. `CLAUDE_PERMISSION_MODE=auto` requests Claude Code's classifier with writable
 mode, `CLAUDE_APPROVAL_POLICY=on-request`, and a confirmation channel. Read-only
@@ -202,3 +201,46 @@ inbox processing, the affected bot resumes from its last committed sync token.
 Other bots continue polling. A failed inbox or checkpoint write still stops the
 connector so its supervisor can recover the durable state. Riftjack does not
 automatically repeat a Matrix write after a lost response.
+
+### Audited Git publication
+
+The bot’s private directory is `DATA_DIR/bots/<hash>`, where `<hash>` is the lowercase hexadecimal SHA-256 of its full Matrix user ID. Store one grant in `publication-grant.json`, an array in `publication-grants.json`, or both. The loader combines entries from both files. Per-bot grants take an absolute repository path.
+
+To share defaults, place an array in `DATA_DIR/publication-defaults.json`. Each default’s workspace is a nonempty relative path without `..` components. Use `.` for the bot workspace itself. For both per-bot grants and defaults, the loader resolves the repository path inside the bot workspace. A broken or out-of-workspace alias disables that route for the bot and preserves its exclusive restriction. If a configured route unexpectedly requests confirmation or rejects a destination, check the bot’s current workspace and the resolved repository path.
+
+```json
+[{
+  "workspace": "projects/demo",
+  "remote": "origin",
+  "url": "https://github.com/example/demo.git",
+  "branchPrefix": "tasks/",
+  "auditor": "/opt/demo/bin/audit-publication",
+  "allowBatch": true
+}]
+```
+
+A model turn can use the standing grant when its triggering Matrix message and
+any batched or accepted steering messages are fresh messages from the owner
+in the bot's home room. A connector notice, reaction or replay of an attempted
+request requires a fresh owner turn. While the backend is acknowledging mixed
+feedback, new publication requests use the ordinary policy for ineligible
+turns. If the backend queues that feedback for later, subsequent calls in
+the original turn regain its eligibility. Linked observations, connector context, session history
+and tool output can influence the model's proposal. Every proposed ref must
+still pass the configured grant, audit and lease checks.
+
+This example is an instance default. Place the grant files and auditor outside all agent workspaces, in operator-controlled directories where agent processes cannot modify or replace them. A shared writable temporary directory is unsuitable. The connector reads instance defaults at startup and applies that snapshot to bots created later. It reads per-bot files at startup for saved accounts and on first connection for new bots. Restart to apply edited declarations to all bots. Background and peer-triggered turns require a new owner message in the private chat to use a standing grant. An exclusive grant cannot configure history replacement to prompt. Grant evaluation trusts the host account’s Git installation, repository configuration, credential helpers and hooks. This includes operator-configured transfer sources used by Git itself when handling the URLs and object IDs selected by the connector. Only enable it for repositories and workspaces managed under that trust boundary.
+
+Keep the checkout at the same canonical location throughout a standing publication. The connector checks the worktree directory identity before starting each audit and Git operation. The connector checks clone completeness during preparation and after all audits, and rechecks the reviewed destination before final authorization. Keep operator-managed Git configuration stable during publication. Standing grants require a full clone. The connector refuses a matching package if the effective Git configuration contains `extensions.partialClone`, `remote.<name>.promisor` or `remote.<name>.partialCloneFilter`. Use a complete repository without these settings so rendering the review cannot fetch missing objects from a promisor.
+
+A standing grant requires a saved native session. In a new chat or after `!reset`, send a normal message before using `!publish` with that grant. The original request and selected publication conversation must both belong to the owner in the bot’s home room. The repository, remote name, push URL and branch must match the grant. Use the URL reported by `git remote get-url --push <remote>`. For a standing grant, that literal must not match another Git read or push URL rewrite prefix. Ordinary interactive publication and the report-only CLI allow a matching rewrite that preserves the reviewed URL for both reads and pushes. A prefix ends with a slash. An empty prefix covers branches other than `main` and `master`. A grant with `branch` and `exclusive: true` selects one exact branch and suppresses other publication paths for that bot. An exclusive policy uses only the bot’s exclusive entries.
+
+Before pushing, the connector runs the auditor in the repository once per destination. Its arguments are the branch, full reviewed commit ID and expected old tip (or `new`). A nonzero exit stops the complete operation. A permitted batch uses a single atomic push with an exact lease on each destination. Subsequent local changes cannot substitute another commit. The connector rechecks authorization before pushing.
+
+Each audit has a 120-second deadline. Its output is discarded. The auditor receives the same reduced host environment as publication Git commands, including the host path, home directory and SSH agent socket when set. Cancellation or expiry terminates the auditor and its foreground process group on macOS and Linux. Run checks in that group. The auditor manages the lifetime of any work it starts in a separate session or on another host.
+
+Set `reviewBaseBranch` to allow a published review base. Its remote must match the grant’s destination or `upstreamUrl`. The branch’s own published destination is also eligible. The auditor can decide whether to admit the actual old and new tips. History replacement is refused by default. Set `historyReplacement` to `"prompt"` to require interactive approval for such updates. Every matching route must satisfy the grant’s full-clone and URL requirements before Git reads history to determine whether the update needs that prompt. Requests outside a nonexclusive grant use the existing interactive review.
+
+`TASK_CONTINUATION_FILE` optionally selects the operator JSON policy for owner-started
+tasks. Each bot has its own named action sequences. With the variable unset,
+no continuation profile can authorize a command. See [task continuation](executor.md#owner-started-task-continuation).

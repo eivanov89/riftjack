@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, NOTICE, RESTART_PROMPT, sessionKey, type MatrixEvent } from '../src/bridge.js';
+import { PublicationJobs } from '../src/publication-jobs.js';
 import { State } from '../src/state.js';
 
 const room = '!home:example.com', sender = '@alice:example.com', bot = '@bot:example.com';
@@ -49,6 +50,48 @@ test('recovering an unfinished human message consumes the notice without a secon
   assert.equal(f.prompts.length, 1); assert.match(f.prompts[0], /continue/);
   assert.ok(f.prompts[0].endsWith(RESTART_PROMPT));
   assert.equal(f.contexts[0].content?.[NOTICE], undefined);
+});
+
+test('manual publication after reset uses the sessionless path until a new message starts a session', async t => {
+  const calls: string[] = [], dir = mkdtempSync(join(tmpdir(), 'reset-publication-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const jobs = new PublicationJobs(join(dir, 'jobs.json'), { valid: () => true, authorize: async () => {},
+    notify() {}, send: async () => {}, report: error => { throw error; }, timeoutMs: 2000, execute: async () => 'Published.' });
+  t.mock.method(jobs, 'start', async () => { calls.push('session'); return 'Queued.'; });
+  const f = fixture(t, { publications: jobs, publish: async () => { calls.push('sessionless'); return 'Reviewed.'; },
+    run: async (_mode, _prompt, key) => { f.state.update(key, { codex: 'new-session' }); return 'Done'; } });
+  t.after(() => { f.bridge.stop(); jobs.stop(); });
+  const command = '!publish {"repository":".","remote":"origin","branch":"topic"}';
+  await f.bridge.handle(room, event('$reset', '!reset'));
+  await f.bridge.handle(room, event('$no-session', command));
+  await f.bridge.handle(room, event('$help', '!help'));
+  const help = f.replies.find(text => text.includes('!publish {'));
+  assert.match(help!.split('\n').find(line => line.includes('!publish {'))!, /session/);
+  await f.bridge.handle(room, event('$new', 'Start a session'));
+  await f.bridge.handle(room, event('$has-session', command));
+  assert.deepEqual(calls, ['sessionless', 'session']);
+});
+
+test('a restart instruction merged into a human turn carries no standing grant', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'restart-origin-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const origins: unknown[] = [];
+  let done = gate();
+  const options = { valid: () => true, authorize: async () => {}, notify: () => done.resolve(), timeoutMs: 2000,
+    send: async () => {}, report: (error: unknown) => { throw error; } };
+  const jobs = new PublicationJobs(join(dir, 'jobs.json'), { ...options, execute: async (_input, _signal, _interact, _authorize, _target, origin) => {
+    origins.push(origin); return 'Publication declined.';
+  } });
+  t.after(() => jobs.stop());
+  const f = fixture(t, { publications: jobs, run: async (_mode, _prompt, _key, signal, _sender, _files, _interact, publish) => {
+    await publish!({ repository: '.', remote: 'origin', branch: 'topic' }, signal);
+    await done.promise; return 'Done';
+  } });
+  f.bridge.capture(room, event());
+  await f.bridge.recoverMessages();
+  done = gate();
+  await f.bridge.handle(room, event('$next'));
+  assert.deepEqual(origins, [undefined, { sender, room }]);
 });
 
 test('background result gets the pending restart notice instead of a separate turn', async t => {

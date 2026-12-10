@@ -331,3 +331,62 @@ exit "$status"
 ```
 
 The Git server must allow fetching the supplied pushed commit. Full logs and artifacts stay on the build host. The wrapper prints their locations and up to 1500 bytes of error output. The executor runner terminates a job when captured stdout/stderr (including stream labels) reaches **8 MiB**. Redirection in the wrapper keeps verbose build output out of that capture. Timeout and cancellation signal the ordinary process group; detached daemons and privileged children may survive. Keep the build in the foreground and inspect host-side effects after interruption.
+
+## Owner-started task continuation
+
+A bot can run an ordered, bounded sequence of supervised executor commands.
+Set `TASK_CONTINUATION_FILE` to an operator-owned JSON file outside every agent
+workspace and restart the connector. Use one profile per approved sequence.
+This example uses one coding bot with an existing encrypted executor route
+named `build`. The two executable paths refer to programs on that executor.
+
+```json
+{
+  "@builder:example.com": {
+    "feature-check": [
+      {"after":"owner","action":"supervised_run","executor":"build","argv":["/opt/demo/build","{branch}","{revision}"],"timeoutSeconds":900},
+      {"after":"succeeded","action":"supervised_run","executor":"build","argv":["/opt/demo/review","{revision}"],"timeoutSeconds":300}
+    ]
+  }
+}
+```
+
+In the bot's encrypted private conversation, establish a native session and
+use `!task profiles` to inspect the available commands. For example, send
+`!task start feature-check feature/parser 0123456789abcdef0123456789abcdef01234567`.
+The start authorizes these two commands for this branch and revision. Arguments
+are separate strings. Programs must check out and validate the supplied exact
+revision. Keep the executable, disclosure destination and review options fixed
+in the operator policy. Each listed stage runs at most once. Configure a
+separate stage for each authorized review attempt, up to 16 total stages.
+
+A matching terminal observation in the executor journal admits the next
+command. The connector checks the original bot, owner, room, thread, native
+session, task, executor route and revision. The executor retains its normal
+host policy. Process output and Matrix message text are never interpreted as
+authorization. A command in flight can finish after cancellation. Use
+`!task pause`, `!task close`, `!cancel` or a session reset to revoke further
+dispatch. Starting a new workflow requires a fresh owner command.
+
+For a model-free example with an existing executor checkout in `projects/demo`,
+use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`
+for the first command and `["/usr/bin/git","-C","projects/demo","show","--stat","--oneline","{revision}"]`
+for the review. The second job inspects exactly the object that passed the first.
+
+An audited publication can be the final stage of a task:
+
+```json
+{"after":"succeeded","action":"audited_publish","destination":{
+  "repository":".","remote":"origin","url":"https://example.com/demo.git",
+  "branch":"{branch}","base":"0123456789abcdef0123456789abcdef01234567"
+}}
+```
+
+The owner selects the feature branch and full candidate revision at start.
+The operator pins the expected current destination tip and configures a
+matching publication grant and auditor. After the successful check Riftjack
+audits the exact fast-forward before pushing with a lease. A changed tip,
+different local HEAD, declined audit or unavailable grant stops the task.
+A durable record written immediately before push allows restart to recognize
+the exact update already on the destination. An uncertain error reported by
+the running connector revokes the task for owner inspection.

@@ -12,6 +12,29 @@ const target: BackgroundTarget = { room: '!room:test', sender: '@alice:test', ke
 const input = { repository: '.', remote: 'origin', branch: 'main' };
 const deferred = () => { let resolve!: () => void; return { promise: new Promise<void>(r => { resolve = r; }), resolve: () => resolve() }; };
 async function until(check: () => boolean) { for (let i = 0; i < 200; i++) { if (check()) return; await new Promise(r => setTimeout(r, 5)); } assert.fail('Condition not reached'); }
+test('publication samples turn eligibility after asynchronous admission checks', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'publication-timing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const entered = deferred(), allowed = deferred(), seen = deferred();
+  let checked = false, sampled = false;
+  const jobs = new PublicationJobs(join(dir, 'jobs.json'), {
+    valid: () => true, authorize: async () => { entered.resolve(); await allowed.promise; checked = true; },
+    execute: async (_input, _signal, _interact, _authorize, _target, origin) => {
+      assert.deepEqual(origin, { sender: target.sender, room: target.room }); seen.resolve(); return 'Publication declined.';
+    }, send: async () => {}, notify: () => {}, report: error => { throw error; }, timeoutMs: 2000,
+  });
+  t.after(() => jobs.stop());
+  const call = jobs.start(input, target, new AbortController().signal, () => {
+    assert.equal(checked, true); sampled = true; return { sender: target.sender, room: target.room };
+  });
+  await entered.promise;
+  assert.equal(sampled, false);
+  allowed.resolve();
+  await call;
+  assert.equal(sampled, true);
+  await seen.promise;
+});
+
 function fixture(t: { after(fn: () => void): void }, timeoutMs = 10000) {
   const dir = mkdtempSync(join(tmpdir(), 'publication-jobs-'));
   const path = join(dir, 'jobs.json');
@@ -46,6 +69,19 @@ function fixture(t: { after(fn: () => void): void }, timeoutMs = 10000) {
     records: () => JSON.parse(readFileSync(path, 'utf8')).jobs,
   };
 }
+
+test('a grant-authorized operation reports the push while awaiting its result', async t => {
+  const f = fixture(t), entered = deferred(), release = deferred();
+  const jobs = new PublicationJobs(join(f.dir, 'granted.json'), { ...f.options,
+    execute: async (_input, _signal, _interact, authorize) => {
+      await authorize(); entered.resolve(); await release.promise; return 'Published exact commit.';
+    } });
+  try {
+    const { publication_id } = JSON.parse(await jobs.start(input, target, new AbortController().signal));
+    await entered.promise;
+    assert.equal(jobs.confirmationState(target, publication_id), 'publishing');
+  } finally { release.resolve(); await new Promise(resolve => setImmediate(resolve)); jobs.stop(); }
+});
 
 test('publication survives its submitting signal, accepts a later approval and persists a deduplicated result', async t => {
   const f = fixture(t), turn = new AbortController();

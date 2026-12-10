@@ -7,10 +7,9 @@ publication or the result of an independently running task.
 ## Publication
 
 `prepare_publish` admits an operation into `PublicationJobs` and returns its ID.
-The connector prepares and delivers the review, accepts a scoped human decision,
-and executes the existing reviewed push. Ending the submitting turn or closing
+The connector prepares the review, authorizes a matching audited grant or obtains a scoped Matrix decision, and executes the reviewed push. Ending the submitting turn or closing
 its MCP connection does not withdraw that operation. Its own deadline, explicit
-cancellation, session reset, revoked access or connector shutdown can stop it.
+cancellation, session reset, revoked access or connector shutdown can stop it. Cancelling a running audit stops its foreground process group on macOS and Linux.
 
 The operation saves its outcome before handing it to `BackgroundTasks.notify`.
 The notification ID is derived from the operation ID, so retrying delivery does

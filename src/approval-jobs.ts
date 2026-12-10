@@ -6,6 +6,7 @@ import { markdownText } from './manager-format.js';
 import { PublicError, errorMessage } from './errors.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
+export type HumanRequest = Pick<BackgroundTarget, 'sender' | 'room'>;
 export type ApprovalState = 'preparing' | 'awaiting_approval' | 'publishing' | 'executing' | 'succeeded' | 'declined' | 'failed' | 'cancelled' | 'expired' | 'interrupted' | 'approved' | 'prepared' | 'closed';
 type Job = { id: string; target: BackgroundTarget; input: unknown; state: ApprovalState;
   created: number; expires: number; result?: string; notified?: boolean; confirmationId?: string };
@@ -22,7 +23,7 @@ export type ApprovalJobOptions = {
   timeoutMs: number;
   valid: (target: BackgroundTarget) => boolean;
   authorize: (target: BackgroundTarget) => Promise<void>;
-  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget) => Promise<string>;
+  execute: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, target: BackgroundTarget, humanRequest?: HumanRequest) => Promise<string>;
   send: (target: BackgroundTarget, request: Interaction, text: string, controls: ReactionControls, markdown: string, signal: AbortSignal) => Promise<void>;
   notify: (id: string, target: BackgroundTarget, message: string) => void;
   report: (error: unknown) => void;
@@ -72,7 +73,7 @@ export class ApprovalJobs {
     live.controller.signal.throwIfAborted();
     if (!this.options.valid(live.job.target)) throw new PublicError(`${this.options.label} access or session changed.`);
   }
-  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal): Promise<string> {
+  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, getHumanRequest?: () => HumanRequest | undefined): Promise<string> {
     signal.throwIfAborted();
     const parsed = this.options.validate(input);
     await this.options.authorize(target);
@@ -85,6 +86,7 @@ export class ApprovalJobs {
     if (this.jobs.length >= 100) throw new PublicError('Approval history is full of undelivered results.');
     const now = Date.now(), timeout = this.options.timeoutFor?.(parsed) ?? this.options.timeoutMs;
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86_400_000) throw new PublicError('Invalid operation timeout.');
+    const humanRequest = getHumanRequest?.();
     const job: Job = { id: randomUUID(), target: { ...target }, input: parsed, state: 'preparing', created: now, expires: now + timeout };
     this.jobs.push(job);
     try { this.save(); } catch (error) { this.jobs.pop(); throw error; }
@@ -93,10 +95,10 @@ export class ApprovalJobs {
     timer.unref();
     const live = { job, controller, timer, interactions: new Interactions() };
     this.live.set(job.id, live);
-    void this.run(live).catch(this.options.report);
+    void this.run(live, humanRequest).catch(this.options.report);
     return JSON.stringify({ [this.options.idField]: job.id, status: 'preparing', message: this.options.receipt });
   }
-  private async run(live: Live) {
+  private async run(live: Live, humanRequest?: HumanRequest) {
     const { job, controller, interactions } = live;
     try {
       await this.authorize(live);
@@ -111,7 +113,11 @@ export class ApprovalJobs {
         if (decision === request.approve) { job.state = this.options.kind === 'publication' ? 'publishing' : 'executing'; this.save(); }
         return decision;
       };
-      const result = await this.options.execute(job.input, controller.signal, interact, () => this.authorize(live), job.target);
+      const authorizeAction = async () => {
+        await this.authorize(live);
+        if (this.options.kind === 'publication' && job.state === 'preparing') { job.state = 'publishing'; this.save(); }
+      };
+      const result = await this.options.execute(job.input, controller.signal, interact, authorizeAction, job.target, humanRequest);
       // A successful Git response is evidence even if cancellation raced with it.
       job.result = result;
       job.state = this.options.outcome(result);

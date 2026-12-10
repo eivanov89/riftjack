@@ -36,6 +36,7 @@ for (const kind of ['codex', 'claude'] as const) test(kind + ' help renders list
   const parts = replyContent(botHelp(kind), true);
   const html = parts.map(p => p.formatted_body).join('');
   const plain = parts.map(p => p.body).join('');
+  assert.match(plain, /!publish[^\n]*standing grant/i);
   assert.ok(parts.every(p => p.format === 'org.matrix.custom.html'));
   assert.match(html, /<h2>/);
   assert.match(html, /<h3>Basic commands<\/h3>/);

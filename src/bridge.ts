@@ -88,6 +88,7 @@ type Options = {
   publish?: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) => Promise<string>;
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
+  continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
@@ -115,8 +116,21 @@ function help(kind: Mode): string {
   return kind === 'manager' ? MANAGER_HELP : botHelp(kind);
 }
 
+function originatingHuman(room: string, event: MatrixEvent) {
+  return event.sender && event.type === 'm.room.message' && event.content &&
+    !event.content[AGENT_TRIGGER] && !event.content[NOTICE] && !event.content[SERVICE]
+    ? { sender: event.sender, room } : undefined;
+}
+
+function publicationOrigin(active: Active) {
+  const submitted = active.humanRequest;
+  // Only an eligible submission that stays eligible through admission gets the grant.
+  return () => submitted === active.humanRequest ? submitted : undefined;
+}
+
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
 type Active = {
+  humanRequest?: ReturnType<typeof originatingHuman>;
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
@@ -551,6 +565,14 @@ export class Bridge {
         : 'The connector is restarting or stopping. Please retry in a few seconds.');
       return;
     }
+    if (!media && /^!task(?:\s|$)/.test(prompt)) {
+      if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || event.sender !== o.owner || o.shared?.(room)) return;
+      const target = this.publicationTarget(room, event, backendKey);
+      if (!target || !o.continuation) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
+      try { await reply(o.continuation.command(prompt, target, event.event_id)); }
+      catch (error) { await reply(errorMessage(error, 'Task command failed')); }
+      return;
+    }
     if (verb === 'pending') {
       const items = this.pendingConfirmations({ room, event, key: backendKey });
       await this.reply(room, event, items.length ? items.map(item => pendingLine(room, item)).join('\n\n')
@@ -682,6 +704,7 @@ export class Bridge {
     }
     if (verb === 'cancel') {
       const target = this.publicationTarget(room, event, backendKey);
+      const revoked = target && o.continuation?.revoke(target);
       const cancelledPublication = target ? this.approvalJobs().map(jobs => jobs.cancel(target)).some(Boolean) : false;
       if (this.restartNotice?.key === key) this.restartNotice = undefined;
       const relation = event.content?.['m.relates_to'];
@@ -693,7 +716,7 @@ export class Bridge {
         this.active.cancelled = true;
         this.active.controller.abort();
         await reply('Cancellation requested. Changes already made are retained.');
-      } else await reply(cancelledPublication ? 'Operation cancellation requested. Effects already started may have completed; inspect their saved results.' : removed || saved ? `Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.` : 'No active task in your conversation.');
+      } else await reply(revoked ? 'Task continuation cancelled.' : cancelledPublication ? 'Operation cancellation requested. Effects already started may have completed; inspect their saved results.' : removed || saved ? `Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.` : 'No active task in your conversation.');
       return;
     }
     if (!prompt || prompt.length > 16_000) { await this.reply(room, event, 'Supply a prompt of 1–16,000 characters.\n' + help(o.kind), true); return; }
@@ -737,6 +760,7 @@ export class Bridge {
         relation?.rel_type === 'm.thread' ? relation.event_id ?? null : null);
       const target = this.publicationTarget(room, event, backendKey);
       if (target) for (const jobs of this.approvalJobs()) jobs.cancel(target);
+      if (target) o.continuation?.revoke(target);
       o.state.reset(key); await reply('Your conversation state has been reset.'); return;
     }
     const controller = new AbortController();
@@ -767,7 +791,7 @@ export class Bridge {
       background?.admitted();
       try { await o.turnStarted?.(); } catch (error) { o.report(error); }
       runId = o.journal?.begin(key, event.event_id);
-      if (verb === 'publish') await reply('Preparing the complete publication review…');
+      if (verb === 'publish') await reply('Preparing the publication request…');
       const attachments: IncomingAttachment[] = [];
       for (const input of batch.length ? batch : [event]) attachments.push(...await this.receive(room, input, current));
       const initialPrompt = batch.length > 1 ? 'Queued messages from the same human in this conversation, in order:\n'
@@ -787,6 +811,15 @@ export class Bridge {
         if (runId) o.journal!.update(runId, runStage);
         current.running = true;
         const requestEvent = next.event;
+        // Linked peer and service turns can carry the owner's ID for private reply routing.
+        const restart = this.restartNotice;
+        const includeRestart = verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
+          o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session;
+        const replayingAttempt = next.event === event && (previouslyAttempted || retryMode === 'attempted');
+        const inputs = requestEvent === event && batch.length ? batch : [requestEvent];
+        const human = originatingHuman(room, requestEvent);
+        current.humanRequest = !includeRestart && !replayingAttempt && human &&
+          inputs.every(input => originatingHuman(room, input)?.sender === human.sender) ? human : undefined;
         const turnLifetime = new AbortController();
         // Track actual agent deliveries for this turn, never service notices or
         // a previous turn's output. The transport reports each delivered part.
@@ -820,6 +853,7 @@ export class Bridge {
             else await this.reply(room, requestEvent, text);
           });
         const publish: PublishAction | undefined = o.publish || o.publications ? async (input, callSignal) => {
+          const origin = publicationOrigin(current);
           const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
           const selected = await selectConversation(input, signal);
           input = selected.input;
@@ -827,7 +861,7 @@ export class Bridge {
             const target = this.publicationTarget(selected.context.room, selected.context.event, selected.context.key);
             if (!target) throw new PublicError('The agent session is not ready for publication.');
             turnLifetime.signal.throwIfAborted(); controller.signal.throwIfAborted();
-            return o.publications.start(input, target, AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]));
+            return o.publications.start(input, target, signal, origin);
           }
           if (selected.conversation) throw new PublicError('Selected-conversation publication requires connector-owned operations.');
           if (current.publication) throw new PublicError('A publication review is already pending.');
@@ -952,9 +986,7 @@ export class Bridge {
         if (next.event.content?.[NOTICE] === 'restart' && !o.decoratePrompt) {
           modelPrompt = 'Connector restart notice (not a human message):\n' + modelPrompt;
         }
-        const restart = this.restartNotice;
-        if (verb !== 'publish' && !next.prompt.startsWith('!') && restart?.key === backendKey &&
-            o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'] === restart.session) {
+        if (includeRestart) {
           if (next.event.content?.[NOTICE] !== 'restart') modelPrompt += '\n\nConnector restart notice:\n' + restart.event.content!.body;
           const unfinished = o.restartContext?.(room, requestEvent, backendKey, restart.session);
           if (unfinished) modelPrompt += '\n' + unfinished;
@@ -964,7 +996,7 @@ export class Bridge {
         }
         const manualTarget = verb === 'publish' ? this.publicationTarget(room, requestEvent, backendKey) : undefined;
         const task = verb === 'publish' ? (o.publications && manualTarget
-          ? o.publications.start(publication, manualTarget, controller.signal)
+          ? o.publications.start(publication, manualTarget, controller.signal, publicationOrigin(current))
           : o.publish!(publication, controller.signal, interact, () => this.authorize(room, current)))
           : o.run(verb as Mode, modelPrompt,
             backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);
@@ -1239,9 +1271,18 @@ export class Bridge {
       active.controller.signal.throwIfAborted();
       if (active.failed) throw new PublicError('The task failed before your update could be applied. Please resend your message.');
       await this.authorize(room, active);
+      // Withdraw the turn's host grant before the backend can act on mixed input.
+      // A steering acknowledgement can be lost even after the input was accepted.
+      const original = active.humanRequest;
+      if (active.running && active.humanRequest) {
+        const human = originatingHuman(room, event);
+        if (human?.sender !== active.humanRequest.sender || human.room !== active.humanRequest.room) active.humanRequest = undefined;
+      }
       const accepted = active.running && await o.steer!(o.decoratePrompt?.(room, event, prompt, true) ?? prompt,
         active.backendKey, active.controller.signal, active.sender, attachments);
       if (!accepted) {
+        // A definitive refusal queues the input without adding it to this turn.
+        if (active.running) active.humanRequest = original;
         if (o.recoverMessages) o.state.setAttempted(o.botId, [event.event_id!], false);
         active.followups.push({ prompt, event, attachments });
       }
