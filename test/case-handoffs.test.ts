@@ -522,8 +522,10 @@ test('one owner start admits an audited case update and then integration at its 
   writeFileSync(audit,'#!/bin/sh\ntest -n "$4"\n',{mode:0o700});
   const mode = publicationMode([{workspace:repo,remote:'origin',url,branch:'main',exclusive:true,auditor:audit}]);
   const publish = (head:string, branch='main', origin=delivery, transition?:string) => tasks.publish(scope,origin,{repository:'.',remote:'origin',branches:[{branch,head}],...(transition ? {case_transition:transition} : {})},
-    new AbortController().signal,(request,signal,context,recovery,authorize) =>
-      publishVerifiedTask(request,repo,mode,signal,authorize,recovery,context));
+    new AbortController().signal,(request,signal,context,recovery,authorize,sourceRoom) => {
+      assert.equal(sourceRoom, origin === '$owner' ? undefined : room);
+      return publishVerifiedTask(request,repo,mode,signal,authorize,recovery,context);
+    });
   await assert.rejects(publish(reservation,'main','$other','reserve'));
   await publish(reservation,'main','$owner','reserve');
   tasks = open();
