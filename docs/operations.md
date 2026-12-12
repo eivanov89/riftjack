@@ -263,7 +263,7 @@ The report-only CLI includes `upstreamReference` in its metadata.
 
 Use `prepare_publish` with `branches: [{branch, head}, ...]` to review and publish
 up to 20 branches together. The exact commit IDs, remote tips and removed history
-are covered by one report and one approval. The connector rechecks remote tips
+are covered by one package. The connector audits every ref under a matching batch grant or obtains one human confirmation. The connector rechecks remote tips
 and uses one atomic push with a lease for each branch. An unsupported atomic push
 is an error; no sequential fallback occurs. After an interrupted push, inspect
 every destination before requesting another approval. See

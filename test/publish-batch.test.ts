@@ -1,3 +1,4 @@
+import { interactivePublication } from '../src/publication-grant.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -43,7 +44,7 @@ test('one review approves exact branch SHAs despite later checkout changes, with
     // caller's mutable input can change the already-reviewed package.
     f.git('switch', '--detach', f.base); f.input.branches[0].head = f.base;
     return { publish: true };
-  }, async () => {});
+  }, async () => {}, interactivePublication);
   assert.match(result, /Published atomic batch/); assert.equal(approvals, 1);
   assert.equal(f.tip('lower'), f.first); assert.equal(f.tip('upper'), f.second);
   assert.equal(f.git('ls-remote', '--tags', 'origin'), ''); assert.equal(existsSync(attachment), false);
@@ -69,7 +70,7 @@ for (const failure of ['decline', 'delivery', 'cancel', 'access', 'attachment'] 
     if (failure === 'delivery') throw new Error('delivery failed');
     if (failure === 'cancel') controller.abort(new Error('cancelled'));
     return { publish: failure !== 'decline' };
-  }, async () => { if (failure === 'access') throw new Error('access revoked'); });
+  }, async () => { if (failure === 'access') throw new Error('access revoked'); }, interactivePublication);
   if (failure === 'decline') assert.match(await run(), /declined/); else await assert.rejects(run);
   assert.equal(f.tip('lower'), f.base); assert.equal(f.tip('upper'), null);
   if (attachment) assert.equal(existsSync(attachment), false);

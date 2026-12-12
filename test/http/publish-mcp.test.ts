@@ -1,3 +1,4 @@
+import { interactivePublication } from '../../src/publication-grant.js';
 import { claudeHelp } from '../fixtures/claude-help.js';
 import { PublicationJobs } from '../../src/publication-jobs.js';
 import { test } from 'node:test';
@@ -165,7 +166,7 @@ if (args.includes('--print')) {
   const bridge = new Bridge({ botId: '@bot:test', kind, owner: config.owner, isAuthorized: () => true,
     isPrivateRoom: async () => true, since: 0, timeoutMs: 10_000, state, run: backend, steer: backend.steer,
     reply: async (_r, _e, text) => { messages.push(text); }, report: () => {},
-    publish: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize),
+    publish: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize, interactivePublication),
     sendAttachments: async (_r, _e, files) => {
       deliveries++;
       assert.match(readFileSync(files[0].path, 'utf8'), new RegExp(f.head));
@@ -210,7 +211,7 @@ for (const approved of [true, false]) test(`MCP batch waits for one approval and
     assert.match(readFileSync(request.attachments![0].path, 'utf8'), /Atomic publication package/);
     ready.resolve(); await decide.promise;
     return { publish: approved };
-  }, async () => {}), signal());
+  }, async () => {}, interactivePublication), signal());
   t.after(() => server.close());
   const schema = (await (await post(server, 'tools/list', 1)).json()).result.tools[0].inputSchema;
   assert.equal(schema.properties.branches.maxItems, 20);
@@ -244,7 +245,7 @@ for (const decision of ['approve', 'deny', 'changed'] as const) test(`connector-
   let result = '';
   const jobs = new PublicationJobs(join(f.root, 'publications.json'), {
     timeoutMs: 10000, valid: () => true, authorize: async () => {},
-    execute: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize),
+    execute: (input, signal, interact, authorize) => requestPublish(input, f.root, f.root, 1024 * 1024, signal, interact, authorize, interactivePublication),
     send: async (_target, request, _text, controls) => {
       assert.equal(request.attachments?.length, 1);
       assert.match(readFileSync(request.attachments![0].path, 'utf8'), /Update/);

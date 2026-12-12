@@ -177,7 +177,7 @@ were checked against Codex CLI `0.166.0-alpha.6`.
 Explicit reviewer selection applies to new and resumed threads and each new
 turn. Agent instructions distinguish automatic rejection from human denial.
 `!status` shows the configured policy and reviewer, not proof of a particular
-approval decision. Connector-owned confirmations follow their own policy, including any
+approval decision. Connector-owned confirmations follow their own policy, including matching [audited publication grants](configuration.md#audited-git-publication) and
 [host-approved detached commands](configuration.md#detached-launch-approval). Questions,
 authentication and other Matrix prompts remain interactive. Model catalog and
 usage queries do not start model turns or permit escalations.
@@ -197,7 +197,7 @@ Riftjack keeps sandboxing enabled and removes only its own blanket `Bash` ask
 rule for these sessions so eligible calls reach the classifier. Existing user
 and managed ask/deny rules remain in force. Prompts that still reach Matrix,
 including fallback prompts, require the human response. Connector-owned approvals follow their own policy, including
-[host-approved detached commands](configuration.md#detached-launch-approval).
+[audited publication grants](configuration.md#audited-git-publication) and [host-approved detached commands](configuration.md#detached-launch-approval).
 
 The CLI must advertise `auto`; account, model and organization support are
 checked by Claude Code. Use `!status` after a task to compare the requested mode

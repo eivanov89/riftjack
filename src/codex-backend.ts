@@ -171,8 +171,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         config: { forced_login_method: 'chatgpt', model_provider: 'openai', ...codexNetworkConfig(config.codexNetworkAllow), web_search: 'disabled',
           [`mcp_servers.${PUBLISH_SERVER}`]: publication ? { url: publication.url, http_headers: publication.headers,
             required: true, enabled: true, tool_timeout_sec: Math.ceil(config.timeoutMs / 1000), enabled_tools: ['prepare_publish'],
-            // Invoking this tool starts the review; requestPublish itself requires Matrix
-            // approval after delivering the HTML. Avoid an empty MCP consent form first.
+            // The connector evaluates the publication grant or requests Matrix confirmation.
             tools: { prepare_publish: { approval_mode: 'approve' } },
           } : disabledMcp,
           [`mcp_servers.${DETACHED_SERVER}`]: detached ? { url: detached.url, http_headers: detached.headers,
