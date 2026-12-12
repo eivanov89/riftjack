@@ -64,7 +64,7 @@ test('a verified report preserves the peer text as quoted data in the private pr
   await new BackgroundTasks(queueFile, dir).pump({
     valid: w => notices.valid(w.id),
     deliver: async (w, event, admit, ready, complete) => {
-      const current = await notices.guardAdmission(ready);
+      const current = await notices.guardAdmission(w.id, ready);
       return !!current && bridge.resumeBackground(w.room, event, w.session, admit, current, complete, 'start');
     },
     report: error => { throw error; },
@@ -172,10 +172,12 @@ test('joined rosters respect configured observers and strict membership', async 
 });
 
 test('only current observations contradicting the linked roster invalidate a pending admission', async t => {
-  const { registry, client } = fixture(t, { strictRoster: true });
+  const { registry, client, active } = fixture(t, { strictRoster: true });
+  const { grant } = registry.reserve(peer, shared, bot,
+    { case: active.case, phase: 'report', revision: 'a'.repeat(40) }, 'Report');
   const notices = linkedCaseNotices(registry, bot, homeTarget, async () => true, () => assert.fail());
   const verify = async (response: object, read: () => Promise<unknown>, valid: boolean) => {
-    const current = await notices.guardAdmission();
+    const current = await notices.guardAdmission(grant.id);
     assert.ok(current);
     client.response = response;
     await read();

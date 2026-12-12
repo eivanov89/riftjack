@@ -1,4 +1,4 @@
-import { CASE_HANDOFF, CaseHandoffs, linkedCaseNotices } from './case-handoffs.js';
+import { bindCaseNotices, CaseHandoffs } from './case-handoffs.js';
 import { ExecutorJobs } from './executor-jobs.js';
 import { checkExecutorJournals, executorFileOutsideWorkspace, executorJournalFile, isExecutorBot, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
@@ -430,11 +430,7 @@ async function main() {
     const checkRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
       : strictDM(room, sender));
-    const handoffTarget = handoffs?.target(account.userId);
-    const notices = handoffTarget && handoffs && background ? linkedCaseNotices(handoffs, account.userId, handoffTarget, checkRoom,
-      (id, text) => background.notify(id, handoffTarget, text, { group: id, progress: false }, 'Report handoff'),
-      () => !bridge.busy && state.quotaRetryReady(account.userId)) : undefined;
-    const privateRoom = notices?.privateRoom ?? (linkedAgent && handoffs ? handoffs.observeAccess(checkRoom) : checkRoom);
+    const privateRoom = linkedAgent && handoffs ? handoffs.observeAccess(checkRoom) : checkRoom;
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -860,11 +856,11 @@ async function main() {
         send: (room, type, content) => client.sendEvent(room, type, content), report,
       });
       discoveries.set(account.userId, discovery);
-      client.protocol = async (room, event) => {
-        if (notices && event.content?.[CASE_HANDOFF] !== undefined) notices.receive(room, event);
-        else await discovery.receive(room, event);
-      };
+      client.protocol = (room, event) => discovery.receive(room, event);
     }
+    const notices = client instanceof MessageMatrixClient
+      ? bindCaseNotices(client, handoffs, links, account.userId, background, checkRoom,
+        () => !bridge.busy && state.quotaRetryReady(account.userId)) : undefined;
     client.on('room.event', (room: string, event: MatrixEvent) => {
       if (event.type === 'm.room.member') discoveries.get(account.userId)?.changed(room);
       if (account.kind !== 'grok' && !(client instanceof MessageMatrixClient) && event.type === 'm.reaction') void inbox(room, event).catch(report);
@@ -906,7 +902,7 @@ async function main() {
             (!handoffNotice(target) || (notices?.valid(target.id) ?? false)),
           deliver: async (target, event, admitted, ready, completed) => {
             const handoff = handoffNotice(target);
-            const canAdmit = handoff ? await notices?.guardAdmission(ready) : ready;
+            const canAdmit = handoff ? await notices?.guardAdmission(target.id, ready) : ready;
             return !!canAdmit && codingBridge.resumeBackground(target.room, event, target.session, admitted, canAdmit, completed,
               handoff ? 'start' : 'reservation');
           },

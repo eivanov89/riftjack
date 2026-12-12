@@ -586,7 +586,7 @@ test('a concurrent room denial supersedes a handoff check through admission', as
     const pump = () => tasks.pump({
       valid: w => notices.valid(w.id),
       deliver: async (w, event, admitted, ready, completed) => {
-        const canAdmit = await notices.guardAdmission(ready);
+        const canAdmit = await notices.guardAdmission(w.id, ready);
         return !!canAdmit && bridge.resumeBackground(w.room, event, w.session, admitted, canAdmit, completed, 'start');
       },
       report: error => { throw error; },
@@ -678,7 +678,7 @@ test('a handoff remains conditional until the model starts', async t => {
     const pump = () => tasks.pump({
       valid: w => notices.valid(w.id),
       deliver: async (w, event, admitted, ready, completed) => {
-        const canAdmit = await notices.guardAdmission(ready);
+        const canAdmit = await notices.guardAdmission(w.id, ready);
         return !!canAdmit && bridge.resumeBackground(w.room, event, w.session, admitted, canAdmit, completed, 'start');
       },
       report: error => { throw error; },
@@ -845,12 +845,13 @@ for (const stage of ['before echo', 'after echo', 'after enqueue']) {
 
 test('busy or quota-blocked recipients defer Matrix access checks', async t => {
   const f = fixture(t), h = f.reload();
+  const { grant } = h.reserve(author, room, coordinator, report, 'Initial');
   let idle = false, checks = 0;
   const notices = linkedCaseNotices(h, coordinator, home, async () => { checks++; return true; }, () => {}, () => idle);
-  assert.equal(await notices.guardAdmission(), undefined);
+  assert.equal(await notices.guardAdmission(grant.id), undefined);
   assert.equal(checks, 0);
   idle = true;
-  assert.ok(await notices.guardAdmission());
+  assert.ok(await notices.guardAdmission(grant.id));
   assert.equal(checks, 1);
 });
 
@@ -929,7 +930,7 @@ test('a failed ledger write cannot revive an observed withdrawal', async t => {
     let failing = true;
     failLedgerSync(t, stat => failing && stat.isFile());
     if (stage === 'sender') assert.throws(() => h.recheck(entry), /Ledger sync failed/);
-    if (stage === 'echo') assert.equal(h.needsRoomCheck(author), false);
+    if (stage === 'echo') assert.equal(h.pendingRooms(author).length, 0);
     if (stage === 'queue') assert.equal(h.validNotice(author, grant.id), 'hold');
     assert.equal(f.records()[grant.id].cancelled, undefined);
     f.save({ active: approved });
