@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { PublicError } from './accounts.js';
 import type { Mode } from './bridge.js';
@@ -7,8 +8,11 @@ const validId = (id: string) => /^@[^\s:]+:[^\s]+$/.test(id);
 export class Access {
   private users: Set<string>;
   private bots = new Map<string, Set<string>>();
-  constructor(private file: string, readonly owner: string) {
-    const saved = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+  private readonly file: string;
+  constructor(source: BotStoreFile, readonly owner: string) {
+    const {path:file, exists} = botStoreFile(source);
+    this.file = file;
+    const saved = exists ? JSON.parse(readFileSync(file, 'utf8')) : [];
     const users = Array.isArray(saved) ? saved : saved?.version === 1 ? saved.users : undefined;
     const bots = Array.isArray(saved) ? {} : saved?.bots;
     const validList = (ids: unknown): ids is string[] => Array.isArray(ids) && ids.every(id => typeof id === 'string' && validId(id));

@@ -214,9 +214,10 @@ test('a full journal preserves the checkpoint and rotates missing keys across re
 
 test('a corrupt decryption journal fails closed instead of silently resetting pending events', async t => {
   const store = storage(t);
-  store.storeValue(JOURNAL, JSON.stringify([{ room, event: 'invalid' }]));
-  const client = new Client(store);
-  await assert.rejects(client.batch({}), /Invalid failed-decryption journal/);
+  for (const invalid of [{room, event:'invalid'}, {...reference(), throughTask:'bad boundary'}]) {
+    store.storeValue(JOURNAL, JSON.stringify([invalid]));
+    await assert.rejects(new Client(store).batch({}), /Invalid failed-decryption journal/);
+  }
 });
 
 test('plaintext returned for a pending encrypted event never acquires verified-decryption authority', async t => {
@@ -248,4 +249,34 @@ test('a transport failure ends the retry batch and retains unattempted events', 
   await client.batch({});
   assert.deepEqual(recovered, ['$two']);
   assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!), [references[0]]);
+});
+
+test('inbox distinguishes previously unreadable events from in-order timeline decryption', async t => {
+  const store = storage(t);
+  store.storeValue(JOURNAL, JSON.stringify([reference()]));
+  const client = new Client(store);
+  for (const id of ['$current', '$late']) client.events.set(id, message(id));
+  client.raw = {next_batch:'next', ...timeline([encrypted('$current'), encrypted('$late')])};
+  const admitted: [string, ReturnType<Client['controlDecryption']>][] = [];
+  client.inbox = async (_room, event) => { admitted.push([event.event_id, client.controlDecryption(event)]); };
+  await client.run();
+  assert.deepEqual(admitted, [['$current','timeline'], ['$late',{throughTask:undefined}], ['$late',{throughTask:undefined}]]);
+});
+
+test('first failed decryption fixes the task boundary across replays and restart', async t => {
+  const store = storage(t);
+  const first = new Client(store);
+  const initial = 'a'.repeat(64);
+  first.lastTaskInRoom = target => target === room ? initial : undefined;
+  await first.batch(timeline([encrypted()]));
+  const again = new Client(new SimpleFsStorageProvider(store.filePath));
+  again.lastTaskInRoom = () => 'b'.repeat(64);
+  await again.batch(timeline([encrypted()]));
+  const resumed = new Client(new SimpleFsStorageProvider(store.filePath));
+  resumed.events.set('$late', message());
+  resumed.raw = {next_batch:'next', ...timeline([encrypted()])};
+  const admitted: unknown[] = [];
+  resumed.inbox = async (_room, event) => { admitted.push(resumed.controlDecryption(event)); };
+  await resumed.run();
+  assert.deepEqual(admitted, [{throughTask:initial}, {throughTask:initial}]);
 });

@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
+import { syncDirectory } from '../scripts/executor-storage.mjs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { EngineReport } from './bot-status.js';
 import type { CheckpointState } from './context-checkpoints.js';
@@ -9,16 +11,24 @@ export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
 export type QuotaScope = { key: string; session?: string };
 type Recoverable = Pending & { attempted: boolean; admitted?: boolean; quota?: QuotaScope; requestedQuotaCheck?: true };
 type TurnReactionState = { room: string; eventId: string };
-type Data = { quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
+type Data = { uncheckpointedControls?: Record<string, string[]>; quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
 
 export class State {
   private data: Data;
   private committed: string;
-  constructor(private file: string) {
+  private readonly file: string;
+  constructor(source: BotStoreFile) {
+    const {path:file, exists} = botStoreFile(source);
+    this.file = file;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.data = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, sessions: {}, seen: [] };
+    this.data = exists ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, sessions: {}, seen: [] };
     if (this.data.version !== 1 || !this.data.sessions || !Array.isArray(this.data.seen)) {
       throw new Error('Invalid state file. Restore it from a backup before restarting.');
+    }
+    const pending = this.data.uncheckpointedControls;
+    if (pending !== undefined && (!pending || typeof pending !== 'object' || Array.isArray(pending) ||
+        Object.values(pending).some(ids => !Array.isArray(ids) || ids.some(id => typeof id !== 'string')))) {
+      throw new Error('Invalid owner-control receipts. Restore the state file before restarting.');
     }
     this.committed = JSON.stringify(this.data);
   }
@@ -121,9 +131,26 @@ export class State {
       this.data.seen.includes(JSON.stringify([bot, id])) ||
       this.data.pending?.[bot]?.some(message => message.event.event_id === id)));
   }
+  roomEventReceipts(bot: string) {
+    // Capture the pre-sync receipts while an old checkpoint can still be replayed.
+    const retained = this.data.uncheckpointedControls?.[bot] ?? [];
+    const seen = this.data.seen;
+    return function* () {
+      yield* retained;
+      for (const receipt of seen) {
+        if (!receipt.startsWith('[')) continue;
+        let key: unknown;
+        try { key = JSON.parse(receipt); } catch { continue; }
+        if (Array.isArray(key) && key.length === 2 && key[0] === bot && typeof key[1] === 'string' && key[1].startsWith('$')) yield key[1];
+      }
+    };
+  }
+  seenMessage(bot: string, id: string) {
+    return this.data.seen.includes(JSON.stringify([bot, id])) || !!this.data.uncheckpointedControls?.[bot]?.includes(id);
+  }
   claimMessage(bot: string, id: string): boolean {
     const key = JSON.stringify([bot, id]);
-    if (this.data.seen.includes(key) || this.admittedMessage(bot, id)) return false;
+    if (this.seenMessage(bot, id) || this.admittedMessage(bot, id)) return false;
     const saved = this.data.messages?.[bot]?.find(message => message.event.event_id === id);
     if (saved) saved.admitted = true;
     return this.claim(key);
@@ -132,7 +159,20 @@ export class State {
     if (this.admittedMessage(bot, id)) return;
     this.completeMessages(bot, [id]);
   }
-  completeMessages(bot: string, ids: string[]) {
+  retainSeenControl(bot: string, id: string) {
+    if (this.data.uncheckpointedControls?.[bot]?.includes(id)) return;
+    if (this.seenMessage(bot, id)) this.completeMessages(bot, [id], true);
+  }
+  finishControlBatch(bot: string) {
+    if (!this.data.uncheckpointedControls?.[bot]?.length) return;
+    delete this.data.uncheckpointedControls[bot];
+    this.save();
+  }
+  completeMessages(bot: string, ids: string[], ownerControl = false) {
+    if (ownerControl) {
+      const receipts = (this.data.uncheckpointedControls ??= {})[bot] ??= [];
+      for (const id of ids) if (!receipts.includes(id)) receipts.push(id);
+    }
     if (this.data.messages?.[bot]) this.data.messages[bot] = this.data.messages[bot].filter(m => !ids.includes(m.event.event_id!));
     if (this.data.pending?.[bot]) this.data.pending[bot] = this.data.pending[bot].filter(m => !ids.includes(m.event.event_id!));
     for (const id of ids) {
@@ -225,8 +265,10 @@ export class State {
   private save() {
     try {
       const serialized = JSON.stringify(this.data);
-      writeFileSync(`${this.file}.tmp`, serialized, { mode: 0o600 });
+      const durable = Object.keys(this.data.uncheckpointedControls ?? {}).length > 0;
+      writeFileSync(`${this.file}.tmp`, serialized, {mode:0o600, flush:durable});
       renameSync(`${this.file}.tmp`, this.file);
+      if (durable) syncDirectory(dirname(this.file));
       this.committed = serialized;
     } catch (error) {
       // Failed claims/dequeues must remain retryable. A later successful save

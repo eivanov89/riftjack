@@ -8,13 +8,35 @@ import { optionalAudioConfig } from './audio-transcription.js';
 import { codexNetworkDomains } from './codex-network.js';
 import type { MatrixHttpVersion } from './matrix-transport.js';
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
-  const required = (name: string) => {
-    const value = env[name]?.trim();
-    if (!value) throw new Error(`Set ${name} in .env (see .env.example).`);
-    return value;
+function required(env: NodeJS.ProcessEnv, name: string) {
+  const value = env[name]?.trim();
+  if (!value) throw new Error(`Set ${name} in .env (see .env.example).`);
+  return value;
+}
+
+export function instanceDataDirectory(env: NodeJS.ProcessEnv = process.env) {
+  return resolve(env.DATA_DIR || './data');
+}
+
+// Only these settings identify the local instance and its workflow policy.
+export function loadTaskConfig(env: NodeJS.ProcessEnv = process.env, dataDir = instanceDataDirectory(env)) {
+  const owner = required(env, 'MATRIX_OWNER_ID');
+  if (!/^@[^\s:]+:[^\s]+$/.test(owner)) throw new Error('MATRIX_OWNER_ID must be your full Matrix user ID.');
+  const workspace = realpathSync(resolve(required(env, 'RIFTJACK_WORKSPACE')));
+  if (!statSync(workspace).isDirectory()) throw new Error('RIFTJACK_WORKSPACE must be a directory.');
+  const sandbox = env.CODEX_SANDBOX?.trim() || 'workspace-write';
+  if (sandbox !== 'workspace-write' && sandbox !== 'read-only') throw new Error('CODEX_SANDBOX must be workspace-write or read-only.');
+  return {
+    owner, workspace, sandbox: sandbox as 'workspace-write' | 'read-only',
+    dataDir,
+    executorClientsFile: env.EXECUTOR_CLIENTS_FILE?.trim() || undefined,
+    taskContinuationFile: env.TASK_CONTINUATION_FILE?.trim() || undefined,
   };
-  const homeserver = new URL(required('MATRIX_HOMESERVER'));
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, taskConfig = loadTaskConfig(env)) {
+  const {workspace, sandbox} = taskConfig;
+  const homeserver = new URL(required(env, 'MATRIX_HOMESERVER'));
   const matrixHttpVersion = env.MATRIX_HTTP_VERSION?.trim() || 'auto';
   if (matrixHttpVersion !== 'auto' && matrixHttpVersion !== '1.1') throw new Error('MATRIX_HTTP_VERSION must be auto or 1.1.');
   if (homeserver.protocol !== 'https:' || homeserver.username || homeserver.password || homeserver.search || homeserver.hash) {
@@ -25,12 +47,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   if ((adminUrl.protocol !== 'https:' && !(adminUrl.protocol === 'http:' && loopback)) || adminUrl.username || adminUrl.password || adminUrl.search || adminUrl.hash) {
     throw new Error('SYNAPSE_ADMIN_URL must use HTTPS, or HTTP on loopback for an SSH tunnel, without credentials, query, or fragment.');
   }
-  const owner = required('MATRIX_OWNER_ID');
-  if (!/^@[^\s:]+:[^\s]+$/.test(owner)) throw new Error('MATRIX_OWNER_ID must be your full Matrix user ID.');
-  const workspace = realpathSync(resolve(required('RIFTJACK_WORKSPACE')));
-  if (!statSync(workspace).isDirectory()) throw new Error('RIFTJACK_WORKSPACE must be a directory.');
-  const sandbox = env.CODEX_SANDBOX?.trim() || 'workspace-write';
-  if (sandbox !== 'workspace-write' && sandbox !== 'read-only') throw new Error('CODEX_SANDBOX must be workspace-write or read-only.');
   const codexNetworkAllow = codexNetworkDomains(env.CODEX_NETWORK_ALLOW);
   if (codexNetworkAllow.length && sandbox !== 'workspace-write') throw new Error('CODEX_NETWORK_ALLOW currently requires CODEX_SANDBOX=workspace-write.');
   const codexApprovalPolicy = env.CODEX_APPROVAL_POLICY?.trim() || 'on-request';
@@ -80,14 +96,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     workerPort,
     compactionFiles: compactionFiles(env.RIFTJACK_COMPACTION_FILES),
     workerInitiativeIntervalMs,
-    ...(env.TASK_CONTINUATION_FILE?.trim() && { taskContinuationFile: env.TASK_CONTINUATION_FILE.trim() }),
-    ...(env.EXECUTOR_CLIENTS_FILE?.trim() && { executorClientsFile: env.EXECUTOR_CLIENTS_FILE.trim() }),
+    ...taskConfig,
     githubSubscriptionsFile: env.GITHUB_SUBSCRIPTIONS_CONFIG?.trim() || undefined,
     homeserver: homeserver.toString().replace(/\/$/, ''),
     matrixHttpVersion: matrixHttpVersion as MatrixHttpVersion,
     adminUrl: adminUrl.toString().replace(/\/$/, ''),
     sshTunnel: loadTunnelConfig(env, adminUrl),
-    owner,
     registrationSecret: env.SYNAPSE_REGISTRATION_SHARED_SECRET?.trim(),
     adminToken: env.SYNAPSE_ADMIN_TOKEN?.trim(),
     codexModel: env.CODEX_MODEL?.trim() || undefined,
@@ -107,11 +121,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     claudePath: env.CLAUDE_PATH?.trim() || 'claude',
     claudePermissionMode: claudePermissionMode as 'acceptEdits' | 'auto',
     claudeApprovalPolicy: claudeApprovalPolicy as 'on-request' | 'never',
-    workspace,
-    sandbox: sandbox as 'workspace-write' | 'read-only',
     codexApprovalPolicy: codexApprovalPolicy as 'on-request' | 'never',
     codexApprovalsReviewer: codexApprovalsReviewer as 'user' | 'auto_review',
-    dataDir: resolve(env.DATA_DIR || './data'),
     timeoutMs,
     turnCompletionReactions: turnCompletionReactions === 'true',
     ownerDiagnosticSummaries: ownerDiagnosticSummaries === 'true',

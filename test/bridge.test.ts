@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AGENT_TRIGGER, Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
@@ -734,7 +734,7 @@ test('pending avatar uploads are scoped to sender, room and thread', async t => 
   assert.equal(downloads, 1);
 });
 
-for (const end of ['cancel', 'text', 'audio', 'expired', 'revoked', 'permission'] as const) {
+for (const end of ['cancel', 'text', '!task profiles', '!task unknown', '!pending', 'audio', 'expired', 'revoked', 'permission'] as const) {
   test(`manager does not use a pending avatar after ${end}`, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: 10_000 });
     let allowed = true, downloads = 0;
@@ -743,6 +743,7 @@ for (const end of ['cancel', 'text', 'audio', 'expired', 'revoked', 'permission'
       receive: async () => { downloads++; return { path: '/avatar.png', name: 'avatar.png', image: true, size: 1, mimetype: 'image/png' }; },
     });
     await f.bridge.handle('!dm:test', event('set avatar @target:test', '$select'));
+    if (end.startsWith('!')) await f.bridge.handle('!dm:test', event(end, '$interrupt'));
     if (end === 'cancel' || end === 'text') await f.bridge.handle('!dm:test', event(end === 'cancel' ? '!cancel' : 'list bots', '$interrupt'));
     if (end === 'audio') await f.bridge.handle('!dm:test', { ...event('', '$audio'), content: { msgtype: 'm.audio', body: 'voice.ogg' } });
     if (end === 'expired') t.mock.timers.tick(5 * 60_000);
@@ -1654,4 +1655,347 @@ test('delivered owner report replaces the duplicate failure reply', async t => {
   await f.bridge.handle('!dm:test', event());
   assert.equal(summaries.length, 1); assert.match(summaries[0], /^Failed\./); assert.ok(summaries[0].length <= 350);
   assert.equal(f.replies.length, 0);
+});
+
+test('task controls require connector-verified decryption and finish before inbox acknowledgment', async t => {
+  const verified = new WeakSet<object>(), commands: string[] = [];
+  const privacy = gate();
+  const f = fixture(t, 'codex', undefined, true, {
+    controlDecryption: e => verified.has(e) ? 'timeline' : undefined,
+    isPrivateRoom: async () => { await privacy.promise; return true; },
+    continuation: {command(prompt) { commands.push(prompt); return 'done'; }, revoke:() => false},
+  });
+  const control = event('!task pause', '$pause');
+  f.state.update(sessionKey('!dm:test', control), {codex:'native'});
+  verified.add(control);
+  let acknowledged = false;
+  const delivery = f.bridge.handleInbox('!dm:test', control).then(() => { acknowledged = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(acknowledged, false);
+  privacy.release();
+  await delivery;
+  await f.bridge.handleInbox('!dm:test', event('!task profiles', '$unverified'));
+  assert.deepEqual(commands, ['!task pause']);
+});
+
+test('a task journal failure leaves the control available for sync replay', async t => {
+  let available = false, calls = 0;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline',
+    continuation:{command() { if (!available) throw Error('journal unavailable'); calls++; return 'done'; }, revoke:() => false},
+  });
+  const control = event('!task close', '$close');
+  f.state.update(sessionKey('!dm:test', control), {codex:'native'});
+  await assert.rejects(f.bridge.handleInbox('!dm:test', control), /journal unavailable/);
+  available = true;
+  await f.bridge.handleInbox('!dm:test', control);
+  await f.bridge.handleInbox('!dm:test', control);
+  assert.equal(calls, 1);
+});
+
+test('unverified owner controls leave a task and its bound session active', async t => {
+  let revocations = 0;
+  const f = fixture(t, 'codex', undefined, true, {controlDecryption:() => undefined,
+    continuation:{command:() => 'unused', revoke() { revocations++; return true; }}});
+  const key = sessionKey('!dm:test', event());
+  f.state.update(key, {codex:'native'});
+  for (const command of ['!cancel','!reset']) await f.bridge.handleInbox('!dm:test', event(command, '$' + command.slice(1)));
+  assert.equal(revocations, 0);
+  assert.equal(f.state.session(key).codex, 'native');
+});
+
+test('a failed task acknowledgment does not replay a completed local action', async t => {
+  let calls = 0, replies = 0;
+  const f = fixture(t, 'codex', undefined, true, {recoverMessages:true, controlDecryption:() => 'timeline',
+    continuation:{command() { calls++; return 'done'; }, revoke:() => false},
+    reply:async () => { replies++; throw Error('reply unavailable'); }});
+  const control = event('!task close', '$close');
+  f.state.update(sessionKey('!dm:test', control), {codex:'native'});
+  await f.bridge.handleInbox('!dm:test', control);
+  await f.bridge.handleInbox('!dm:test', control);
+  assert.equal(calls, 1);
+  assert.equal(replies, 1);
+  assert.equal(f.errors.length, 1);
+});
+
+for (const command of ['!cancel', '!reset']) test(`an allowed member's ${command} reply failure does not interrupt the inbox`, async t => {
+  const followup = gate(), reported = gate();
+  const failedReply = Error('delivery unavailable');
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages: true, isAuthorized: () => true, controlDecryption: () => 'timeline',
+    continuation: {command: () => assert.fail('unexpected task command'), revoke: () => false},
+    report(error) { assert.equal(error, failedReply); reported.release(); },
+    async reply(_room, input) {
+      if (input.event_id === '$control') throw failedReply;
+      followup.release();
+    },
+  });
+  const control = {...event(command, '$control'), sender: '@member:test'};
+  await f.bridge.handleInbox('!dm:test', control);
+  await f.bridge.handleInbox('!dm:test', event('!help', '$next'));
+  await Promise.all([followup.promise, reported.promise]);
+});
+
+test('help advertises task profiles on a bot with a workflow handler', async t => {
+  for (const [kind, available] of [['pi', false], ['codex', false], ['claude', true]] as const) {
+    const continuation = available ? {command: () => '', revoke: () => false} : undefined;
+    const f = fixture(t, kind, undefined, true, {continuation});
+    await f.bridge.handle('!dm:test', event('!help'));
+    assert.equal(f.replies.join('\n').includes('!task profiles'), available, kind);
+  }
+});
+
+test('workflow-enabled inbox ignores a non-string text body and reports non-owner room lookup failures', async t => {
+  const reported = gate();
+  const lookup = Error('room lookup failed');
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages: true, isAuthorized: () => true, controlDecryption: () => 'timeline',
+    continuation: {command: () => assert.fail('unexpected task command'), revoke: () => false},
+    isPrivateRoom: async () => { throw lookup; },
+    report(error) { assert.equal(error, lookup); reported.release(); },
+  });
+  const invalid = {...event(), content: {msgtype: 'm.text', body: 42 as unknown as string}};
+  assert.doesNotThrow(() => f.bridge.capture('!dm:test', invalid));
+  await f.bridge.handleInbox('!dm:test', {...event('!cancel', '$member'), sender: '@member:test'});
+  await reported.promise;
+});
+
+test('a member gets the owner-only task response and help for their own access', async t => {
+  const f = fixture(t, 'codex', undefined, true, {
+    isAuthorized: () => true, controlDecryption: () => 'timeline',
+    continuation: {command: () => assert.fail('unexpected task command'), revoke: () => false},
+  });
+  const member = (text: string, id: string) => ({...event(text, id), sender: '@member:test'});
+  await f.bridge.handle('!dm:test', member('!help', '$help'));
+  assert.ok(!f.replies.at(-1)?.includes('!task profiles'));
+  await f.bridge.handle('!dm:test', member('!task profiles', '$list'));
+  assert.match(f.replies.at(-1)!, /only.*owner/i);
+});
+
+test('owner cancellation reports both revoked dispatch and removed messages', async t => {
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages: true, controlDecryption: () => 'timeline',
+    continuation: {command: () => '', revoke: () => true},
+  });
+  const room = '!dm:test', control = event('!cancel', '$cancel');
+  f.state.update(sessionKey(room, control), {codex:'native'});
+  f.state.rememberMessage('@bot:test', {room, event:event('pending', '$queued'), feedback:false});
+  await f.bridge.handleInbox(room, control);
+  assert.match(f.replies.at(-1)!, /revoked/i);
+  assert.match(f.replies.at(-1)!, /1 unfinished message/);
+});
+
+test('a busy owner reset revokes dispatch once and never resets the session on redelivery', async t => {
+  const started = gate(), finish = gate();
+  let revocations = 0;
+  const f = fixture(t, 'codex', async () => { started.release(); await finish.promise; return 'done'; }, true, {
+    recoverMessages: true, controlDecryption: () => 'timeline',
+    continuation: {command: () => '', revoke: () => { revocations++; return true; }},
+  });
+  const room = '!dm:test', reset = event('!reset', '$reset');
+  const key = sessionKey(room, reset);
+  f.state.update(key, {codex:'native'});
+  const active = f.bridge.handle(room, event('work', '$active'));
+  await started.promise;
+  try {
+    await f.bridge.handleInbox(room, reset);
+    assert.equal(revocations, 1);
+    assert.match(f.replies.at(-1)!, /revoked/i);
+    assert.match(f.replies.at(-1)!, /wait before resetting/);
+  } finally { finish.release(); await active; }
+  await f.bridge.handleInbox(room, reset);
+  assert.equal(f.state.session(key).codex, 'native');
+  assert.equal(revocations, 1);
+});
+
+test('previously unreadable owner controls without a task boundary require a fresh command', async t => {
+  const commands: string[] = [], room = '!dm:test';
+  let recovered = true;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => recovered ? {} : 'timeline',
+    continuation:{command(prompt) { commands.push(prompt); return 'done'; }, revoke:() => assert.fail('unexpected revocation')},
+  });
+  const control = event('!task start check feature/demo ' + 'a'.repeat(40), '$late');
+  const key = sessionKey(room, control);
+  f.state.update(key, {codex:'replacement'});
+  const delayed = ['!task close', '!cancel', '!reset'].map((prompt, i) => event(prompt, '$old-' + i));
+  for (const old of delayed) {
+    await f.bridge.handleInbox(room, old);
+    assert.match(f.replies.at(-1)!, /send.*again/i);
+  }
+  await f.bridge.handleInbox(room, control);
+  assert.deepEqual(commands, []);
+  assert.match(f.replies.at(-1)!, /send.*again/i);
+  recovered = false;
+  for (const old of delayed) await f.bridge.handleInbox(room, old);
+  await f.bridge.handleInbox(room, control);
+  assert.deepEqual(commands, []);
+  await f.bridge.handleInbox(room, {...control, event_id:'$fresh'});
+  assert.equal(commands.length, 1);
+  assert.equal(f.state.session(key).codex, 'replacement');
+});
+
+for (const prompt of ['!task close', '!task pause', '!cancel', '!reset']) test('owner revocation survives a pending restart: ' + prompt, async t => {
+  const room = '!dm:test', control = event(prompt, '$during-restart');
+  let writable = false, revoked = 0;
+  const f = fixture(t, 'codex', undefined, true, {recoverMessages:true, isStopping:() => true, controlDecryption:() => 'timeline',
+    continuation:{command:() => assert.fail('unexpected new command'), revoke(target) {
+      assert.equal(target.session, 'native');
+      if (!writable) throw Error('journal unavailable');
+      ++revoked;
+      return true;
+    }}});
+  f.state.update(sessionKey(room,control), {codex:'native'});
+  await assert.rejects(f.bridge.handleInbox(room, control), /journal unavailable/);
+  writable = true;
+  await f.bridge.handleInbox(room, control);
+  await f.bridge.handleInbox(room, control);
+  assert.equal(revoked, 1);
+  assert.match(f.replies.at(-1)!, /revoked/i);
+});
+
+test('owner cancellation waits for room-state recovery and is applied once on replay', async t => {
+  const room = '!dm:test', cancel = event('!cancel', '$retry-cancel');
+  let available = false, revoked = 0;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline',
+    isPrivateRoom:async () => {
+      if (!available) throw Object.assign(new Error('Bad Gateway'), {statusCode:502});
+      return true;
+    },
+    continuation:{command:() => '', revoke:() => { revoked++; return true; }},
+  });
+  f.state.update(sessionKey(room,cancel), {codex:'native'});
+  await assert.rejects(f.bridge.handleInbox(room, cancel), /Bad Gateway/);
+  assert.equal(revoked, 0);
+  available = true;
+  await f.bridge.handleInbox(room, cancel);
+  await f.bridge.handleInbox(room, cancel);
+  assert.equal(revoked, 1);
+});
+
+for (const prompt of ['!task close', '!task pause', '!cancel', '!reset']) test('owner revokes in the original conversation after it loses privacy: ' + prompt, async t => {
+  const room = '!dm:test', control = event(prompt, '$held');
+  let writable = false, revoked = 0;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline', isPrivateRoom:async () => false,
+    continuation:{command:() => assert.fail('unexpected new command'), revoke(target) {
+      assert.equal(target.room, room);
+      assert.equal(target.session, 'native');
+      if (!writable) throw Error('journal unavailable');
+      revoked++;
+      return true;
+    }},
+  });
+  const key = sessionKey(room,control);
+  f.state.update(key, {codex:'native'});
+  await assert.rejects(f.bridge.handleInbox(room, control), /journal unavailable/);
+  writable = true;
+  await f.bridge.handleInbox(room, control);
+  await f.bridge.handleInbox(room, control);
+  assert.equal(revoked, 1);
+  assert.deepEqual(f.replies, []);
+  assert.equal(f.state.session(key).codex, 'native');
+});
+
+test('replaying a completed owner control does not read an inaccessible room', async t => {
+  const room = '!dm:test', cancel = event('!cancel', '$completed');
+  let accessible = true, checks = 0, revoked = 0;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline',
+    isPrivateRoom:async () => {
+      checks++;
+      if (!accessible) throw Error('room is no longer available');
+      return true;
+    },
+    continuation:{command:() => '', revoke:() => { revoked++; return true; }},
+  });
+  f.state.update(sessionKey(room,cancel), {codex:'native'});
+  await f.bridge.handleInbox(room, cancel);
+  accessible = false;
+  const before = checks;
+  await f.bridge.handleInbox(room, cancel);
+  assert.equal(checks, before);
+  assert.equal(revoked, 1);
+  await assert.rejects(f.bridge.handleInbox(room, {...cancel,event_id:'$fresh'}), /no longer available/);
+});
+
+test('owner control dispositions survive shared cache eviction until the sync checkpoint', async t => {
+  const room = '!dm:test', close = event('!task close', '$close'), start = event('!task start check feature/test ' + 'a'.repeat(40), '$start');
+  const rejected = {...start, event_id:'$no-session'};
+  let active = true;
+  const actions: string[] = [];
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline',
+    continuation:{command(prompt) { actions.push(prompt); active = prompt !== '!task close'; return 'done'; }, revoke:() => false},
+  });
+  await f.bridge.handleInbox(room, rejected);
+  f.state.update(sessionKey(room, close), {codex:'native'});
+  await f.bridge.handleInbox(room, close);
+  await f.bridge.handleInbox(room, start);
+  f.state.completeMessages('@other:test', Array.from({length:10_001}, (_, i) => '$event-' + i));
+  assert.equal(new State(f.file).seenMessage('@bot:test', '$no-session'), true);
+  await f.bridge.handleInbox(room, close);
+  await f.bridge.handleInbox(room, rejected);
+  assert.deepEqual(actions, [close.content!.body, start.content!.body]);
+  assert.equal(active, true);
+  // A checkpoint for a different bot cannot retire these receipts.
+  f.state.finishControlBatch('@other:test');
+  assert.equal(f.state.seenMessage('@bot:test', '$no-session'), true);
+  f.state.finishControlBatch('@bot:test');
+  assert.equal(new State(f.file).seenMessage('@bot:test', '$no-session'), false);
+});
+
+test('a linked task stop uses the original conversation even if a different native session is pinned', async t => {
+  const room = '!dm:test', control = event('!cancel'), key = sessionKey(room, control);
+  const seen: string[] = [];
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => 'timeline', linkedSession:() => 'pinned',
+    continuation:{command:() => assert.fail(), revoke(target) { seen.push(target.key, target.session); return true; }},
+  });
+  f.state.update(key, {codex:'original'});
+  f.state.update('pinned', {codex:'other'});
+  await f.bridge.handleInbox(room, control);
+  assert.deepEqual(seen, [key, 'original']);
+});
+
+test('a recovered stop can revoke in a room that is no longer private without replying there', async t => {
+  const room = '!dm:test', control = event('!task close'), throughTask = 'a'.repeat(64);
+  const seen: (string | undefined)[] = [];
+  const f = fixture(t, 'codex', undefined, false, {
+    recoverMessages:true, controlDecryption:() => ({throughTask}),
+    linkedSession:() => assert.fail('the earlier room is outside the current link'),
+    continuation:{command:() => assert.fail(), revoke(_target, boundary) { seen.push(boundary); return true; }},
+  });
+  f.state.update(sessionKey(room, control), {codex:'native'});
+  await f.bridge.handleInbox(room, control);
+  assert.deepEqual(seen, [throughTask]);
+  assert.deepEqual(f.replies, []);
+});
+
+for (const prompt of ['!task close', '!task pause', '!cancel', '!reset']) test('recovered stop limits revocation to earlier grants: ' + prompt, async t => {
+  const room = '!dm:test', control = event(prompt, '$delayed'), key = sessionKey(room, control);
+  const throughTask = 'a'.repeat(64);
+  let writable = false, writes = 0;
+  const f = fixture(t, 'codex', undefined, true, {
+    recoverMessages:true, controlDecryption:() => ({throughTask}),
+    continuation:{command:() => assert.fail('must not execute the command'), revoke(target, boundary) {
+      assert.equal(target.session, 'native');
+      assert.equal(boundary, throughTask);
+      if (!writable) throw Error('journal unavailable');
+      ++writes;
+      return true;
+    }},
+  });
+  f.state.update(key, {codex:'native'});
+  await assert.rejects(f.bridge.handleInbox(room, control), /journal unavailable/);
+  assert.deepEqual(f.replies, []);
+  writable = true;
+  await f.bridge.handleInbox(room, control);
+  await f.bridge.handleInbox(room, control);
+  assert.equal(writes, 1);
+  assert.equal(f.state.session(key).codex, 'native');
+  assert.equal(f.replies.length, 1);
+  assert.match(f.replies[0], /revoked/i);
+  assert.deepEqual(f.calls, []);
 });

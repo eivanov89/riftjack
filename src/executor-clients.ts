@@ -1,5 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { readOperatorFile } from './operator-file.js';
 import { validId } from './executor-protocol.js';
 
 export type ExecutorRoute = { alias: string; recipient: string; room: string };
@@ -7,20 +6,10 @@ export type ExecutorClientPolicy = { routes: Map<string, ExecutorRoute>; users: 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const user = (v: unknown): v is string => typeof v === 'string' && /^@[^\s:]+:\S+$/.test(v);
 
-export function executorFileOutsideWorkspace(file: string, workspace: string) {
-  const root = realpathSync(workspace);
-  // Check each parent as well: a workspace-controlled symlink may lead outside it.
-  for (let path = resolve(file); ; path = dirname(path)) {
-    const rel = relative(root, realpathSync(path));
-    if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'))) throw new Error('EXECUTOR_CLIENTS_FILE must be outside every agent workspace.');
-    if (path === dirname(path)) break;
-  }
-}
 export function loadExecutorClients(file: string | undefined, workspace: string) {
   const policies = new Map<string, ExecutorClientPolicy>();
   if (!file) return policies;
-  executorFileOutsideWorkspace(file, workspace);
-  const config: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  const config: unknown = JSON.parse(readOperatorFile(file, workspace, 'EXECUTOR_CLIENTS_FILE'));
   if (!object(config) || !object(config.executors) || !object(config.bots) || Object.keys(config).some(k => !['executors', 'bots'].includes(k))) {
     throw new Error('EXECUTOR_CLIENTS_FILE requires executors and bots objects.');
   }

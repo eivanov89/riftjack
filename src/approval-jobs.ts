@@ -1,5 +1,6 @@
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Interactions, type Interaction, type Interact, type ReactionControls, type PendingConfirmation } from './interactions.js';
 import { markdownText } from './manager-format.js';
@@ -38,9 +39,12 @@ export class ApprovalJobs {
   private jobs: Job[] = [];
   private live = new Map<string, Live>();
   private stopped = false;
-  constructor(private path: string, private options: ApprovalJobOptions) {
+  private readonly path: string;
+  constructor(source: BotStoreFile, private options: ApprovalJobOptions) {
+    const {path, exists} = botStoreFile(source);
+    this.path = path;
     if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 86_400_000) throw new Error('Invalid approval timeout.');
-    if (!existsSync(path)) return;
+    if (!exists) return;
     const data = JSON.parse(readFileSync(path, 'utf8'));
     if (data.version !== 1 || !Array.isArray(data.jobs) || data.jobs.length > 100) throw new Error('Invalid approval job store.');
     this.jobs = data.jobs.map((j: Job) => {

@@ -1,6 +1,7 @@
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
 import { type EngineSettings, validateEngineSettings } from './engine-settings.js';
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Config } from './config.js';
 import type { Mode } from './bridge.js';
@@ -11,9 +12,12 @@ export type Account = { userId: string; accessToken: string; kind: Mode; name: s
 
 export class Accounts {
   private accounts: Account[];
-  constructor(private file: string) {
+  private readonly file: string;
+  constructor(source: BotStoreFile, snapshot?: string) {
+    const {path:file, exists} = botStoreFile(source);
+    this.file = file;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.accounts = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    this.accounts = JSON.parse(snapshot ?? (exists ? readFileSync(file, 'utf8') : '[]'));
     if (!Array.isArray(this.accounts) || this.accounts.some(a =>
       !/^@[^\s:]+:[^\s]+$/.test(a.userId) || typeof a.accessToken !== 'string' || !a.accessToken ||
       typeof a.name !== 'string' || !['codex', 'claude', 'pi', 'grok', 'manager'].includes(a.kind) ||

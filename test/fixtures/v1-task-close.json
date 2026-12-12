@@ -1,0 +1,100 @@
+{
+  "opened": {
+    "version": 1,
+    "tasks": [
+      {
+        "id": "f0b0a8fe6e2d4e51abd496c1dd3f6cab591c4fbecf76bad4244fe76b6f74752e",
+        "scope": {
+          "bot": "@builder:example.com",
+          "sender": "@alice:example.com",
+          "room": "!build:example.com",
+          "key": "build",
+          "session": "native"
+        },
+        "profile": "check",
+        "authorization": {
+          "stages": [
+            {
+              "after": "owner",
+              "action": "supervised_run",
+              "executor": "build",
+              "argv": [
+                "/bin/echo",
+                "{revision}"
+              ],
+              "timeoutSeconds": 60,
+              "room": "!build:example.com",
+              "recipient": "@executor:example.com"
+            },
+            {
+              "after": "succeeded",
+              "action": "supervised_run",
+              "executor": "build",
+              "argv": [
+                "/bin/echo",
+                "{revision}"
+              ],
+              "timeoutSeconds": 60,
+              "room": "!build:example.com",
+              "recipient": "@executor:example.com"
+            }
+          ]
+        },
+        "branch": "feature/build",
+        "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source": "$legacy",
+        "cursor": 0,
+        "revoked": false
+      }
+    ]
+  },
+  "closed": {
+    "version": 1,
+    "tasks": [
+      {
+        "id": "f0b0a8fe6e2d4e51abd496c1dd3f6cab591c4fbecf76bad4244fe76b6f74752e",
+        "scope": {
+          "bot": "@builder:example.com",
+          "sender": "@alice:example.com",
+          "room": "!build:example.com",
+          "key": "build",
+          "session": "native"
+        },
+        "profile": "check",
+        "authorization": {
+          "stages": [
+            {
+              "after": "owner",
+              "action": "supervised_run",
+              "executor": "build",
+              "argv": [
+                "/bin/echo",
+                "{revision}"
+              ],
+              "timeoutSeconds": 60,
+              "room": "!build:example.com",
+              "recipient": "@executor:example.com"
+            },
+            {
+              "after": "succeeded",
+              "action": "supervised_run",
+              "executor": "build",
+              "argv": [
+                "/bin/echo",
+                "{revision}"
+              ],
+              "timeoutSeconds": 60,
+              "room": "!build:example.com",
+              "recipient": "@executor:example.com"
+            }
+          ]
+        },
+        "branch": "feature/build",
+        "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "source": "$legacy",
+        "cursor": 0,
+        "revoked": true
+      }
+    ]
+  }
+}

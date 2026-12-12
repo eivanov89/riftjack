@@ -1,3 +1,4 @@
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -15,8 +16,11 @@ export const deliveryId = (id: unknown): id is string => typeof id === 'string' 
 export class DeliveryReceipts {
   private records: Receipt[] = [];
   private pending = new Map<Receipt, Promise<string>>();
-  constructor(private path: string) {
-    if (!existsSync(path)) return;
+  private readonly path: string;
+  constructor(source: BotStoreFile) {
+    const {path, exists} = botStoreFile(source);
+    this.path = path;
+    if (!exists) return;
     const data = JSON.parse(readFileSync(path, 'utf8'));
     if (data.version !== 1 || !Array.isArray(data.records) || data.records.length > 1000 || data.records.some((r: Receipt) =>
       !r || !deliveryId(r.id) || !r.scope || !['room', 'sender', 'key', 'session'].every(k => typeof r.scope[k as keyof BackgroundTarget] === 'string') ||

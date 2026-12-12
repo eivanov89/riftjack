@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
@@ -23,6 +25,20 @@ function setup(t: { after(fn: () => void): void }) {
   return { root, file, status, queue: new BackgroundTasks(file, root) };
 }
 const report = (error: unknown) => { throw error; };
+
+test('a relocated background journal persists notifications at the configured target', t => {
+  const f = setup(t), file = join(f.root, 'background-alias.json');
+  const relocated = join(f.root, 'relocated-background.json');
+  writeFileSync(relocated, JSON.stringify({version:1, watches:[]}));
+  symlinkSync(relocated, file);
+  const queue = new BackgroundTasks(file, f.root);
+  queue.notify('receipt', target, 'Build complete', {group:'compile', progress:false});
+  assert.equal(realpathSync(file), relocated);
+  assert.deepEqual(JSON.parse(readFileSync(relocated, 'utf8')).notified, ['receipt']);
+  const reopened = new BackgroundTasks(file, f.root);
+  reopened.notify('receipt', target, 'Build complete', {group:'compile', progress:false});
+  assert.equal(JSON.parse(readFileSync(relocated, 'utf8')).watches.length, 1);
+});
 
 test('task overview is read-only and isolates delivery scopes even with a shared session key', t => {
   const f = setup(t);
@@ -686,4 +702,31 @@ test('failed notification delivery remains diagnosable across restart and clears
   await restored.pump({ valid: () => true, report, deliver: async (_target, _event, admitted) => { admitted(); return true; } });
   const history = JSON.parse(restored.action({ action: 'history' }, target, signal()));
   assert.equal(history.items[0].last_error, undefined);
+});
+
+test('a completion notice is retryable until the receiving journal is flushed', t => {
+  const f = setup(t), id = 'task-capacity:fixture';
+  const notice = () => f.queue.notify(id, target, 'Task stopped.', {group:id, progress:false});
+  const original = fs.fsyncSync;
+  const flushed: string[] = [];
+  let fail = true;
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    const file = fs.fstatSync(fd).isFile();
+    flushed.push(file ? 'file' : 'directory');
+    if (file && fail) throw Error('fixture flush failure');
+    return original(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(notice, /fixture flush failure/);
+    assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')).notified, []);
+    fail = false;
+    notice();
+    notice();
+    assert.deepEqual(flushed, ['file', 'file', 'directory']);
+    assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')).notified, [id]);
+  } finally {
+    flush.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

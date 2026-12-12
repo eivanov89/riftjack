@@ -1,3 +1,5 @@
+import { closesTask } from './task-workflows.js';
+import type { ControlDecryption } from './worker-matrix-client.js';
 import { withoutOwnerDiagnostics } from './diagnostics.js';
 import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -57,6 +59,8 @@ type Options = {
   state: State; run: Backend;
   steer?: Steer;
   recoverMessages?: boolean;
+  controlDecryption?: (event: MatrixEvent) => ControlDecryption | undefined;
+  taskHistory?: boolean;
   releaseNotes?: () => string;
   queuedUpdateMessage?: string;
   owner?: string;
@@ -88,7 +92,11 @@ type Options = {
   publish?: (input: unknown, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) => Promise<string>;
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
-  continuation?: { command(prompt: string, target: BackgroundTarget, event: string): string; revoke(target: BackgroundTarget): boolean };
+  startMembership?: (room: string, event: MatrixEvent) => Promise<string | undefined>;
+  continuation?: {
+    command?(prompt: string, target: BackgroundTarget & {membership?:string}, event: string): string;
+    revoke(target: BackgroundTarget, throughTask?: string): boolean;
+  };
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
   roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
   // Account usage and limits of the engine.
@@ -112,8 +120,8 @@ type Options = {
   // notices or replays), after access and privacy checks.
   accepted?: (room: string, event: MatrixEvent) => void;
 };
-function help(kind: Mode): string {
-  return kind === 'manager' ? MANAGER_HELP : botHelp(kind);
+function help(kind: Mode, taskWorkflows: boolean): string {
+  return kind === 'manager' ? MANAGER_HELP : botHelp(kind, taskWorkflows);
 }
 
 type Followup = { prompt: string; event: MatrixEvent; attachments: IncomingAttachment[] };
@@ -125,6 +133,20 @@ type Active = {
   cancelContinuations?: (() => void)[];
   interactions: Interactions; publication?: boolean; typing?: ReturnType<typeof taskTyping>;
 };
+
+export function messageBody(event: MatrixEvent) {
+  const content = event.content;
+  const body = typeof content?.body === 'string' ? content.body : '';
+  return content?.msgtype === 'm.text' && content['m.relates_to']?.['m.in_reply_to']
+    ? body.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '').trim() : body.trim();
+}
+
+type OwnerControl = { decryption: ControlDecryption; revokes: boolean; acknowledgment?: () => Promise<void> };
+type ControlAdmission = OwnerControl | 'ignore' | undefined;
+
+function taskControl(prompt: string) {
+  return /^!task(?:\s|$)/.test(prompt) || prompt === '!cancel' || prompt === '!reset';
+}
 
 export function sessionKey(room: string, event: MatrixEvent) {
   const relation = event.content?.['m.relates_to'];
@@ -236,7 +258,7 @@ export class Bridge {
         event.content?.[SERVICE] || event.content?.['m.relates_to']?.rel_type === 'm.replace' ||
         !Number.isFinite(event.origin_server_ts) || event.origin_server_ts! < o.since ||
         (event.content?.msgtype !== 'm.text' && !isMedia(event.content?.msgtype)) ||
-        (!isMedia(event.content?.msgtype) && event.content?.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '').trim().startsWith('!'))) return;
+        (!isMedia(event.content?.msgtype) && (typeof event.content?.body !== 'string' || event.content.body.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '').trim().startsWith('!')))) return;
     o.state.rememberMessage(o.botId, { room, event, feedback: false });
   }
   async recoverMessages(route: RecoveryRoute = async () => true): Promise<void> {
@@ -298,17 +320,53 @@ export class Bridge {
       }
     } finally { this.draining = false; void this.drainQueued().catch(o.report); }
   }
-  async handle(room: string, event: MatrixEvent): Promise<void> {
+  private privateOwner(room: string, sender?: string) {
+    const o = this.options;
+    return !!sender && sender === o.owner && o.isAuthorized(sender) && !o.shared?.(room);
+  }
+  private showTaskCommands(room: string, sender?: string) {
+    return !!this.options.continuation?.command && this.privateOwner(room, sender);
+  }
+  private classifyControl(room: string, event: MatrixEvent, synthetic = false): ControlAdmission {
+    const content = event.content;
+    const prompt = messageBody(event);
+    if (event.type !== 'm.room.message' || content?.msgtype !== 'm.text' || !taskControl(prompt)) return;
+    const decryption = this.options.controlDecryption?.(event);
+    // A restart can disable task commands while a room key is missing.
+    // Never reinterpret the recovered control as a fresh session command.
+    // The v1 failed-decryption journal had only room and event IDs. Use
+    // this bot's task history to recognize a late owner command in that case.
+    const recorded = decryption && decryption !== 'timeline' &&
+      (decryption.throughTask !== undefined || (this.options.taskHistory && event.sender === this.options.owner));
+    if (!recorded && !(this.options.continuation && this.privateOwner(room, event.sender))) return;
+    if (synthetic || content[NOTICE] || content[SERVICE] || content[AGENT_TRIGGER]) return 'ignore';
+    return decryption ? {decryption,
+      revokes:closesTask(prompt) || prompt === '!cancel' || prompt === '!reset'} : 'ignore';
+  }
+  async handleInbox(room: string, event: MatrixEvent): Promise<void> {
+    const control = this.classifyControl(room, event);
+    const handling = this.handleIncoming(room, event, control);
+    if (control && control !== 'ignore') await handling;
+    else void handling.catch(this.options.report);
+  }
+  handle(room: string, event: MatrixEvent) {
+    return this.handleIncoming(room, event, this.classifyControl(room, event));
+  }
+  private async handleIncoming(room: string, event: MatrixEvent, control: ControlAdmission): Promise<void> {
+    if (control === 'ignore') return;
     const o = this.options;
     // Locally created turns are never accepted from Matrix.
     if (!event.sender || !o.isAuthorized(event.sender) || event.sender === o.botId || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE]) return;
     if (event.type === 'm.reaction') { await this.handleReaction(room, event); return; }
     if (this.recoveryOwns(event.event_id)) return;
     this.capture(room, event);
-    const result = await this.handleMessage(room, event);
-    if (result !== 'duplicate' && o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) {
-      o.state.completeMessages(o.botId, [event.event_id]);
+    const result = await this.handleMessage(room, event, false, undefined, control);
+    if (o.recoverMessages && event.event_id && !this.retained.has(event.event_id)) {
+      if (result !== 'duplicate') o.state.completeMessages(o.botId, [event.event_id], !!control);
+      else if (control) o.state.retainSeenControl(o.botId, event.event_id);
     }
+    // Local effects and replay bookkeeping have committed before any network acknowledgment.
+    if (control?.acknowledgment) void control.acknowledgment().catch(o.report);
   }
 
   // A budgeted peer mention prepared by the conversation links. It runs in the
@@ -398,6 +456,15 @@ export class Bridge {
     } finally { this.draining = false; }
   }
 
+  private takeAvatarUpload(key: string) {
+    for (const [uploadKey, upload] of this.avatarUploads) {
+      if (upload.expires <= Date.now()) this.avatarUploads.delete(uploadKey);
+    }
+    const pending = this.avatarUploads.get(key);
+    this.avatarUploads.delete(key);
+    return pending;
+  }
+
   private reserveAdmission() {
     const previous = this.admission;
     let admitted!: () => void;
@@ -405,18 +472,18 @@ export class Bridge {
     return { previous, admitted };
   }
 
-  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }): Promise<void | 'duplicate'> {
+  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }, control?: OwnerControl): Promise<void | 'duplicate'> {
     // A watch is lower priority than a human message arriving during its
     // privacy check. It must not reserve the human admission queue.
     if (background) return this.acceptMessage(room, event, feedback, background, false, [], () => {});
     const { previous, admitted } = this.reserveAdmission();
     await previous;
-    try { return await this.acceptMessage(room, event, feedback, undefined, false, [], admitted); }
+    try { return await this.acceptMessage(room, event, feedback, undefined, false, [], admitted, undefined, control); }
     finally { admitted(); }
   }
 
   private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
-    fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, retryMode?: 'attempted' | 'unrouted'): Promise<void | 'duplicate'> {
+    fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, retryMode?: 'attempted' | 'unrouted', ownerControl?: OwnerControl): Promise<void | 'duplicate'> {
     const o = this.options;
     const quotaReplay = typeof fromQueue === 'object' ? fromQueue : undefined;
     const discardQuotaReplay = () => {
@@ -434,15 +501,18 @@ export class Bridge {
     if (event.type !== 'm.room.message' || (event.content?.msgtype !== 'm.text' && !media) || !event.event_id) return;
     if (!Number.isFinite(event.origin_server_ts) || (!fromQueue && !background && event.origin_server_ts! < o.since)) return;
     if (event.content?.['m.relates_to']?.rel_type === 'm.replace') return;
-    const body = !media && event.content?.['m.relates_to']?.['m.in_reply_to']
-      ? event.content.body?.replace(/^>[^\n]*(?:\r?\n>[^\n]*)*\r?\n\r?\n/, '') : event.content?.body;
-    let prompt = body?.trim() || (media ? 'An attachment was sent. Describe what you can inspect, or ask what to do with it.' : '');
+    let prompt = messageBody(event) || (media ? 'An attachment was sent. Describe what you can inspect, or ask what to do with it.' : '');
     if (!prompt) {
       discardQuotaReplay(); return;
     }
+    // A replay of a completed control has no remaining effects or reply. The
+    // old room can be gone while other events in the same batch still need admission.
+    if (ownerControl && o.recoverMessages && o.state.seenMessage(o.botId, event.event_id)) return 'duplicate';
     const privateConversation = await o.isPrivateRoom(room, event.sender);
     if (!fromQueue && !background && this.recoveryOwns(event.event_id)) return 'duplicate';
-    if (!privateConversation || !o.isAuthorized(event.sender)) return rejectedReplay();
+    if (!o.isAuthorized(event.sender) || (!privateConversation && !ownerControl?.revokes)) return rejectedReplay();
+    if ((background || fromQueue || feedback) && this.classifyControl(room, event, true) === 'ignore') return;
+    if (ownerControl && !this.privateOwner(room, event.sender)) return;
     let previouslyAttempted = false;
     if (quotaReplay) {
       const held = o.state.nextQuotaMessage(o.botId);
@@ -459,9 +529,44 @@ export class Bridge {
       if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
         o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
     } else if (!fromQueue) {
-      if (!o.state.claimMessage(o.botId, event.event_id)) return 'duplicate';
+      // For short workflow controls the Matrix inbox waits for durable effects.
+      // Record completion afterwards so a crash before journal write can replay.
+      const deferClaim = o.recoverMessages && ownerControl;
+      if (deferClaim ? o.state.seenMessage(o.botId, event.event_id) : !o.state.claimMessage(o.botId, event.event_id)) return 'duplicate';
       if (!feedback && !event.content?.[AGENT_TRIGGER] && !prompt.startsWith('!')) o.accepted?.(room, event);
     }
+    const key = sessionKey(room, event);
+    // A link can point at a different room, thread or native session.
+    // Grants always belong to the original conversation.
+    const revoke = (throughTask?: string) => {
+      const target = ownerControl?.revokes && this.publicationTarget(room, event, key);
+      return target && o.continuation?.revoke(target, throughTask);
+    };
+    const reply = (text: string) => {
+      if (!ownerControl) return this.reply(room, event, text);
+      ownerControl.acknowledgment = () => this.reply(room, event, text);
+      return Promise.resolve();
+    };
+    if (ownerControl && ownerControl.decryption !== 'timeline') {
+      // The plaintext identifies the conversation only now. Never use a
+      // delayed command to cancel a live turn, reset a session or start work.
+      const {throughTask} = ownerControl.decryption;
+      const revoked = throughTask && revoke(throughTask);
+      if (!privateConversation) return;
+      if (revoked) return reply('Room keys arrived late. Earlier task dispatch authorization revoked. Later tasks and the current session are unchanged.' +
+        (closesTask(prompt) ? '' : ' Send the command again to act on the current session.'));
+      return reply('Room keys arrived after this command. Send the command again for the current conversation.');
+    }
+    if (!privateConversation) {
+      // Revoke without sending anything to the room.
+      revoke();
+      return;
+    }
+    if (ownerControl && !o.continuation?.command && closesTask(prompt)) {
+      return reply(revoke() ? 'Task continuation revoked.' : 'No task to revoke.');
+    }
+    const backendKey = o.linkedSession?.(room, event) ?? key;
+    const avatar = o.kind === 'manager' ? this.takeAvatarUpload(key) : undefined;
     const automatic = background || fromQueue || event.content?.[AGENT_TRIGGER] || event.content?.[NOTICE] === 'reaction';
     if (retryMode && (this.busy || this.stopped || o.isStopping?.())) {
       admitted();
@@ -491,8 +596,6 @@ export class Bridge {
     if (verb === 'restart' && (background || feedback || event.content?.[NOTICE] || event.content?.[AGENT_TRIGGER] || event.content?.[SERVICE])) return;
     if (verb === 'restart' && event.sender === o.owner &&
       !o.state.claim(JSON.stringify(['connector-restart', room, event.event_id]))) return;
-    const key = sessionKey(room, event);
-    const backendKey = o.linkedSession?.(room, event) ?? key;
     if (!media && o.recoverMessages && /^!recover(?:\s|$)/.test(prompt)) {
       // Serialize recovery decisions, but let other commands proceed during delivery.
       const replyToRecovery = (text: string) => {
@@ -544,20 +647,34 @@ export class Bridge {
     // Room-state requests may finish out of order. Preserve incoming admission
     // order, then release before any model work so controls/steering can proceed.
     admitted();
-    const reply = (text: string) => this.reply(room, event, text);
     if (this.stopped || o.isStopping?.()) {
+      if (revoke()) {
+        const retry = verb === 'cancel' || verb === 'reset'
+          ? ' Send ' + prompt + ' again after restart for its other effects.' : '';
+        return reply('Task dispatch authorization revoked.' + retry);
+      }
       const saved = o.recoverMessages && o.state.recoverable(o.botId).some(m => m.event.event_id === event.event_id);
       if (saved) this.retained.add(event.event_id);
       await reply(saved ? 'The connector is restarting or stopping. Your message will be recovered after restart.'
         : 'The connector is restarting or stopping. Please retry in a few seconds.');
       return;
     }
-    if (!media && /^!task(?:\s|$)/.test(prompt)) {
-      if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || event.sender !== o.owner || o.shared?.(room)) return;
+    if (!media && o.continuation?.command && /^!task(?:\s|$)/.test(prompt)) {
+      if (automatic || feedback || event.content?.[NOTICE] || event.content?.[SERVICE] || o.shared?.(room)) return;
+      if (event.sender !== o.owner) { await reply('Only the initial owner can use task continuation.'); return; }
       const target = this.publicationTarget(room, event, backendKey);
-      if (!target || !o.continuation) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
-      try { await reply(o.continuation.command(prompt, target, event.event_id)); }
-      catch (error) { await reply(errorMessage(error, 'Task command failed')); }
+      if (!target) { await reply('Task continuation requires a configured bot and an active native session.'); return; }
+      if (!ownerControl) return;
+      let response: string;
+      try {
+        const membership = prompt.startsWith('!task start ') ? await o.startMembership?.(room, event) : undefined;
+        response = o.continuation.command(prompt, membership ? {...target, membership} : target, event.event_id);
+      }
+      catch (error) {
+        if (!(error instanceof PublicError)) throw error;
+        response = errorMessage(error, 'Task command failed');
+      }
+      await reply(response);
       return;
     }
     if (verb === 'pending') {
@@ -567,13 +684,7 @@ export class Bridge {
       return;
     }
     if (o.kind === 'manager') {
-      for (const [uploadKey, upload] of this.avatarUploads) {
-        if (upload.expires <= Date.now()) this.avatarUploads.delete(uploadKey);
-      }
-      const pending = this.avatarUploads.get(key);
-      // Only the next message from this sender in this room/thread can use it.
-      this.avatarUploads.delete(key);
-      if (!media && verb === 'cancel' && pending && !this.active) {
+      if (!media && verb === 'cancel' && avatar && !this.active) {
         await reply('Avatar upload cancelled.'); return;
       }
       try {
@@ -587,9 +698,9 @@ export class Bridge {
             return;
           }
         }
-        if (event.content?.msgtype === 'm.image' && pending && !/^set avatar(?:\s|$)/i.test(prompt)) {
+        if (event.content?.msgtype === 'm.image' && avatar && !/^set avatar(?:\s|$)/i.test(prompt)) {
           // Resolve the pinned Matrix ID again: permissions may have changed.
-          prompt = pending.prompt;
+          prompt = avatar.prompt;
         }
       } catch (error) {
         if (!(error instanceof PublicError)) throw error;
@@ -653,7 +764,7 @@ export class Bridge {
         await reply(error.message); return;
       }
     }
-    if (verb === 'help') { await this.reply(room, event, help(o.kind), true); return; }
+    if (verb === 'help') { await this.reply(room, event, help(o.kind, this.showTaskCommands(room, event.sender)), true); return; }
     if (verb === 'tasks') {
       const match = /^!tasks(?: (history))?(?: ([1-9]\d*))?$/.exec(prompt);
       const page = Number(match?.[2] ?? 1);
@@ -691,7 +802,7 @@ export class Bridge {
     }
     if (verb === 'cancel') {
       const target = this.publicationTarget(room, event, backendKey);
-      const revoked = target && o.continuation?.revoke(target);
+      const revoked = revoke();
       const cancelledPublication = target ? this.approvalJobs().map(jobs => jobs.cancel(target)).some(Boolean) : false;
       if (this.restartNotice?.key === key) this.restartNotice = undefined;
       const relation = event.content?.['m.relates_to'];
@@ -699,16 +810,26 @@ export class Bridge {
       const removed = (o.linkedSession || o.recoverMessages) ? o.state.cancelQueued(o.botId, room, event.sender, thread) : 0;
       const saved = o.recoverMessages ? o.state.cancelMessages(o.botId, room, event.sender, thread) : 0;
       if (this.quotaCheck?.key === key) this.quotaCheck.controller.abort();
+      const effects: string[] = [];
       if (this.active?.key === key) {
         this.active.cancelled = true;
         this.active.controller.abort();
-        await reply('Cancellation requested. Changes already made are retained.');
-      } else await reply(revoked ? 'Task continuation cancelled.' : cancelledPublication ? 'Operation cancellation requested. Effects already started may have completed; inspect their saved results.' : removed || saved ? `Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.` : 'No active task in your conversation.');
+        effects.push('Cancellation requested. Changes already made are retained.');
+      }
+      if (revoked) effects.push('Task dispatch authorization revoked.');
+      if (cancelledPublication) effects.push('Operation cancellation requested. Effects already started may have completed; inspect their saved results.');
+      if (removed || saved) effects.push(`Cancelled ${Math.max(removed, saved)} unfinished message(s) in this conversation.`);
+      await reply(effects.join(' ') || 'No active task in your conversation.');
       return;
     }
-    if (!prompt || prompt.length > 16_000) { await this.reply(room, event, 'Supply a prompt of 1–16,000 characters.\n' + help(o.kind), true); return; }
+    if (!prompt || prompt.length > 16_000) { await this.reply(room, event, 'Supply a prompt of 1–16,000 characters.\n' + help(o.kind, this.showTaskCommands(room, event.sender)), true); return; }
+    // A verified reset withdraws the owner's dispatch grant even when a
+    // running turn prevents us from replacing the native session.
+    const resetTarget = verb === 'reset' ? this.publicationTarget(room, event, backendKey) : undefined;
+    const resetRevoked = verb === 'reset' && revoke();
     if (verb === 'reset' && o.linkedSession) {
-      await reply('This agent continues a pinned session across linked rooms. Reset is disabled; explicitly reconfigure its session link to replace that history.'); return;
+      return reply((resetRevoked ? 'Task dispatch authorization revoked. ' : '') +
+        'This agent continues a pinned session across linked rooms. Reset is disabled. Explicitly reconfigure its session link to replace that history.');
     }
     const agentTurn = !!event.content?.[AGENT_TRIGGER];
     if (o.recoverMessages && !automatic && !event.content?.[NOTICE] && !event.content?.[SERVICE] &&
@@ -734,7 +855,10 @@ export class Bridge {
       } else if ((verb === 'codex' || verb === 'claude' || verb === 'pi') && this.active?.key === key && !this.active.publication && o.steer) {
         await this.steer(this.active, room, event, prompt, feedback);
       } else {
-        if (o.recoverMessages) this.retained.add(event.event_id);
+        if (o.recoverMessages && o.state.recoverable(o.botId).some(message => message.event.event_id === event.event_id)) {
+          this.retained.add(event.event_id);
+        }
+        if (resetRevoked) return reply('Task dispatch authorization revoked. The current session is still busy. Please wait before resetting it.');
         await reply(this.active?.publication
           ? 'A publication review is pending. Use its confirmation controls or !cancel; ordinary messages cannot change the publication.'
           : 'A task is running in this bot. Only messages in its active conversation can steer it; wait before resetting or starting another conversation.');
@@ -745,9 +869,7 @@ export class Bridge {
       const relation = event.content?.['m.relates_to'];
       if (o.recoverMessages) o.state.cancelMessages(o.botId, room, event.sender,
         relation?.rel_type === 'm.thread' ? relation.event_id ?? null : null);
-      const target = this.publicationTarget(room, event, backendKey);
-      if (target) for (const jobs of this.approvalJobs()) jobs.cancel(target);
-      if (target) o.continuation?.revoke(target);
+      if (resetTarget) for (const jobs of this.approvalJobs()) jobs.cancel(resetTarget);
       o.state.reset(key); await reply('Your conversation state has been reset.'); return;
     }
     const controller = new AbortController();

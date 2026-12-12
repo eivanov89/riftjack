@@ -1,8 +1,9 @@
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
 import { MAX_GITHUB_PR_SELECTIONS, MAX_GITHUB_SUBSCRIPTIONS, DEFAULT_GITHUB_POLL_SECONDS } from './github-limits.js';
 import { GitHubRateLimit } from './github-rate-limit.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
 import timers from 'node:timers/promises';
 import { PublicError, errorMessage, safeErrorSummary } from './errors.js';
@@ -149,9 +150,12 @@ function prAlert(s: Subscription, pr: number, status: { last_success?: string; l
 export class GitHubSubscriptions {
   private items: Subscription[];
   private pumping = false;
-  constructor(private path: string, private policy: GitHubPolicy | undefined, private background: BackgroundTasks, private read?: GitHubRead) {
+  private readonly path: string;
+  constructor(source: BotStoreFile, private policy: GitHubPolicy | undefined, private background: BackgroundTasks, private read?: GitHubRead) {
+    const {path, exists} = botStoreFile(source);
+    this.path = path;
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { version: 1, subscriptions: [] };
+    const data = exists ? JSON.parse(readFileSync(path, 'utf8')) : { version: 1, subscriptions: [] };
     if (data.version !== 1 || !Array.isArray(data.subscriptions) || data.subscriptions.length > MAX_GITHUB_SUBSCRIPTIONS || data.subscriptions.some((s: any) =>
       !record(s) || !['id', 'room', 'sender', 'key', 'session'].every(k => typeof s[k] === 'string' && s[k].length > 0 && s[k].length <= 4096) ||
       (s.thread !== undefined && typeof s.thread !== 'string') || !this.validSelection(s) ||

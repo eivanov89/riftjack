@@ -1,10 +1,11 @@
+import type { BotStoreFile } from './bot-store-file.js';
 import { ApprovalJobs, type ApprovalJobOptions } from './approval-jobs.js';
 import { requestConfirmation, confirmationInput } from './confirmation-mcp.js';
 import type { DetachedRuns } from './detached-runs.js';
 import { PublicError } from './errors.js';
 type Common = Pick<ApprovalJobOptions, 'timeoutMs' | 'valid' | 'authorize' | 'send' | 'notify' | 'report'>;
 
-export function createConfirmationJobs(path: string, approvalOptions: Common) {
+export function createConfirmationJobs(path: BotStoreFile, approvalOptions: Common) {
   return new ApprovalJobs(path, {
       ...approvalOptions, kind: 'confirmation', label: 'Confirmation', idField: 'request_id', validate: confirmationInput,
       timeoutFor: input => confirmationInput(input).timeout_seconds * 1000,
@@ -17,7 +18,7 @@ export function createConfirmationJobs(path: string, approvalOptions: Common) {
       guidance: 'This saved decision concerns only the exact recorded proposal. Read action=status with this request_id if truncated. Only approved is consent; it never replaces sandbox or publication approval. Do not repeat an unanswered or declined proposal automatically.',
     });
 }
-export function createRunApprovalJobs(path: string, approvalOptions: Common, detached: DetachedRuns) {
+export function createRunApprovalJobs(path: BotStoreFile, approvalOptions: Common, detached: DetachedRuns) {
   return new ApprovalJobs(path, {
       ...approvalOptions, kind: 'detached', label: 'Run approval', idField: 'operation_id',
       validate: input => {

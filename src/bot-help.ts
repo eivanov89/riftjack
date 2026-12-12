@@ -1,4 +1,4 @@
-export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok'): string {
+export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok', taskWorkflows = false): string {
   if (kind === 'grok') return 'Send messages and attachments to the external Grok worker. Use !status to see queued work and replies, !cancel to cancel queued work or !reset to start a new worker conversation. Use Bot Manager for !restart.';
   const name = kind === 'pi' ? 'Pi' : kind === 'codex' ? 'Codex' : 'Claude';
   return [
@@ -36,7 +36,7 @@ export function botHelp(kind: 'codex' | 'claude' | 'pi' | 'grok'): string {
     '- `!restart` — restart all bots when idle.\n- `!restart force` — interrupt active turns and restart all bots.\n- `!restart supervisor` — also restart the supervisor process.',
     'All active tasks must finish first. The startup notice returns to the same chat or thread.',
     '### Background tasks',
-    '`!task profiles` — show operator-configured supervised workflows for an owner session. Start with `!task start PROFILE BRANCH FULL_SHA` and revoke with `!task pause` or `!task close`.',
+    ...(taskWorkflows ? ['`!task profiles` — inspect operator-configured supervised workflows for an owner session. Start with `!task start PROFILE BRANCH FULL_SHA` and revoke with `!task pause` or `!task close`.'] : []),
     '`!tasks` — list active watches, reminders and unfinished notifications for this chat/thread, including while busy. `!tasks history` shows retained finished and cancelled registrations. Add a page number, for example `!tasks history 2`. Delivery state is not proof of task success.',
     '---',
     'Messages starting with `!` are commands. Unknown commands are not sent to the agent. Create bots and manage access in **Bot Manager**. “Owner” means the initial connector owner.',

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 spec = importlib.util.spec_from_file_location('connector_launcher', Path(__file__).parents[1] / 'scripts/connector-launcher.py')
 launcher = importlib.util.module_from_spec(spec)
@@ -164,9 +164,9 @@ console.log('ready');
                 signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
             return 0
         child.wait.side_effect = wait
-        with patch.object(launcher, 'replace_instance') as replace, patch('subprocess.Popen', return_value=child) as spawn:
+        with patch.object(launcher, 'replace_instance', return_value=0) as replace, patch('subprocess.Popen', return_value=child) as spawn:
             self.assertEqual(launcher.launch(self.root, NODE, str(self.data), str(self.code), 'tsx', True), 0)
-            replace.assert_called_once_with(self.root, NODE)
+            replace.assert_called_once_with(self.root, NODE, ANY)
             self.assertNotIn('start_new_session', spawn.call_args.kwargs)
             child.send_signal.assert_called_once_with(signal.SIGTERM)
 

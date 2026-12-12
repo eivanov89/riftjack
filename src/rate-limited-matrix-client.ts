@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { diagnosticOperation, matrixEndpoint, type reportDiagnostic } from './diagnostics.js';
 import { PublicError } from './errors.js';
 
-type SendGuard = { authorize: () => Promise<void>; stillPending: () => boolean };
+export type SendGuard = { authorize: () => Promise<void | boolean>; stillPending: () => boolean };
 const skippedSend = Symbol('skipped Matrix send');
 
 const disconnectCodes = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
@@ -34,29 +34,43 @@ export class RateLimitedMatrixClient extends MatrixClient {
   diagnosticReport?: typeof reportDiagnostic;
   private readonly retryController = new AbortController();
   private readonly sendGuards = new WeakMap<object, SendGuard>();
-  private readonly disconnectedReads = new WeakSet<object>();
+  private readonly retryableReads = new WeakMap<object, number>();
 
   private sends: Promise<unknown> = Promise.resolve();
 
   protected get syncStopped() { return this.retryController.signal.aborted; }
 
-  protected isDisconnectedRead(error: unknown) {
+  protected retryableReadDelay(error: unknown) {
     // Admission may wrap the SDK error. Storage can return ETIMEDOUT too,
     // so only failures observed by this client's request layer are recoverable.
-    return hasCause(error, cause => this.disconnectedReads.has(cause));
+    let delay: number | undefined;
+    hasCause(error, cause => {
+      delay = this.retryableReads.get(cause);
+      return delay !== undefined;
+    });
+    return delay;
   }
 
   async sendGuardedEncryptedMessage(room: string, content: object, guard: SendGuard): Promise<boolean> {
     if (!guard.stillPending()) return false;
-    await guard.authorize();
-    if (!guard.stillPending()) return false;
+    if (await guard.authorize() === false || !guard.stillPending()) return false;
     if (!this.crypto) throw new PublicError('Protected message requires Matrix encryption.');
     const encrypted = await this.crypto.encryptRoomEvent(room, 'm.room.message', content);
     // Encryption may make its own requests. Only the final event uses this guard.
+    const sent = await this.withSendGuard(encrypted, guard, () => this.sendRawEvent(room, 'm.room.encrypted', encrypted));
+    return sent !== false;
+  }
+
+  sendEncryptedTransaction(room: string, txn: string, ciphertext: unknown, guard: SendGuard): Promise<string | false> {
+    if (!ciphertext || typeof ciphertext !== 'object') throw new Error('Invalid saved Matrix ciphertext.');
+    const endpoint = '/_matrix/client/v3/rooms/' + encodeURIComponent(room) + '/send/m.room.encrypted/' + encodeURIComponent(txn);
+    return this.withSendGuard(ciphertext, guard, async () => (await this.doRequest('PUT', endpoint, null, ciphertext)).event_id);
+  }
+
+  private async withSendGuard<T>(encrypted: object, guard: SendGuard, send: () => Promise<T>): Promise<T | false> {
     this.sendGuards.set(encrypted, guard);
     try {
-      await this.sendRawEvent(room, 'm.room.encrypted', encrypted);
-      return true;
+      return await send();
     } catch (error) {
       if (error === skippedSend) return false;
       throw error;
@@ -113,8 +127,14 @@ export class RateLimitedMatrixClient extends MatrixClient {
     }
   }
 
-  protected waitForRetry(ms: number): Promise<void> {
-    return delay(ms, undefined, { signal: this.retryController.signal });
+  protected async waitForRetry(ms: number): Promise<void> {
+    // Node's timers accept signed 32-bit delays. Preserve longer Retry-After values.
+    const options = {signal:this.retryController.signal};
+    while (ms > 2_147_483_647) {
+      await delay(2_147_483_647, undefined, options);
+      ms -= 2_147_483_647;
+    }
+    await delay(ms, undefined, options);
   }
 
   private async retryRequest(args: Parameters<MatrixClient['doRequest']>, sync: boolean, guard?: SendGuard): Promise<any> {
@@ -123,7 +143,7 @@ export class RateLimitedMatrixClient extends MatrixClient {
       this.retryController.signal.throwIfAborted();
       if (guard) {
         if (!guard.stillPending()) throw skippedSend;
-        await guard.authorize();
+        if (await guard.authorize() === false) throw skippedSend;
         this.retryController.signal.throwIfAborted();
         if (!guard.stillPending()) throw skippedSend;
       }
@@ -137,7 +157,7 @@ export class RateLimitedMatrixClient extends MatrixClient {
       catch (error) {
         if (args[0] === 'GET' && matrixDisconnected(error)) {
           if (++disconnects >= 3) {
-            this.disconnectedReads.add(error);
+            this.retryableReads.set(error, 0);
             throw error;
           }
           await this.waitForRetry(1000 * disconnects);
@@ -148,7 +168,12 @@ export class RateLimitedMatrixClient extends MatrixClient {
         const ms = matrixRetryDelay(error, attempt);
         // A broken server must not retain confirmations indefinitely. Do not
         // shorten a server-requested delay to fit the budget; fail explicitly.
-        if (ms === undefined || attempt >= 5 || waited + ms > 60_000) throw error;
+        if (ms === undefined || attempt >= 5 || waited + ms > 60_000) {
+          if (args[0] === 'GET' && /\/(?:rooms\/[^/]+\/(?:state|context\/[^/]+)|joined_rooms)$/.test(args[1]) && error && typeof error === 'object') {
+            this.retryableReads.set(error, ms ?? 0);
+          }
+          throw error;
+        }
         waited += ms;
         await this.waitForRetry(ms);
       }

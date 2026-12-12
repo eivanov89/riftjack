@@ -215,6 +215,8 @@ test('worker sync checkpoints only after inbox commit and retains the old checkp
     }
     const client = new Client('https://matrix.test', 'synthetic-token', storage);
     let fatal = false; client.on('worker.inbox_failure', () => { fatal = true; });
+    const committed: string[] = [];
+    client.checkpointCommitted = () => { committed.push(storage.getSyncToken()!); };
     client.inbox = async () => {
       assert.equal(storage.getSyncToken(), 'previous');
       if (fail) throw new Error('disk unavailable');
@@ -223,31 +225,36 @@ test('worker sync checkpoints only after inbox commit and retains the old checkp
     // The SDK starts its sync loop in the background. Let the first batch finish.
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(fatal, fail); assert.equal(storage.getSyncToken(), fail ? 'previous' : 'next');
+    assert.deepEqual(committed, fail ? [] : ['next']);
   }
 });
 
-test('only the disconnected bot replays its uncommitted sync batch', { timeout: 5000 }, async t => {
+for (const failure of ['disconnect', 502, 429, 'unrecognized transport error'] as const) test('only the affected bot replays its uncommitted sync batch after ' + failure, { timeout: 5000 }, async t => {
   const dir = directory(t), room = '!dm:test';
   const queue = new WorkerQueue(join(dir, 'queue.sqlite'));
   t.after(() => queue.close());
   let backoffStarted!: () => void, resume!: () => void;
+  const waits: number[] = [];
   const backingOff = new Promise<void>(resolve => { backoffStarted = resolve; });
   const released = new Promise<void>(resolve => { resume = resolve; });
   class Client extends WorkerMatrixClient {
     tokens: string[] = [];
     events = [event('$first'), event('$second')];
-    failuresLeft = 3;
+    failuresLeft = failure === 'disconnect' ? 3 : 1;
     run() { return this.startSyncInternal(); }
     protected override async doSync(token: string) {
       this.tokens.push(token);
       return { next_batch: 'next', rooms: { join: { [room]: { timeline: { events: this.events } } } } };
     }
     protected override async requestOnce() {
-      if (this.failuresLeft-- > 0) throw Object.assign(new Error('timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+      if (this.failuresLeft-- > 0) {
+        throw failure === 'disconnect' ? Object.assign(new Error('timeout'), {code:'UND_ERR_HEADERS_TIMEOUT'})
+          : Object.assign(new Error('Room state unavailable'), {statusCode:failure, retryAfterMs:90_000});
+      }
       return [];
     }
     protected override async waitForRetry(ms: number) {
-      if (ms >= 5000) { backoffStarted(); await released; }
+      if (ms >= 5000) { waits.push(ms); backoffStarted(); await released; }
     }
   }
   const openStore = (name: string) => {
@@ -270,10 +277,11 @@ test('only the disconnected bot replays its uncommitted sync batch', { timeout: 
     if (e.event_id === '$second') client.stop();
   };
   await client.run();
-  await backingOff;
+  await Promise.race([backingOff, new Promise<void>((_, reject) => client.once('worker.inbox_failure', reject))]);
   try {
     assert.equal(storage.getSyncToken(), 'previous');
     assert.deepEqual(queue.list().map(t => t.event.event_id), ['$first']);
+    if (failure === 429) assert.ok(waits[0] >= 90_000, 'respect the room lookup retry-after');
     other.events = [event('$other')];
     other.inbox = async () => { other.stop(); };
     await other.run();
@@ -290,20 +298,32 @@ test('only the disconnected bot replays its uncommitted sync batch', { timeout: 
 
 test('a timeout from checkpoint storage stays fatal and retains the durable cursor', async t => {
   const storage = new SimpleFsStorageProvider(join(directory(t), 'matrix.json'));
-  storage.setSyncToken('previous');
   const failure = Object.assign(new Error('checkpoint write failed'), { code: 'ETIMEDOUT' });
-  storage.setSyncToken = () => { throw failure; };
+  const save = storage.setSyncToken.bind(storage);
+  storage.setSyncToken = token => {
+    if (token === 'next') throw failure;
+    save(token);
+  };
+  const checkpointAtPoll: boolean[] = [];
   class Client extends WorkerMatrixClient {
     run() { return this.startSyncInternal(); }
-    protected override async doSync() { return { next_batch: 'next' }; }
+    protected override async doSync(since: string) {
+      checkpointAtPoll.push(this.hasCurrentSyncCheckpoint);
+      return { next_batch: since ? 'next' : 'previous' };
+    }
   }
   const client = new Client('https://matrix.test', 'fixture', storage);
+  const committed: string[] = [];
+  client.checkpointCommitted = () => { committed.push(storage.getSyncToken()!); };
   const errors: unknown[] = [];
   client.on('worker.inbox_failure', error => errors.push(error));
   await client.run();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(errors, [failure]);
+  assert.deepEqual(checkpointAtPoll, [false, true]);
+  assert.deepEqual(committed, ['previous']);
   assert.equal(storage.getSyncToken(), 'previous');
+  assert.equal(client.hasCurrentSyncCheckpoint, false);
 });
 
 test('Grok provisioning syntax and disabled-by-default worker port are explicit', () => {

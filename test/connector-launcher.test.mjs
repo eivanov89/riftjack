@@ -14,12 +14,61 @@ test('manual startup replaces only the verified instance and waits for shutdown'
 
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, realpathSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, mkdirSync, copyFileSync, cpSync, writeFileSync, readFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const execute = promisify(execFile);
 const source = fileURLToPath(new URL('..', import.meta.url));
+
+test('host preflight validates the supervisor inside the candidate configuration check', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'riftjack-candidate-')));
+  const code = join(root, 'code'), workspace = join(root, 'workspace'), data = join(root, 'data'), bin = join(root, 'bin');
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  for (const dir of [code, workspace, bin]) mkdirSync(dir);
+  for (const entry of ['src', 'scripts', 'package.json']) cpSync(join(source, entry), join(code, entry), {recursive:true});
+  symlinkSync(join(source, 'node_modules'), join(code, 'node_modules'));
+  writeFileSync(join(root, '.env'), '');
+  writeFileSync(join(bin, 'ps'), '#!/bin/sh\necho inspection >> events\n', {mode:0o700});
+  const bot = '@builder:example.com', tasks = join(root, 'tasks.json'), executors = join(root, 'executors.json');
+  const stages = ['owner', 'succeeded'].map(after => ({after, action:'supervised_run', executor:'ci',
+    argv:['/bin/echo', '{revision}'], timeoutSeconds:60}));
+  writeFileSync(tasks, JSON.stringify({[bot]:{check:stages}}));
+  writeFileSync(executors, JSON.stringify({executors:{ci:'@ci:example.com'}, bots:{[bot]:{grants:{ci:'!ci:example.com'}}}}));
+  const env = {PATH:bin + ':' + process.env.PATH, HOME:root, DATA_DIR:data, MATRIX_OWNER_ID:'@owner:example.com',
+    MATRIX_HOMESERVER:'https://matrix.invalid', RIFTJACK_WORKSPACE:workspace, TASK_CONTINUATION_FILE:tasks, EXECUTOR_CLIENTS_FILE:executors};
+  const options = {cwd:root, encoding:'utf8', timeout:15000, env};
+  const enrolled = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), join(code, 'src', 'main.ts'), '--prepare-start'], options);
+  assert.ifError(enrolled.error);
+  assert.equal(enrolled.status, 0, enrolled.stderr);
+  const {taskGrantEnrollment, taskGrantIsCurrent} = await import('../src/task-recovery.ts');
+  const generation = taskGrantEnrollment(data).generation;
+  writeFileSync(join(code, 'src', 'supervisor.ts'), `
+    import {appendFileSync} from 'node:fs';
+    appendFileSync('events', 'supervisor import\\n');
+    throw new Error('Unusable fixture supervisor');
+  `);
+  const {lockInstance} = await import('../src/instance-lock.ts');
+  const release = lockInstance(data);
+  try {
+    const rejectCandidate = () => {
+      const result = spawnSync('/bin/sh', [join(code, 'scripts', 'start-connector.sh')], options);
+      assert.ifError(result.error);
+      assert.match(result.stderr, /Unusable fixture supervisor/);
+      return result.status;
+    };
+    const retained = rejectCandidate();
+    assert.ok(taskGrantIsCurrent(data, generation));
+    writeFileSync(tasks, '{}');
+    const removed = rejectCandidate();
+    assert.notEqual(taskGrantEnrollment(data).generation, generation, 'record the withdrawal before returning');
+    assert.equal(taskGrantIsCurrent(data, generation), false);
+    assert.deepEqual([retained, removed], [78, 78]);
+    assert.deepEqual(readFileSync(join(root, 'events'), 'utf8').trim().split('\n'),
+      ['inspection', 'supervisor import', 'inspection', 'supervisor import']);
+    assert.equal(readFileSync(join(data, 'connector.pid'), 'utf8'), String(process.pid));
+  } finally { release(); }
+});
 
 test('agent start and restart are rejected before preflight or process inspection', () => {
   for (const key of ['CODEX_THREAD_ID', 'CLAUDECODE']) {
@@ -50,7 +99,7 @@ test('start, restart and npm entry point replace a real supervisor and locked ch
   writeFileSync(join(code, 'src/main.ts'), `
 import { lockInstance } from ${JSON.stringify(new URL('../src/instance-lock.ts', import.meta.url).href)};
 import { appendFileSync } from 'node:fs';
-if (process.argv.includes('--check-config')) process.exit(process.env.BAD_CONFIG ? 78 : 0);
+if (process.argv.includes('--prepare-start')) process.exit(process.env.BAD_CONFIG ? 78 : 0);
 const release = lockInstance(process.env.DATA_DIR);
 appendFileSync('events', 'start ' + process.pid + '\\n');
 setInterval(() => {}, 1000);

@@ -117,9 +117,13 @@ def reject_agent_turn():
                            'Do not unset agent environment markers or stop connector processes to bypass this check.')
 
 
-def replace_instance(root, node):
+def replace_instance(root, node, prepare=None):
     reject_agent_turn()
     existing = instance_processes(root, node)
+    if prepare:
+        status = prepare()
+        if status:
+            return status
     # Stop supervision first so it cannot respawn a connector we are stopping.
     # Its own shutdown waits for its connector and handles an unresponsive child.
     stop_processes(existing['supervisor'])
@@ -130,6 +134,7 @@ def replace_instance(root, node):
     stop_processes(list(set(existing['main'] + remaining['main'])))
     if any(instance_processes(root, node).values()):
         raise RuntimeError('An instance process is still running; not starting another instance.')
+    return 0
 
 
 @contextmanager
@@ -141,7 +146,25 @@ def startup_lock(data):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another startup is in progress. Try again in a few seconds.')
-        yield
+        yield handle
+
+
+def migrate_task_queues(root, node, directory, code, tsx):
+    reject_agent_turn()
+    try:
+        with startup_lock(Path(directory)) as lock:
+            if any(instance_processes(root, node).values()):
+                raise RuntimeError('Stop the legacy supervisor and connector before migrating task queues.')
+            # The child also acquires connector.lock.sqlite before reading or
+            # modifying grants. Keep the launcher lock through its final fsync.
+            fd = lock.fileno()
+            args = [node, '--env-file-if-exists=.env', '--import', tsx, str(Path(code) / 'src/main.ts'),
+                    '--migrate-task-queues']
+            return subprocess.run(args, cwd=root, pass_fds=(fd,),
+                                  env={**os.environ, 'RIFTJACK_MIGRATION_LOCK_FD': str(fd)}).returncode
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(f'Task queue migration incomplete. {error} Keep rollback offline.', file=sys.stderr)
+        return 78
 
 
 def launch(root, node, directory, code, tsx, foreground=False):
@@ -149,6 +172,10 @@ def launch(root, node, directory, code, tsx, foreground=False):
     data = Path(directory)
     log = data / 'connector-supervisor.log'
     child = None
+
+    def prepare():
+        args = [node, '--env-file-if-exists=.env', '--import', tsx, str(Path(code) / 'src/main.ts'), '--prepare-start']
+        return subprocess.run(args, cwd=root).returncode
 
     def stop(signum, frame):
         if child is None:
@@ -158,7 +185,9 @@ def launch(root, node, directory, code, tsx, foreground=False):
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, stop)
     with startup_lock(data):
-        replace_instance(root, node)
+        status = replace_instance(root, node, prepare)
+        if status:
+            return status
         args = [node, '--import', tsx, str(Path(code) / 'src/supervisor.ts')]
         if foreground:
             child = subprocess.Popen(args, cwd=root, close_fds=True)
@@ -178,6 +207,8 @@ def launch(root, node, directory, code, tsx, foreground=False):
 if __name__ == '__main__':
     try:
         root, node, directory, code, tsx, mode = sys.argv[1:]
+        if mode == '--migrate-task-queues':
+            sys.exit(migrate_task_queues(root, node, directory, code, tsx))
         sys.exit(launch(root, node, directory, code, tsx, mode == '--foreground'))
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

@@ -67,5 +67,7 @@ for (const withManager of [false, true]) {
       await ended;
     }
     assert.equal(child.exitCode, 0, output);
+    assert.ok(output.includes(join(dir, 'token')));
+    assert.ok(!output.includes(token));
   });
 }

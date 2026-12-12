@@ -55,3 +55,8 @@ test('privacy is rechecked on every operation and authorization is rechecked aft
   assert.equal(await check(), false); assert.equal(calls, 2);
   await assert.rejects(isPrivateRoom({ getRoomState: async () => { throw new Error('offline'); } }, '!room:test', bot, owner, () => true), /offline/);
 });
+
+for (const statusCode of [403, 404]) test('room-state HTTP ' + statusCode + ' denies access to that room', async () => {
+  const client = {getRoomState:async () => { throw Object.assign(new Error('Room unavailable'), {statusCode}); }};
+  assert.equal(await isPrivateRoom(client, '!gone:test', bot, owner, () => true), false);
+});

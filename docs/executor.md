@@ -262,7 +262,7 @@ Give the Codex bot a fixed workspace such as `/srv/projects/demo-codex` and the 
 
 On the build host, configure **one executor instance**, with both room IDs in `rooms` and both bot IDs in `senders`. One executor journal serializes jobs across both rooms. Once provisioning is complete, remove any temporary inviter grant and restart the executor before submitting work.
 
-On the agent host, point `EXECUTOR_CLIENTS_FILE` at an owner-managed JSON file outside every agent workspace. For example, with `MATRIX_OWNER_ID=@alice:example.com`, the following grants Alice access through both bots and grants Bob access through Claude if he also has ordinary access to that bot.
+On the agent host, point `EXECUTOR_CLIENTS_FILE` at an owner-managed, single-link regular JSON file outside every agent workspace. For example, with `MATRIX_OWNER_ID=@alice:example.com`, the following grants Alice access through both bots and grants Bob access through Claude if he also has ordinary access to that bot.
 
 ```json
 {
@@ -336,7 +336,18 @@ The Git server must allow fetching the supplied pushed commit. Full logs and art
 
 A bot can run an ordered, bounded sequence of supervised executor commands.
 Set `TASK_CONTINUATION_FILE` to an operator-owned JSON file outside every agent
-workspace and restart the connector. Use one profile per approved sequence.
+workspace. For an existing instance, follow the [first-start procedure](operations.md#enabling-task-continuation-on-an-existing-instance) before restarting. Both this file and `EXECUTOR_CLIENTS_FILE`
+must be regular files with exactly one hard link and must resolve without
+passing through an agent workspace. Use one profile per approved sequence.
+
+Keep connector state in an operator-controlled directory outside the agent
+workspaces. Restrict write access to the entire state directory, including each bot’s
+Matrix crypto store, to the connector account. For example, an instance can use sibling `data/` and `projects/`
+directories for its state and workspace. Task-enabled connectors check session,
+access and account records, Matrix sync and decryption checkpoints, the per-device crypto store, and executor, task and notification journals when
+loading configuration or selecting a workspace. Existing journal files must be
+regular files with one hard link. A journal symlink with a missing target fails the check. Run `npm run check:config` with the instance
+configuration before restarting.
 This example uses one coding bot with an existing encrypted executor route
 named `build`. The two executable paths refer to programs on that executor.
 
@@ -352,21 +363,133 @@ named `build`. The two executable paths refer to programs on that executor.
 ```
 
 In the bot's encrypted private conversation, establish a native session and
-use `!task profiles` to inspect the available commands. For example, send
+use `!task profiles` to inspect the available commands. For long listings, follow
+the `!task profiles PAGE` command at the end of each page. To start the example, send
 `!task start feature-check feature/parser 0123456789abcdef0123456789abcdef01234567`.
 The start authorizes these two commands for this branch and revision. Arguments
 are separate strings. Programs must check out and validate the supplied exact
 revision. Keep the executable, disclosure destination and review options fixed
 in the operator policy. Each listed stage runs at most once. Configure a
 separate stage for each authorized review attempt, up to 16 total stages.
+Startup checks the executor request limit using a 200-character branch name and
+a 64-character revision. Profiles with a missing executor route are unavailable.
 
 A matching terminal observation in the executor journal admits the next
-command. The connector checks the original bot, owner, room, thread, native
+command. Before sending a stage, the connector checks that the workflow has
+saved that exact job and stage ID. If startup finds the job alone, the
+workflow recovers it by its original request ID before dispatch can resume.
+Cancelling a task job stops further run attempts and prevents its result
+from advancing the workflow. You can still inspect the job.
+
+Supervised results go to the owner's original private conversation and
+thread as status messages. They include the job ID and omit command output.
+These messages never start a model turn, even when a result arrives after
+the task closes. Use the job ID to request logs. Ordinary executor jobs
+continue to resume the originating session.
+
+The connector checks the original bot, owner, room, thread, native
 session, task, executor route and revision. The executor retains its normal
 host policy. Process output and Matrix message text are never interpreted as
 authorization. A command in flight can finish after cancellation. Use
-`!task pause`, `!task close`, `!cancel` or a session reset to revoke further
-dispatch. Starting a new workflow requires a fresh owner command.
+`!task pause`, `!task close`, `!cancel` or `!reset` to revoke further
+dispatch. A verified owner reset revokes dispatch even when the bot is busy.
+In that case, send a new `!reset` once the bot is idle to reset the session.
+Linking the bot to a shared conversation suspends dispatch and new task
+starts. The same four commands still revoke existing grants in the original
+owner DM and thread. A linked session stays pinned even after `!reset`.
+Unlinking can resume eligible work unless you revoked its grant.
+The connector waits for the current room access check and local
+journal updates before acknowledging an owner control to Matrix sync. Each new
+sync response pauses workflow stages for that bot until it processes the batch
+and saves its checkpoint. The pause includes queued submissions and retries.
+Ordinary executor jobs can continue while a room-state read holds the batch.
+When the homeserver denies access to a room or reports it missing, the bot treats
+that room as inaccessible and can continue processing its other rooms. It keeps
+owner-control receipts until its Matrix checkpoint reaches disk. When Matrix reports
+that the bot has left a room, the connector revokes every workflow grant for that
+bot and room before saving the sync checkpoint. This includes all threads, native
+sessions and queued final stages, even when the departure timeline is empty.
+At a start, the connector checks the bot's membership event at the encrypted owner
+command against its current membership in the room. It checks the saved event ID
+again before admitting a stage and on each submission attempt. After the bot
+rejoins, send a fresh `!task start` even if Matrix omitted the departure from sync.
+Updating the bot's room profile can also replace its membership event and require
+a fresh start.
+After restart, workflow dispatch waits for the first committed sync batch.
+A local journal failure can restart the connector. A verified, current owner control can revoke dispatch in its
+original conversation if that room has since lost privacy. It performs only the
+local revocation and sends no reply to the room. Removing the bot’s profiles
+disables task commands on restart while previously queued task work stays revoked.
+The connector records these revocations in isolated task journals before contacting
+Matrix, including for offline bots and when unrelated Matrix storage fails validation.
+The connector records changes to the enabled profiles separately from the bot journals
+so a temporarily unavailable journal cannot restore a withdrawn grant.
+For the first upgrade from the v1 task writer, stop its supervisor and connector,
+mount all previously used bot stores and complete the [offline migration](operations.md#first-upgrade-from-the-v1-task-writer).
+A matching older grant can resume after the connector finds the original owner
+event in its journal or retained Matrix receipts and verifies the encrypted
+command, its room membership at the time, and the current membership. If the
+original event is unavailable or the membership has changed, issue a fresh start. A first upgrade with task support disabled withdraws outstanding grants.
+Keep rollback offline until the migration has sealed every affected queue.
+If a configured task or executor policy cannot be loaded on a normal start,
+the connector withdraws outstanding grants before reporting the configuration error.
+While the running connector owns the lock, a replacement can load its policy
+and then fail a later check, including the supervisor module import. On rejection,
+preflight compares the proposed grants with the last saved policy. An
+unavailable workspace alone does not remove a grant during that comparison.
+When the replacement takes the instance lock, it retires the grants of bots
+whose workspaces are still unavailable. Those bots need fresh starts.
+A removed or changed grant, or an unverifiable record, withdraws
+all outstanding workflow grants. An unrelated validation failure preserves
+grants when the proposed policy retains all of them. Repair the configuration
+and restart before issuing fresh owner starts after a withdrawal.
+If it cannot safely update an isolated task journal, the connector records a
+pending revocation in its data directory and holds the affected bot offline.
+Repair the journal and restart. Recovery revokes its outstanding grants before
+enabling fresh owner starts, even if the original profiles have been restored.
+Once an instance has enabled task workflows, keep its data directory separate
+from every agent workspace, even after disabling workflows. This requirement
+also applies to relocated bot storage and journal backing files. On startup,
+including replacement preflight after the offline handoff, an overlap records withdrawal
+of outstanding task grants and rejects the candidate configuration before
+contacting Matrix. A connector already running on that data directory checks the
+withdrawal before admitting or submitting another workflow stage. Restore isolation and restart.
+Previously authorized work requires a fresh owner command. Configuration checks
+report the overlap without changing grants. A fresh executor-only installation
+with workspace-writable data skips residual workflow journals.
+Failure to deliver the chat reply leaves the completed local action intact.
+If the bot lacks a room key, work can continue until it can read and verify
+the command. When the key arrives, a verified pause, close, cancel or reset
+revokes further dispatch for matching tasks that existed when decryption
+first failed. This includes queued final stages. The bot uses the recorded
+task order so a delayed stop cannot revoke a later start. The owner, room,
+thread and native session must still match.
+
+Send a fresh command to start a task, cancel active work or reset the session.
+This also applies if task profiles were disabled while the key was missing.
+If the earlier record has no task history, the bot asks you to send the
+command again. Delayed executor receipts still use their original job and
+session identifiers.
+Pause and close both permanently revoke the current authorization. Starting
+the bot in read-only mode also revokes outstanding dispatch permissions,
+including a final stage already admitted to the executor journal.
+A nonmatching terminal result leaves the task waiting for the owner to close it.
+The task journal holds up to 1,000 task starts per bot, and every admitted
+executor stage consumes a slot in the executor journal. An executor journal that has accepted a task job uses a newer format. Older
+connectors refuse to open it on rollback. Use a task-aware connector to resume
+the saved jobs. Existing ordinary-only executor journals keep their original format.
+The 1,000-start limit applies over the lifetime of that bot's task journal. At
+capacity, retain its history so replayed commands remain recognizable. To
+start further workflows, provision a new bot account with its own journals,
+grant its executor route and task profile, and establish a new owner conversation.
+
+A full executor journal refuses new workflows. If another job takes the last slot after a
+workflow starts, the connector records the failure and the pending notice
+together, and stops the workflow. The notice waits for space in the bot’s
+notification queue and goes directly to the owner's original conversation while
+the session is current. Closing the task preserves the notice. Expiring
+the session discards it. Starting a new workflow requires a fresh owner
+command.
 
 For a model-free example with an existing executor checkout in `projects/demo`,
 use `["/usr/bin/git","-C","projects/demo","diff-tree","--check","{revision}"]`

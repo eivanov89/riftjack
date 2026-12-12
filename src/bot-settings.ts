@@ -51,7 +51,8 @@ export async function showBotOptions(target: string, options: {
 }, readers = {codex: codexModelOptions, claude: claudeModelOptions, pi: piModelOptions}): Promise<string> {
   const bot = resolveProfileTarget(options.accounts, target, options.sender, options.owner);
   validateEngineSettings(bot.engineSettings ?? {}, bot.kind);
-  const config = withEngineSettings(configForWorkspace(options.config, bot.workspace), bot);
+  // Catalog discovery uses the workspace without opening any bot stores.
+  const config = withEngineSettings(configForWorkspace(options.config, bot.workspace, []), bot);
   const select = `Use ${inlineCode('set model bot ' + bot.userId + ' to MODEL')} to select a model; `
     + `use ${inlineCode('set reasoning bot ' + bot.userId + ' to EFFORT')} for effort. `
     + (bot.kind === 'pi' ? '' : `Use ${inlineCode('set tier bot ' + bot.userId + ' to TIER')} for service tier. `);

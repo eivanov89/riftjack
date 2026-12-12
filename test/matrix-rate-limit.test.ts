@@ -276,3 +276,23 @@ test('manual approval remains actionable while a seed is rate limited', async ()
   await delivered;
   assert.equal(seedAttempts, 2, 'second seed is skipped once answered');
 });
+
+test('a saved executor PUT checks its grant after waiting in the account send queue', async () => {
+  const client = new Client(), entered = gate(), release = gate();
+  client.respond = async () => { entered.resolve(); await release.promise; return {event_id:'$ok'}; };
+  const occupied = client.sendRawEvent('!room:example.org', 'm.reaction', {});
+  await entered.promise;
+  let authorized = true;
+  const guard = {stillPending:() => true, authorize:async () => authorized};
+  const ciphertext = {ciphertext:'sealed'};
+  const pending = client.sendEncryptedTransaction('!room:example.org', 'saved-txn', ciphertext, guard);
+  authorized = false;
+  release.resolve();
+  await occupied;
+  assert.equal(await pending, false);
+  assert.equal(client.calls.length, 1);
+  authorized = true;
+  assert.equal(await client.sendEncryptedTransaction('!room:example.org', 'saved-txn', ciphertext, guard), '$ok');
+  assert.match(client.calls[1][1], /m\.room\.encrypted\/saved-txn$/);
+  assert.equal(client.calls[1][3], ciphertext);
+});

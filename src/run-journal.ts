@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -14,9 +15,12 @@ const timestamp = (value: unknown): value is number => typeof value === 'number'
 // Nothing in this store is used to resume or replay a run.
 export class RunJournal {
   private entries: Entry[];
-  constructor(private file: string) {
+  private readonly file: string;
+  constructor(source: BotStoreFile) {
+    const {path:file, exists} = botStoreFile(source);
+    this.file = file;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    const data = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, entries: [] };
+    const data = exists ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, entries: [] };
     if (data?.version !== 1 || !Array.isArray(data.entries) || data.entries.length > 100 || data.entries.some((e: any) =>
       !e || !short(e.id, 160) || !short(e.key, 4096) || !short(e.event, 1024) ||
       !timestamp(e.started) || !timestamp(e.updated) || e.updated < e.started ||

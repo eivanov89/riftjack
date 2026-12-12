@@ -1,3 +1,4 @@
+import type { BotStoreFile } from './bot-store-file.js';
 import { ApprovalJobs, type ApprovalJobOptions } from './approval-jobs.js';
 import { publishInput, type PublicationInput } from './publish.js';
 
@@ -5,7 +6,7 @@ type Options = Pick<ApprovalJobOptions, 'timeoutMs' | 'valid' | 'authorize' | 's
   execute: (input: PublicationInput, ...args: Parameters<ApprovalJobOptions['execute']> extends [unknown, ...infer Rest] ? Rest : never) => Promise<string>;
 };
 export class PublicationJobs extends ApprovalJobs {
-  constructor(path: string, options: Options) {
+  constructor(path: BotStoreFile, options: Options) {
     super(path, { ...options, kind: 'publication', label: 'Publication', idField: 'publication_id', validate: publishInput,
       authorize: target => options.authorize(target), notify: (...args) => options.notify(...args),
       execute: (input, ...args) => options.execute(publishInput(input), ...args),

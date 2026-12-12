@@ -1,6 +1,8 @@
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
+import { saveJson } from '../scripts/executor-storage.mjs';
 import type { ExecutorRoute } from './executor-clients.js';
 import { describeConditions, prepareConditions, validWatchConditions, observeConditions, watchInterval, conditionKey, probeProcess, type WatchConditions, type ProcessProbe, type Observation } from './watch-conditions.js';
-import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, existsSync } from 'node:fs';
+import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { PublicError, errorMessage } from './errors.js';
@@ -9,7 +11,7 @@ import { NOTICE, type MatrixEvent, type BackgroundCompletion } from './bridge.js
 import { nextReminder, validSchedule, validStart, intervalMilliseconds, occurrenceInWindow, remainingOccurrences, scheduleDescription, type ReminderSchedule } from './reminder-schedule.js';
 
 export type BackgroundAction = (input: unknown, signal: AbortSignal) => Promise<string>;
-export type BackgroundTarget = { executorRoute?: ExecutorRoute; room: string; sender: string; thread?: string; key: string; session: string };
+export type BackgroundTarget = { executorRoute?: ExecutorRoute; taskNotice?: true; room: string; sender: string; thread?: string; key: string; session: string };
 // A file watch waits for a terminal status; a timer is due at `expires` and
 // either resumes the agent with its message or posts the message to the room.
 type Watch = BackgroundTarget & { id: string; label: string; file: string; field: string; terminal: string[];
@@ -66,10 +68,13 @@ export class BackgroundTasks {
   private inFlight = new Set<string>();
   private notified: string[];
   private nextCheck = new Map<string, number>();
-  constructor(private path: string, private workspace: string, private processProbe: ProcessProbe = probeProcess) {
+  private path: string;
+  constructor(file: BotStoreFile, private workspace: string, private processProbe: ProcessProbe = probeProcess) {
     this.workspace = realpathSync(workspace);
+    const {path, exists} = botStoreFile(file);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { version: 1, watches: [] };
+    this.path = exists ? realpathSync(path) : path;
+    const data = exists ? JSON.parse(readFileSync(this.path, 'utf8')) : { version: 1, watches: [] };
     if (data.version !== 1 || !Array.isArray(data.watches) || data.watches.length > 200 || data.watches.some((w: any) =>
       !record(w) || !short(w.id) || !short(w.key, 4096) || !short(w.room, 1024) || !short(w.sender, 1024) ||
       !short(w.session, 1024) || !short(w.label) || !short(w.workspace, 4096) || !Number.isFinite(w.expires) ||
@@ -83,7 +88,8 @@ export class BackgroundTasks {
           (w.timer.exhausted !== undefined && (typeof w.timer.exhausted !== 'boolean' || !record(w.timer.schedule) ||
             w.timer.schedule.frequency !== 'interval' || (w.timer.schedule.count === undefined && !w.timer.review))) ||
           (w.timer.lastRun !== undefined && (!record(w.timer.lastRun) || !Number.isFinite(w.timer.lastRun.due) || !['waiting', 'dispatching', 'delivered', 'interrupted', 'cancelled', ...(w.timer.review ? ['skipped'] : [])].includes(w.timer.lastRun.state as string)))) ||
-      (w.notification !== undefined && (!record(w.notification) || !short(w.notification.group, 4096) || typeof w.notification.progress !== 'boolean' || !record(w.timer) || w.timer.deliver !== 'agent')) ||
+      (w.notification !== undefined && (!record(w.notification) || !short(w.notification.group, 4096) || typeof w.notification.progress !== 'boolean' ||
+        !record(w.timer) || w.timer.deliver !== (w.taskNotice ? 'room' : 'agent'))) ||
       (w.delivery !== undefined && (!record(w.delivery) || !short(w.delivery.id, 1024) ||
         typeof w.delivery.body !== 'string' || w.delivery.body.length > 16_384 || !['timer', 'background'].includes(w.delivery.notice as string) ||
         !Number.isFinite(w.delivery.time) || !Number.isSafeInteger(w.delivery.attempts) || (w.delivery.attempts as number) < 0 ||
@@ -100,6 +106,23 @@ export class BackgroundTasks {
     // Only persisted agent notifications can be recovered safely with their
     // original occurrence and result. Direct room posts retain uncertain status.
     for (const watch of this.watches) {
+      // Older executor notices copied the task ID into origin.event. Ordinary
+      // jobs carry a Matrix event ID. Never replay a task's quoted output as
+      // model input, even if a quota retry already has a saved delivery.
+      if (watch.notification && watch.timer?.deliver === 'agent') {
+        const supervised = watch.executorRoute && 'event' in watch && typeof watch.event === 'string' &&
+          /^[a-f0-9]{64}$/.test(watch.event);
+        if (supervised || watch.id.startsWith('task-capacity:')) {
+          watch.taskNotice = true;
+          watch.timer.deliver = 'room';
+          if (supervised) {
+            const job = /^executor-job-([a-zA-Z0-9_-]+)-[0-9]+$/.exec(watch.id)?.[1];
+            watch.timer.message = 'Supervised executor job' + (job ? ' ' + job : '') + ' reported an update.';
+          }
+          if (watch.delivery?.quotaExhausted && watch.state === 'interrupted') watch.state = 'waiting';
+          delete watch.delivery;
+        }
+      }
       if (watch.delivery && (watch.state === 'dispatching' || watch.state === 'interrupted')) {
         // An admitted review unit with an unknown outcome might already have
         // been stopped by policy before its completion checkpoint reached disk.
@@ -113,8 +136,7 @@ export class BackgroundTasks {
     this.save();
   }
   private save(watches = this.watches, notified = this.notified) {
-    writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, watches, notified }), { mode: 0o600 });
-    renameSync(this.path + '.tmp', this.path);
+    saveJson(this.path, { version: 1, watches, notified });
   }
   // Admission callbacks run before execution or sending. If their durable write
   // fails, restore the same object held by readiness/cancellation callbacks so
@@ -174,7 +196,7 @@ export class BackgroundTasks {
     const active = (w: Watch) => w.state === 'waiting' || w.state === 'dispatching' || !!w.delivery;
     const watches: Watch[] = candidates.filter(active).concat(candidates.filter(w => !active(w)).slice(-99));
     watches.push({ ...target, id, workspace: this.workspace, label, file: '', field: '', terminal: [],
-      expires: Date.now(), state: 'waiting', timer: { message, deliver: 'agent' }, notification });
+      expires: Date.now(), state: 'waiting', timer: { message, deliver: target.taskNotice ? 'room' : 'agent' }, notification });
     const notified = [...this.notified, id].slice(-10000);
     this.save(watches, notified);
     for (const w of pending) w.state = 'cancelled';

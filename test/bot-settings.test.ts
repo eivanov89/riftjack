@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Accounts } from '../src/accounts.js';
@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.js';
 import { manageBotSettings, parseBotSettingsRequest, showBotOptions } from '../src/bot-settings.js';
 import { withEngineSettings } from '../src/engine-settings.js';
 import { botStatus } from '../src/bot-status.js';
+import { botTaskDirectory } from '../src/task-recovery.js';
 
 function setup(t: { after(fn: () => void): void }) {
   const dir = mkdtempSync(join(tmpdir(), 'bot-settings-'));
@@ -193,6 +194,27 @@ test('option discovery resolves and authorizes the bot before reading its catalo
   assert.match(await showBotOptions('pi', options, readers), /pi-catalog/);
   assert.equal(reads, 1);
   assert.equal(readFileSync(f.file, 'utf8'), before);
+});
+
+test('option discovery ignores a blocked sibling store but rejects a workspace overlapping shared task data', async t => {
+  const { accounts, config } = setup(t);
+  const root = config.workspace;
+  const workspace = join(root, 'project'), dataDir = join(root, 'data'), taskContinuationFile = join(root, 'tasks.json');
+  mkdirSync(workspace);
+  writeFileSync(taskContinuationFile, '{}');
+  const sibling = botTaskDirectory(dataDir, '@claude:test');
+  mkdirSync(sibling, { recursive: true });
+  const journal = join(sibling, 'continuation-tasks.json');
+  writeFileSync(journal, '{}');
+  linkSync(journal, journal + '.backup');
+
+  const options = { accounts, owner: config.owner, sender: config.owner, signal: new AbortController().signal,
+    config: { ...config, workspace, dataDir, taskContinuationFile } };
+  const read = async () => 'model catalog';
+  const readers = { codex: read, claude: read, pi: read };
+  assert.match(await showBotOptions('codex', options, readers), /model catalog/);
+  options.config.workspace = dataDir;
+  await assert.rejects(showBotOptions('codex', options, readers), /Task journals.*outside/);
 });
 
 test('options command accepts names and IDs and settings point to discovery', t => {

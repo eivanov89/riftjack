@@ -8,6 +8,12 @@ to the public project's notes and explain how to read the installed copy.
 
 Operators can configure bounded supervised tasks that advance on authenticated executor results. In an established owner conversation use `!task profiles` to see the configured commands. See [executor setup](executor.md#owner-started-task-continuation).
 
+Executor grants and task policy files must be single-link regular files outside every agent workspace. This also applies to existing executor grants. When enabling task continuation, keep connector state, including each bot’s Matrix sync and decryption checkpoint, outside agent workspaces. Run `npm run check:config` with the service environment before restarting. Existing installations should follow the [first-start and v1 upgrade procedure](operations.md#enabling-task-continuation-on-an-existing-instance).
+
+A bot stays offline if its existing `matrix.json` checkpoint is empty or corrupt. Restore the checkpoint for that bot from a valid backup before retrying startup.
+
+In Bot Manager, sending another command, including `!pending`, cancels a pending avatar upload. Request the avatar change again before sending its image.
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The

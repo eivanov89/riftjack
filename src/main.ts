@@ -1,8 +1,13 @@
+import { botStoreFile } from './bot-store-file.js';
+import { beginTaskQueueMigration, coldMigrationInstructions, finishTaskQueueMigration, hasPriorConnectorStart, requireOfflineMigrationLock, taskQueueStartupError } from './task-queue-migration.js';
+import { readOperatorFile } from './operator-file.js';
 import { loadTaskPolicies } from './task-policy.js';
+import { TaskStoreHolds, botTaskDirectory, checkTaskJournal, disabledObservation, hasEnrollmentRecord, hasTaskHistory, inspectBotTaskHistory, inspectTaskHistory, observeTasksDisabled, readTaskPolicyGrants, reconcileTaskJournal, recordTaskPolicyGrants, requireIsolatedTaskWorkspace, taskGrantEnrollment, taskGrantIsCurrent, withdrawRejectedTaskPolicy, withdrawTaskGrants } from './task-recovery.js';
 import { TaskWorkflows } from './task-workflows.js';
-import { operatorFileOutsideWorkspace } from './operator-file.js';
-import { ExecutorJobs } from './executor-jobs.js';
-import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
+import { taskRoomMembership } from './task-membership.js';
+import type { MembershipRecovery } from './task-continuation.js';
+import { ExecutorJobs, openExecutorJournal, readExecutorJournal } from './executor-jobs.js';
+import { loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, transportConfiguration } from './diagnostics.js';
 import { linkedToolConversation } from './tool-conversation.js';
@@ -26,15 +31,15 @@ import { withEngineSettings } from './engine-settings.js';
 import { parseBotSettingsRequest, manageBotSettings, showBotOptions } from './bot-settings.js';
 import { BackgroundTasks } from './background-tasks.js';
 import { RunJournal } from './run-journal.js';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, lstatSync, readdirSync } from 'node:fs';
 import { InstanceBusyError, lockInstance } from './instance-lock.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { botStatus } from './bot-status.js';
 import { requestPublish } from './publish.js';
-import { MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
-import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
-import { loadConfig, type Config } from './config.js';
+import { MatrixClient, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
+import { instanceDataDirectory, loadConfig, loadTaskConfig, type Config } from './config.js';
+import { MatrixStorage, openMatrixCryptoStorage } from './matrix-storage.js';
 import { State } from './state.js';
 import { TurnReaction } from './turn-reaction.js';
 import { prepareWorkerReply } from './worker-replies.js';
@@ -70,7 +75,7 @@ import { formatClaudeUsage } from './claude-usage.js';
 import { codexUsage } from './codex-usage.js';
 import { SshTunnel } from './ssh-tunnel.js';
 import { ensureDeviceIdentity } from './device-identity.js';
-import { configForWorkspace, creationWorkspace, resolveWorkspace } from './workspace.js';
+import { botStateFiles, classifyTaskJournal, configForWorkspace, creationWorkspace, resolveWorkspace, storeIoError, taskStateFiles, validateBotTaskStorage, validateTaskStorage, validatePolicyFiles, type StoreUnavailable } from './workspace.js';
 import { MANAGER_HELP } from './manager-help.js';
 import { resolveProfileTarget, parseProfileRequest, updateBotProfile } from './bot-profile.js';
 import type { SupervisorMessage } from './supervisor.js';
@@ -87,63 +92,311 @@ function diagnostics(error: unknown, operation = 'connector', bot?: string) {
   reportDiagnostic(error, { operation, bot });
 }
 
+function readAccountWorkspaces(local: ReturnType<typeof loadTaskConfig>, accountFile: ReturnType<typeof botStoreFile>,
+  recoverTasks: boolean, migrating = false, storeUnavailable?: StoreUnavailable) {
+  const workspaces = new Set([local.workspace]), unavailable = new Set<string>();
+  let registry: Accounts | undefined;
+  requireIsolatedTaskWorkspace(local.dataDir, local.workspace, recoverTasks, storeUnavailable);
+  if (accountFile.exists) {
+    const snapshot = recoverTasks ? readOperatorFile(accountFile.path, local.workspace, 'Account registry') : undefined;
+    registry = new Accounts(accountFile, snapshot);
+    for (const account of registry.list()) {
+      if (!account.workspace) continue;
+      let workspace: string;
+      try { workspace = resolveWorkspace(account.workspace, local.workspace); }
+      catch (error) {
+        if (migrating || !(error instanceof PublicError)) throw error;
+        unavailable.add(account.userId);
+        continue;
+      }
+      requireIsolatedTaskWorkspace(local.dataDir, workspace, recoverTasks, storeUnavailable);
+      workspaces.add(workspace);
+    }
+  }
+  return {registry, workspaces, unavailable};
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length > 1 || args.some(arg => !['--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
+  if (args.length > 1 || args.some(arg => !['--prepare-start', '--migrate-task-queues', '--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
     console.error('Use no arguments to start, or one of: --check-config, --check-claude, --bootstrap-codex, --bootstrap-claude, --bootstrap-grok, --bootstrap-pi.');
     process.exitCode = CONFIG_EXIT_CODE;
     return;
   }
+  const preflight = args[0] === '--prepare-start';
+  const checkConfig = args[0] === '--check-config';
+  const migrating = args[0] === '--migrate-task-queues';
+  const launchRequested = preflight || migrating || !args.length;
+  const validateStartup = launchRequested || checkConfig;
+  let ownsInstance = false;
   let config: Config;
   let taskPolicies: ReturnType<typeof loadTaskPolicies>;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
+  let workspaces: Set<string>;
+  const residualDirectories = new Set<string>();
+  const blockedAccounts = new Set<string>();
+  let registry: Accounts | undefined;
+  let accountFile: ReturnType<typeof botStoreFile>;
+  let ordinaryStartup = false;
+  let storeHolds: TaskStoreHolds | undefined;
+  let quarantinedTaskStores = new Set<string>();
+  let taskGeneration: string | undefined;
+  let dataDir: string;
+  // Keep the first directory listing through the live reads. An observed
+  // shared record must never be treated as an empty store on a later miss.
+  const sharedNames = new Set<string>();
+  function observeSharedFiles() {
+    if (lstatSync(dataDir, {throwIfNoEntry:false})) for (const name of readdirSync(dataDir)) sharedNames.add(name);
+  }
+  const sharedFile = (name: string) => botStoreFile(join(dataDir, name), sharedNames.has(name));
+  let taskHistory = false;
+  let enrolled = false;
+  let proposal: {owner:string; policies:typeof taskPolicies} | undefined;
+  function holdStore(directory: string) {
+    storeHolds?.hold(directory);
+    quarantinedTaskStores.add(directory);
+  }
+  function blockAccountStore(id: string, error: unknown) {
+    blockedAccounts.add(id);
+    const directory = botTaskDirectory(dataDir, id);
+    // Journal reconciliation wraps the first failure if recording pending
+    // revocation also fails. Readable malformed data has its own repair path.
+    const cause = error instanceof AggregateError ? error.errors[0] : error instanceof Error ? error.cause : undefined;
+    if (storeHolds?.stores.has(directory) || storeIoError(error) || storeIoError(cause)) holdStore(directory);
+  }
+  function withdrawOnRejection() {
+    if (!launchRequested || !taskHistory) return;
+    if (proposal) {
+      // The lock owner reconciles this proposal durably, including withdrawal
+      // on failure. A contending preflight compares it to the incumbent grants.
+      if (!ownsInstance) withdrawRejectedTaskPolicy(dataDir, proposal.owner, proposal.policies, enrolled);
+    } else {
+      withdrawTaskGrants(dataDir, enrolled);
+      if (migrating) console.error('This refusal withdraws outstanding task grants. After migration, check executor status before issuing a fresh !task start.');
+    }
+  }
+  function rejectConfig(error: unknown) {
+    const message = (error as Error).message;
+    console.error(migrating ? 'Task queue migration incomplete. ' + message + ' Keep rollback offline.' : message);
+    try { withdrawOnRejection(); }
+    catch (cause) { console.error('Could not persist task withdrawal.', (cause as Error).message); }
+    process.exitCode = CONFIG_EXIT_CODE;
+  }
   try {
-    config = loadConfig();
-    const accountFile = join(config.dataDir, 'accounts.json');
-    if ((config.executorClientsFile || config.taskContinuationFile) && existsSync(accountFile)) {
-      for (const account of new Accounts(accountFile).list()) {
-        if (!account.workspace) continue;
-        let workspace: string;
-        try { workspace = resolveWorkspace(account.workspace, config.workspace); }
-        catch (error) {
-          if (!(error instanceof PublicError)) throw error;
-          continue; // An unavailable workspace is reported when this account starts.
-        }
-        if (config.taskContinuationFile) {
-          operatorFileOutsideWorkspace(config.taskContinuationFile, workspace, 'TASK_CONTINUATION_FILE');
-          operatorFileOutsideWorkspace(join(config.dataDir, 'bots'), workspace, 'Task journals');
-        }
-        if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+    dataDir = instanceDataDirectory();
+    let local: ReturnType<typeof loadTaskConfig> | undefined;
+    let configError: unknown;
+    try { local = loadTaskConfig(process.env, dataDir); }
+    catch (error) {
+      // An invalid fresh start creates no authority records. An explicit cold
+      // migration inspects v1 history after acquiring both host locks.
+      if (!launchRequested || (!migrating && !hasTaskHistory(dataDir))) throw error;
+      configError = error;
+    }
+    // Take the hint before this process can create the lock database itself.
+    let priorStart = hasPriorConnectorStart(dataDir);
+    if (launchRequested) {
+      try { lockInstance(dataDir); ownsInstance = true; }
+      catch (error) {
+        if (!preflight || !(error instanceof InstanceBusyError)) throw error;
+        // A concurrent first start may have created the file after our observation.
+        priorStart ||= hasPriorConnectorStart(dataDir);
+      }
+      if (ownsInstance) configureHostDiagnostics(join(dataDir, 'diagnostics'));
+    }
+    if (migrating) requireOfflineMigrationLock(dataDir);
+    // Before the cold-upgrade gate, only independently verified enrollment
+    // permits withdrawal, even if the subsequent inventory scan fails.
+    enrolled = hasEnrollmentRecord(dataDir);
+    taskHistory = enrolled;
+    // The host and instance locks are held. Inventory the original backing
+    // before any preliminary history scan can recognize a v1 signature.
+    const inventory = migrating ? beginTaskQueueMigration(dataDir, () => { taskHistory = true; }) : undefined;
+    // A replacement may see a journal that disappears before its child takes
+    // the lock. Preflight can append holds. Only the lock owner clears them.
+    observeSharedFiles();
+    if (validateStartup) storeHolds = new TaskStoreHolds(dataDir, launchRequested);
+    const state = inspectTaskHistory(dataDir, enrolled, storeHolds, inventory?.wasPending);
+    const configured = !!process.env.TASK_CONTINUATION_FILE?.trim();
+    let policyReconciled: boolean | undefined;
+    // A generation can predate the first durable policy snapshot.
+    const canIsolateStore = () => state.enrolled && (!configured || (policyReconciled ??= !!readTaskPolicyGrants(dataDir)));
+    if (!migrating && validateStartup) {
+      const observedDisabled = !!lstatSync(join(dataDir, disabledObservation), {throwIfNoEntry:false})?.isDirectory();
+      const partial = configured && !state.legacy && !state.inventoryIncomplete && !!state.unavailableStores.size && canIsolateStore();
+      const error = taskQueueStartupError({...state, priorStart, observedDisabled}, configured, partial);
+      if (error) throw new Error(error);
+    }
+    taskHistory = state.history;
+    if (migrating && (state.inventoryIncomplete || state.unavailableStores.size)) {
+      throw new Error('Restore access to every bot store and its journals before completing migration.');
+    }
+    const recoverTasks = migrating || taskHistory || !!local?.taskContinuationFile;
+    if (!local) throw configError;
+    if (recoverTasks && validateStartup) quarantinedTaskStores = new Set(state.unavailableStores);
+    accountFile = sharedFile('accounts.json');
+    const snapshot = readAccountWorkspaces(local, accountFile, recoverTasks, migrating, validateStartup ? (directory, error) => {
+      holdStore(directory);
+      if (!migrating && !canIsolateStore()) throw error;
+    } : undefined);
+    workspaces = snapshot.workspaces;
+    registry = snapshot.registry;
+    if (inventory && quarantinedTaskStores.size) throw new Error('Restore access to every bot store before completing migration.');
+    let policyError: unknown;
+    try {
+      for (const workspace of workspaces) validatePolicyFiles(local, workspace, recoverTasks);
+      executorPolicies = loadExecutorClients(local.executorClientsFile, local.workspace);
+      taskPolicies = loadTaskPolicies(local.taskContinuationFile, local.workspace, executorPolicies);
+      // Only a new lock owner retires grants for unavailable workspaces.
+      // A rejected replacement compares the loaded policy with the incumbent's.
+      if (ownsInstance) for (const bot of snapshot.unavailable) taskPolicies.delete(bot);
+    } catch (error) {
+      if (!ownsInstance) throw error;
+      // An unreadable policy cannot affirm any outstanding grant.
+      policyError = error;
+      taskPolicies = new Map();
+      executorPolicies = new Map();
+    }
+    if (!recoverTasks) {
+      ordinaryStartup = true;
+      if (ownsInstance) observeTasksDisabled(local.dataDir);
+    }
+    if (validateStartup && state.unavailableStores.size)
+      console.warn('Unreadable bot stores will remain offline until restored:', [...state.unavailableStores].join(', '));
+    const enrollment = recoverTasks
+      ? taskGrantEnrollment(local.dataDir, ownsInstance ? migrating || taskHistory || !policyError : undefined)
+      : {generation:undefined, adoptLegacy:false};
+    taskGeneration = enrollment.generation;
+    if (!ownsInstance && taskGeneration && (preflight || checkConfig)) {
+      try { readTaskPolicyGrants(dataDir); }
+      catch (cause) { throw new Error('Could not read the task policy grant record. Repair storage and restart.', {cause}); }
+    }
+    proposal = {owner:local.owner, policies:local.sandbox === 'read-only' ? new Map() : taskPolicies};
+    if (ownsInstance && recoverTasks) {
+      try { recordTaskPolicyGrants(local.dataDir, proposal.owner, proposal.policies, enrollment); }
+      catch (error) {
+        policyError ??= error;
+        taskPolicies = new Map();
       }
     }
-    taskPolicies = loadTaskPolicies(config.taskContinuationFile, config.workspace);
-    executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
+    if (recoverTasks && validateStartup) {
+      for (const account of registry?.list() ?? []) {
+        const profiles = local.sandbox === 'read-only' ? undefined : taskPolicies.get(account.userId);
+        const directory = botTaskDirectory(local.dataDir, account.userId);
+        if (quarantinedTaskStores.has(directory)) {
+          blockedAccounts.add(account.userId);
+          continue;
+        }
+        try {
+          const status = ownsInstance
+            ? reconcileTaskJournal(local.dataDir, account.userId, local.owner, profiles, workspaces, taskGeneration, enrollment.adoptLegacy,
+                inventory?.pendingRevocations)
+            : checkTaskJournal(local.dataDir, account.userId, workspaces);
+          if (status === 'isolated' && !local.taskContinuationFile) residualDirectories.add(directory);
+        } catch (error) {
+          diagnostics(error, 'task.journal.reconcile', account.userId);
+          blockAccountStore(account.userId, error);
+          if (quarantinedTaskStores.has(directory)) continue;
+        }
+        // A pre-upgrade executor journal may outlive its continuation journal.
+        // Seal its queued task jobs before a rollback can open them as ordinary jobs.
+        if (account.kind !== 'codex' && account.kind !== 'claude') continue;
+        try {
+          if (classifyTaskJournal(directory, workspaces, taskStateFiles.executor) === 'isolated') {
+            const readOrOpen = ownsInstance ? openExecutorJournal : readExecutorJournal;
+            readOrOpen({path:join(directory, taskStateFiles.executor), exists:true}, account.userId, account.kind);
+          }
+        } catch (error) {
+          diagnostics(error, 'executor.journal.reconcile', account.userId);
+          blockAccountStore(account.userId, error);
+        }
+      }
+    }
+    if (policyError) throw policyError;
+    if (inventory) {
+      if (blockedAccounts.size) throw new Error('Restore the journals for ' + [...blockedAccounts].join(', ') + '.');
+      finishTaskQueueMigration(dataDir, inventory, registry?.list() ?? [], workspaces);
+      console.log('Task queue migration complete. The connector is offline.');
+      return;
+    }
+    config = loadConfig(process.env, local);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
-  } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
+    if (!validateStartup && config.taskContinuationFile) {
+      for (const workspace of workspaces) validateTaskStorage(config, workspace);
+    }
+  } catch (error) { rejectConfig(error); return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
-  if (process.argv.includes('--check-config')) {
-    if (config.audioTranscriptionWarning) console.warn(config.audioTranscriptionWarning);
-    console.log('Configuration is valid. No network requests were made.'); return;
-  }
   if (process.argv.includes('--check-claude')) { await checkClaude(config); console.log('Claude Code supports the required CLI options and reports a Claude account login. No model request was made.'); return; }
-  mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  try { lockInstance(config.dataDir); }
-  catch (error) {
-    // Contention is not a crash: do not retry or roll back the running code.
-    if (!(error instanceof InstanceBusyError)) throw error;
-    console.error(error.message);
-    process.exitCode = CONFIG_EXIT_CODE;
-    return;
+  if (!validateStartup) {
+    // Bootstrap provisions accounts without running task workflows. Record that
+    // fact before its first account write, including a partially completed run.
+    try { lockInstance(config.dataDir, () => observeTasksDisabled(config.dataDir)); }
+    catch (error) {
+      if (!(error instanceof InstanceBusyError)) throw error;
+      console.error(error.message); process.exitCode = CONFIG_EXIT_CODE; return;
+    }
+    configureHostDiagnostics(join(config.dataDir, 'diagnostics'));
   }
-  configureHostDiagnostics(join(config.dataDir, 'diagnostics'));
+  let accounts: Accounts;
+  try {
+    if (!validateStartup) {
+      // Another bootstrap can finish after configuration validation and before
+      // we acquire the lock. Provision against its registry and workspace layout.
+      observeSharedFiles();
+      accountFile = sharedFile('accounts.json');
+      const current = readAccountWorkspaces(config, accountFile, !!config.taskContinuationFile || hasTaskHistory(config.dataDir));
+      registry = current.registry;
+      workspaces = current.workspaces;
+      for (const workspace of workspaces) {
+        validatePolicyFiles(config, workspace);
+        if (config.taskContinuationFile) validateTaskStorage(config, workspace);
+      }
+    } else {
+      if (config.taskContinuationFile) {
+        for (const workspace of workspaces) validateTaskStorage(config, workspace, []);
+        let storageError: unknown;
+        const saved = registry?.list() ?? [];
+        for (const account of saved) {
+          if (blockedAccounts.has(account.userId)) continue;
+          try {
+            for (const workspace of workspaces) validateBotTaskStorage(botDirectory(account.userId), workspace);
+          } catch (error) {
+            diagnostics(error, 'task.storage', account.userId);
+            blockAccountStore(account.userId, error);
+            storageError ??= error;
+          }
+        }
+        if (saved.length && blockedAccounts.size === saved.length) {
+          throw storageError ?? new Error('Task recovery is pending for every saved bot. Repair storage and restart.');
+        }
+      } else {
+        // Optional recovery of queued owner notices needs the complete runtime
+        // state to be isolated. Local revocation above needs only its journal.
+        for (const directory of residualDirectories) {
+          try { for (const workspace of workspaces) validateTaskStorage(config, workspace, [directory]); }
+          catch (error) {
+            residualDirectories.delete(directory);
+            if (storeIoError(error)) holdStore(directory);
+          }
+        }
+      }
+    }
+    if (checkConfig) {
+      if (config.audioTranscriptionWarning) console.warn(config.audioTranscriptionWarning);
+      console.log('Configuration is valid. No network requests were made.'); return;
+    }
+    accounts = registry ?? new Accounts(accountFile);
+    // Keep supervisor load failures in the same rejection path as the
+    // candidate's policy and storage checks, while its proposed grants exist.
+    if (preflight) { await import('./supervisor.js'); return; }
+  } catch (error) { rejectConfig(error); return; }
   const startupVersion = new StartupVersion(join(config.dataDir, 'startup-version.json'));
   const transport = installMatrixTransport(config.matrixHttpVersion, [config.homeserver, config.adminUrl], undefined, reportDiagnostic);
   matrixTransport = transport;
   console.log(JSON.stringify({ time: new Date().toISOString(), ...transportConfiguration(config.matrixHttpVersion, config.homeserver, config.adminUrl, !!config.sshTunnel, process.env) }));
   if (config.sshTunnel) tunnel = new SshTunnel(config.sshTunnel, { report: message => console.log(message),
     diagnostic: record => console.error(JSON.stringify({ time: new Date().toISOString(), event: 'ssh-tunnel', ...record })) });
-  const accounts = new Accounts(join(config.dataDir, 'accounts.json'));
   const audioWarnings = new AudioConfigurationWarnings();
   let audio = config.audioTranscription ? new AudioTranscriber(config.audioTranscription) : undefined;
   const checkAudio = (candidate: Config) => {
@@ -156,10 +409,10 @@ async function main() {
   checkAudio(config);
   // Check every saved workspace before any bot can invoke the shared recognizer.
   for (const account of accounts.list()) {
-    try { checkAudio(configForWorkspace(config, account.workspace)); }
+    try { checkAudio(configForWorkspace(config, account.workspace, [])); }
     catch { /* Invalid workspace is reported by startAccount; unrelated bots can still start. */ }
   }
-  const access = new Access(join(config.dataDir, 'allowed-users.json'), config.owner);
+  const access = new Access(sharedFile('allowed-users.json'), config.owner);
   if (process.argv.includes('--bootstrap-codex') || process.argv.includes('--bootstrap-claude') || process.argv.includes('--bootstrap-grok') || process.argv.includes('--bootstrap-pi')) {
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => {
       void Promise.all([tunnel?.stop(), transport.destroy()]).finally(() => process.exit(0));
@@ -185,9 +438,9 @@ async function main() {
 
   LogService.setLevel(LogLevel.WARN);
   LogService.setLogger(matrixSdkLogger());
-  const state = new State(join(config.dataDir, 'sessions.json'));
-  const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
-    join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
+  const state = new State(sharedFile('sessions.json'));
+  const links = new ConversationLinks(sharedFile('conversation-links.json'),
+    sharedFile('shared-room-history.json'), accounts.list(), state, access.owner);
   const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
@@ -327,29 +580,72 @@ async function main() {
     } finally { startingAccounts.delete(account.userId); }
   }
 
+  function botDirectory(bot: string) {
+    return botTaskDirectory(config.dataDir, bot);
+  }
+
+  function protectedTaskDirectories() {
+    return config.taskContinuationFile
+      ? accounts.list().filter(account => !blockedAccounts.has(account.userId)).map(account => botDirectory(account.userId))
+      : [...residualDirectories];
+  }
+
+  function checkNewTaskWorkspace(workspace: string) {
+    requireIsolatedTaskWorkspace(config.dataDir, workspace, undefined, (directory, error) => {
+      if (!quarantinedTaskStores.has(directory)) throw error;
+    });
+  }
+
   async function connectAccount(account: Account, resources: StartupResources) {
     // Startup phase durations, logged once the bot is online.
     const startedAt = performance.now(), phases: Record<string, number> = {};
     let phaseStart = startedAt;
     const phase = (name: string) => { const now = performance.now(); phases[name] = Math.round(now - phaseStart); phaseStart = now; };
-    const botConfig = configForWorkspace(config, account.workspace);
+    const dir = botDirectory(account.userId);
+    if (!ownsInstance || !storeHolds) throw new Error('Opening a bot store requires the instance lock.');
+    const store = inspectBotTaskHistory(dir, quarantinedTaskStores.has(dir), storeHolds);
+    if (store.legacy || (ordinaryStartup && store.history)) {
+      const message = store.legacy ? coldMigrationInstructions : 'Restored task history requires connector startup reconciliation. Restart the connector.';
+      console.error(message);
+      shutdown(CONFIG_EXIT_CODE);
+      throw new PublicError(message);
+    }
+    if (store.unavailable) {
+      throw new PublicError('Bot store unavailable. Restore its directory and journals. Startup will retry.');
+    }
+    if (quarantinedTaskStores.has(dir))
+      throw new PublicError('Bot store restored. Restart the connector to reconcile its task grants.');
+    if (blockedAccounts.has(account.userId)) throw new PublicError('Task journal recovery failed. Repair storage and restart the connector.');
+    const opening = storeHolds.opening(dir);
+    const protectStore = config.taskContinuationFile || residualDirectories.has(dir);
+    const botConfig = configForWorkspace(config, account.workspace, protectStore ? [dir] : []);
+    if (protectStore) {
+      for (const workspace of workspaces) {
+        if (workspace !== botConfig.workspace) validateBotTaskStorage(dir, workspace);
+      }
+    }
+    if (!workspaces.has(botConfig.workspace)) {
+      checkNewTaskWorkspace(botConfig.workspace);
+      const directories = protectedTaskDirectories();
+      if (directories.length) validateTaskStorage(config, botConfig.workspace, directories);
+      workspaces.add(botConfig.workspace);
+    }
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
-    const dir = join(config.dataDir, 'bots', createHash('sha256').update(account.userId).digest('hex'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
+    const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(opening.file(taskStateFiles.background), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
     const githubPolicy = githubPolicies[account.userId];
     const detached = background && ['darwin', 'linux'].includes(process.platform) && botConfig.sandbox !== 'read-only' ? new DetachedRuns(join(botConfig.workspace, '.riftjack', 'runs', createHash('sha256').update(account.userId).digest('hex')), botConfig.workspace, {
       notify: (id, target, message) => background.notify(id, target, message, { group: id, progress: false }, 'Detached process result'),
     }) : undefined;
-    const github = background ? new GitHubSubscriptions(join(dir, 'github-subscriptions.json'), githubPolicy, background,
+    const github = background ? new GitHubSubscriptions(opening.file(botStateFiles.subscriptions), githubPolicy, background,
       githubPolicy ? githubReader(githubPolicy) : undefined) : undefined;
-    const journal = account.kind === 'codex' || account.kind === 'claude' ? new RunJournal(join(dir, 'run-journal.json')) : undefined;
-    const storage = new SimpleFsStorageProvider(join(dir, 'matrix.json'));
-    const crypto = new RustSdkCryptoStorageProvider(join(dir, 'crypto'), StoreType.Sqlite);
+    const journal = account.kind === 'codex' || account.kind === 'claude' ? new RunJournal(opening.file(botStateFiles.runs)) : undefined;
+    const storage = new MatrixStorage(opening.file(taskStateFiles.matrix));
+    const crypto = openMatrixCryptoStorage(opening.file(botStateFiles.cryptoMetadata));
     if (account.kind === 'grok' && !config.workerPort) throw new PublicError('Set WORKER_PORT to enable the Grok worker connection.');
     const recoverMessages = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi';
     const client = recoverMessages || account.kind === 'grok' ? new MessageMatrixClient(config.homeserver, account.accessToken, storage, crypto)
@@ -363,8 +659,10 @@ async function main() {
       accessToken: account.accessToken, maxBytes: config.maxMediaBytes, scope: account.userId,
       uploadTimeoutMs: config.mediaUploadTimeoutMs,
       reportUpload: measurement => console.log(JSON.stringify({ time: new Date().toISOString(), ...measurement })) }, transport.fetch);
+    opening.check();
     phase('storage');
     const me = await client.getWhoAmI();
+    opening.check();
     phase('whoami');
     if (me.user_id !== account.userId || !me.device_id) throw new PublicError('Bot ' + account.userId + ' needs its own device-bound Matrix access token.');
     const authorized = (sender: string) => access.has(sender, account.kind === 'manager' ? undefined : account.userId);
@@ -384,22 +682,30 @@ async function main() {
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
     const policy = executorPolicies.get(account.userId);
-    const taskFile = join(dir, 'continuation-tasks.json');
-    const profiles = taskPolicies.get(account.userId);
-    const workflows = (profiles || existsSync(taskFile)) ? new TaskWorkflows(taskFile, account.userId, access.owner,
-      profiles ?? new Map(), policy, target => authorized(target.sender) && botConfig.sandbox !== 'read-only' &&
-        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session) : undefined;
-    const executorFile = join(dir, 'executor-jobs.json');
-    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
+    const taskFile = opening.file(taskStateFiles.continuation);
+    const profiles = botConfig.sandbox === 'read-only' ? undefined : taskPolicies.get(account.userId);
+    const workflows: TaskWorkflows | undefined = (profiles || residualDirectories.has(dir) || (config.taskContinuationFile && taskFile.exists)) ? new TaskWorkflows(taskFile, account.userId, access.owner,
+      profiles ?? new Map(), target => authorized(target.sender) &&
+        state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session, () => executor?.requireRunCapacity(), taskGeneration,
+      () => taskGrantIsCurrent(config.dataDir, taskGeneration)) : undefined;
+    const membership = taskRoomMembership(client, account.userId, authorized);
+    const membershipRecovery: MembershipRecovery | undefined = workflows && {
+      receipts: state.roomEventReceipts(account.userId),
+      verify: (task, event) => membership.atStart(task.scope.room, task.scope.sender, event, task),
+    };
+    const taskControlsSynced = () => client instanceof MessageMatrixClient && client.hasCurrentSyncCheckpoint;
+    const executorFile = opening.file(taskStateFiles.executor);
+    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || executorFile.exists)
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
-        taskAllowed: (id, target) => !!workflows?.permitsJob(id, target),
-        dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
+        taskAllowed: (id, target, stage) => taskControlsSynced() && !!workflows?.permitsJob(id, target, stage),
+        dmAllowed: async (target, task) => task
+          ? !!workflows?.confirmMembership(task, target, await membership.current(target.room, target.sender))
+          : isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
         roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
         encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
-        send: async (room, txn, ciphertext) => (await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
-          + '/send/m.room.encrypted/' + encodeURIComponent(txn), null, ciphertext)).event_id,
+        send: (room, txn, ciphertext, guard) => client.sendEncryptedTransaction(room, txn, ciphertext, guard),
         notify: (id, target, text) => background.notify(id, target, text, { group: id, progress: false }),
       }) : undefined;
     const executionRoom = (room: string) => executionRooms.has(room) || !!executor?.executionRoom(room);
@@ -448,12 +754,12 @@ async function main() {
       notify: (id, target, message) => background!.notify(id, target, message, { group: id, progress: false }, 'Operation result'),
       report,
     };
-    const publications = background && botConfig.sandbox !== 'read-only' ? new PublicationJobs(join(dir, 'publications.json'), {
+    const publications = background && botConfig.sandbox !== 'read-only' ? new PublicationJobs(opening.file(botStateFiles.publications), {
       ...approvalOptions,
       execute: (input, signal, interact, authorize) => requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize),
     }) : undefined;
-    const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
-    const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
+    const confirmationJobs = background ? createConfirmationJobs(opening.file(botStateFiles.confirmations), approvalOptions) : undefined;
+    const detachedJobs = detached ? createRunApprovalJobs(opening.file(botStateFiles.approvals), approvalOptions, detached) : undefined;
     const turnReaction = new TurnReaction(state, account.userId, {
       send: (room, eventId) => client.sendRawEvent(room, 'm.reaction', {
         'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key: '🟦' },
@@ -472,14 +778,14 @@ async function main() {
     let worker: { token: string; service: WorkerService } | undefined;
     if (account.kind === 'grok') {
       const workerDir = join(dir, 'worker');
-      const queue = new WorkerQueue(join(workerDir, 'queue.sqlite'));
+      const queue = new WorkerQueue(opening.file(botStateFiles.workerQueue).path);
       resources.queue = queue;
-      const tokenFile = join(workerDir, 'token');
-      if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
-      const token = readFileSync(tokenFile, 'utf8').trim();
+      const tokenFile = opening.file(botStateFiles.workerToken);
+      if (!tokenFile.exists) writeFileSync(tokenFile.path, randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
+      const token = readFileSync(tokenFile.path, 'utf8').trim();
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new PublicError('Invalid Grok worker token file.');
       const workerLinks = linkedAgent ? links : undefined;
-      const receipts = new DeliveryReceipts(join(workerDir, 'room-receipts.json'));
+      const receipts = new DeliveryReceipts(opening.file(botStateFiles.workerReceipts));
       const workerAllowed = (task: import('./worker-queue.js').WorkerTask) => workerTaskAllowed(task, {
         bot: account.userId, links: workerLinks, state, stopping: () => stopping || restart.pending, allowed: privateRoom,
       });
@@ -551,9 +857,15 @@ async function main() {
       });
       (client as WorkerMatrixClient).inbox = (room, event) => bridge.handle(room, event);
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
-      console.log(account.userId + ' worker token file: ' + tokenFile);
+      console.log(account.userId + ' worker token file: ' + tokenFile.path);
     } else bridge = new Bridge({
-      continuation: executor && workflows, executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
+      startMembership: (room, event) => membership.atStart(room, event.sender!, event.event_id!),
+      controlDecryption: event => client instanceof MessageMatrixClient ? client.controlDecryption(event) : undefined,
+      taskHistory: store.history,
+      // Linking suspends the executor but leaves existing grants revocable.
+      continuation: profiles?.size && workflows
+        ? (executor ? workflows : {revoke: workflows.revoke.bind(workflows)}) : undefined,
+      executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(opening.file(botStateFiles.deliveries)) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
       steer: backend.steer,
@@ -698,10 +1010,11 @@ async function main() {
         try {
           if (request.kind === 'grok' && !config.workerPort) throw new PublicError('Set WORKER_PORT on the host and restart before creating Grok bots.');
           if (request.kind === 'grok' && request.workspace) throw new PublicError('Grok runs on its external worker; configure its working directory there.');
-          const workspace = request.kind === 'grok' ? undefined : await creationWorkspace(config, request.workspace, sender, interact, signal);
+          const workspace = request.kind === 'grok' ? undefined : await creationWorkspace(config, request.workspace, sender, interact, signal,
+            checkNewTaskWorkspace);
           if (workspace === null) return 'Bot creation cancelled. You can retry with a different folder.';
           signal.throwIfAborted();
-          const requestedConfig = configForWorkspace(config, workspace);
+          const requestedConfig = configForWorkspace(config, workspace, protectedTaskDirectories());
           if (request.kind === 'pi') await checkPi(requestedConfig, signal);
           if (request.kind === 'claude') await checkClaude(requestedConfig, signal);
           await tunnel?.waitUntilReady(signal);
@@ -795,7 +1108,10 @@ async function main() {
       }
       // Serialize admission/observations, not model work: confirmations and
       // same-room steering must still get through while the agent is running.
-      void diagnosticOperation({ operation: 'message.handle', bot: account.userId }, () => bridge.handle(room, event)).catch(report);
+      const target = bridge;
+      const operation = { operation:'message.handle', bot:account.userId };
+      if (target instanceof Bridge) await diagnosticOperation(operation, () => target.handleInbox(room, event));
+      else void diagnosticOperation(operation, () => target.handle(room, event)).catch(report);
     };
     const inbox = (room: string, event: MatrixEvent) => {
       if (executionRoom(room)) return Promise.resolve();
@@ -805,6 +1121,14 @@ async function main() {
       return incoming;
     };
     if (client instanceof MessageMatrixClient && bridge instanceof Bridge) {
+      if (workflows) {
+        client.roomsLeft = rooms => workflows.revokeRooms(rooms);
+        if (profiles?.size) client.lastTaskInRoom = (room, sender) =>
+          sender === access.owner ? workflows.lastTaskInRoom(room) ?? null : undefined;
+      }
+      client.checkpointCommitted = advanced => {
+        if (advanced) state.finishControlBatch(account.userId);
+      };
       client.inbox = async (room, event) => { await inbox(room, event); };
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
     } else if (account.kind !== 'grok') client.on('room.message', (room, event) => { void inbox(room, event).catch(report); });
@@ -845,14 +1169,17 @@ async function main() {
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         void diagnosticOperation({ operation: 'message.drain', bot: account.userId }, () => codingBridge.drainQueued()).catch(report);
-        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, async () => { await workflows?.pump(executor); await executor.pump(); }).catch(report);
+        if (executor && workflows) void diagnosticOperation({ operation: 'task.continuation', bot: account.userId }, () => workflows.pump(executor, taskControlsSynced, membershipRecovery)).catch(report);
+        if (executor) void diagnosticOperation({ operation: 'executor.client', bot: account.userId }, () => executor.pump()).catch(report);
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);
         await background.pump({
           quotaRetryReady: () => state.quotaRetryReady(account.userId),
           quotaExhausted: () => state.quotaExhausted(account.userId),
-          valid: target => (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
+          valid: target => (!target.taskNotice || target.sender === access.owner) &&
+            (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && authorized(target.sender) &&
+            state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
           deliver: (target, event, admitted, ready, completed) => codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed),
           // A room timer is the bot's own message: no turn, mentions or human origin.
           post: async (target, text, admitted, ready) => {
@@ -886,7 +1213,9 @@ async function main() {
       account.roomId = roomId;
     }
     phase('setup');
+    opening.check();
     await client.crypto.prepare();
+    opening.check();
     phase('cryptoPrepare');
     try {
       await ensureDeviceIdentity(client, account.userId, join(dir, 'device-recovery.json'));
@@ -896,6 +1225,7 @@ async function main() {
       diagnostics(error, 'crypto.verify', account.userId);
     }
     phase('deviceIdentity');
+    opening.complete();
     // Reserve the bridge before sync admits new input. Recovery runs without
     // blocking Matrix controls or startup of the other accounts.
     if (recoverMessages || bridge instanceof WorkerBridge) {

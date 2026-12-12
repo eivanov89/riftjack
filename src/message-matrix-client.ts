@@ -10,8 +10,12 @@ export type MessageHistory = {
 // inbox writes instead, and fill limited timelines before consuming next_batch.
 export class MessageMatrixClient extends WorkerMatrixClient {
   history?: MessageHistory;
+  roomsLeft?: (rooms: ReadonlySet<string>) => void;
 
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
+    // A left-room timeline can omit the bot's own membership event. Withdraw
+    // directly from the sync response before any asynchronous history or inbox work.
+    if (raw.rooms?.leave) this.roomsLeft?.(new Set(Object.keys(raw.rooms.leave)));
     const heads = this.history?.heads() ?? {};
     for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
       const timeline = data.timeline;

@@ -205,4 +205,7 @@ automatically repeat a Matrix write after a lost response.
 
 `TASK_CONTINUATION_FILE` optionally selects the operator JSON policy for owner-started
 tasks. Each bot has its own named action sequences. With the variable unset,
-no continuation profile can authorize a command. See [task continuation](executor.md#owner-started-task-continuation).
+no continuation profile can authorize a command. Keep both policy files and
+the connector state outside agent workspaces. Use single-link regular files
+for policies and task state, and check the layout with `npm run check:config`.
+Before enabling tasks on an existing instance, follow the [startup and upgrade procedure](operations.md#enabling-task-continuation-on-an-existing-instance). See [task continuation](executor.md#owner-started-task-continuation) for policy examples.

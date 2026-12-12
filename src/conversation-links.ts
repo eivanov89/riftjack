@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { botStoreFile, type BotStoreFile } from './bot-store-file.js';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { Marked, type Token, type Tokens } from 'marked';
 import { markdownText } from './manager-format.js';
 import type { Account } from './accounts.js';
@@ -6,7 +7,7 @@ import { PublicError } from './errors.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { AGENT_TRIGGER, GRANT, NOTICE, REPLY, SERVICE, type MatrixEvent, type Mentions } from './bridge.js';
 import type { State } from './state.js';
-import { isPrivateRoomState } from './private-room.js';
+import { isPrivateRoomState, roomRead } from './private-room.js';
 import { PEER_CREDIT, MENTION_REPLY_LIMIT, peerMentionReminder } from './routing-instructions.js';
 export { PEER_CREDIT, MENTION_REPLY_LIMIT } from './routing-instructions.js';
 
@@ -87,8 +88,10 @@ export class ConversationLinks {
   private joined = new Map<string, Map<string, { id: string; at: number }>>();
   private deliveries = new Map<string, Delivery>();
   private addresses = new Map<string, { bot: string; pattern: RegExp }[]>();
-  constructor(file: string, private historyFile: string, private accounts: Account[], private state: State, owner: string) {
-    this.config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { version: 1, agents: [], rooms: [] };
+  private readonly historyFile: string;
+  constructor(configuration: BotStoreFile, history: BotStoreFile, private accounts: Account[], private state: State, owner: string) {
+    const file = botStoreFile(configuration);
+    this.config = file.exists ? JSON.parse(readFileSync(file.path, 'utf8')) : { version: 1, agents: [], rooms: [] };
     const c = this.config;
     if (c?.version !== 1 || !Array.isArray(c.agents) || !Array.isArray(c.rooms) ||
         [...c.agents, ...c.rooms].some(entry => !entry || typeof entry !== 'object')) throw new PublicError('Invalid conversation-links.json.');
@@ -133,7 +136,9 @@ export class ConversationLinks {
         if (accounts.some(a => a.userId === bot) && !c.agents.some(a => a.bot === bot)) throw new PublicError('Every local participant in a shared room must have an explicit session link.');
       }
     }
-    const saved = existsSync(historyFile) ? JSON.parse(readFileSync(historyFile, 'utf8')) : {};
+    const record = botStoreFile(history);
+    this.historyFile = record.path;
+    const saved = record.exists ? JSON.parse(readFileSync(record.path, 'utf8')) : {};
     this.credits = saved[CREDITS_KEY] ?? { agents: {}, grants: {} };
     this.discovered = saved[PEERS_KEY] ?? {};
     delete saved[CREDITS_KEY]; delete saved[PEERS_KEY];
@@ -240,7 +245,8 @@ export class ConversationLinks {
     if (!a || sender !== a.owner) return false;
     const shared = this.room(bot, room);
     if (room !== a.home && !shared) return false;
-    const state = await getState();
+    const state = await roomRead(getState);
+    if (!state) return false;
     if (!shared) return isPrivateRoomState(state, bot, sender);
     const permitted = isSharedRoomState(state, roomMembers(shared), shared.strictRoster);
     const joined = new Map<string, { id: string; at: number }>();
