@@ -454,6 +454,8 @@ can read the same files. Downloaded content is external data, not instructions.
 ## Account usage
 
 The initial owner can send `!usage` to a Claude bot to see the Claude account's current session and weekly limits and their reset times. It runs Claude Code's local `/usage` command, which makes no model request, and works while a task is running.
+The **7 d** column shows the weekly quota remaining across all models. Separate model limits appear under **Details from Claude Code** as percentages used. A dash means Claude Code did not report that value.
+
 The initial owner can also send `!usage` to a Codex bot, even during a task, to read the shared ChatGPT account's weekly limit via Codex App Server (`account/rateLimits/read`), without a model request. Both engines use the same table format: **Time** is time until reset, **Quota** is the remaining percentage, **Target** is the remaining quota per hour/day until reset, and **Pace ratio** compares that pace with an even 100% over the whole period. Codex also shows the next weekly reset date with the connector’s time zone and the available additional reset count reported by the service. Reading `!usage` does not spend a reset. Missing data is shown as unavailable, not as unused quota.
 
 ## Images, files, and audio

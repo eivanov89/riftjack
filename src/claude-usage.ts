@@ -52,27 +52,37 @@ export function parseReset(text: string, now: Date): { at: Date; timeZone?: stri
   return { at: new Date(at), timeZone };
 }
 
-export function parseUsage(text: string, now: Date): UsagePeriod[] {
+function parseReport(text: string, now: Date) {
   const periods: UsagePeriod[] = [];
+  const details: string[] = [];
   for (const line of text.split('\n')) {
-    const match = /^\s*(.+?):\s*(\d+(?:\.\d+)?)%\s*used(?:\s*·\s*resets\s+(.+?))?\s*$/i.exec(line);
-    if (!match) continue;
-    const reset = match[3] ? parseReset(match[3], now) : undefined;
+    // Claude Code can insert progress fields such as "day 1 of 7" before the reset.
+    const match = /^\s*([^:]+):\s*(\d+(?:\.\d+)?)%\s*used\s*(?:·|$)/i.exec(line);
+    if (!match) {
+      if (!/^You are currently using/i.test(line)) details.push(line);
+      continue;
+    }
+    const timestamp = /·\s*resets\s+([^·]+)/i.exec(line)?.[1];
+    const reset = timestamp ? parseReset(timestamp, now) : undefined;
     const label = match[1].trim();
-    const kind = /session/i.test(label) ? 'session' : /week/i.test(label) ? 'week' : 'other';
+    const kind = /^(?:current\s+)?session$/i.test(label) ? 'session'
+      : /^(?:current\s+)?week(?:\s+\(all models\))?$/i.test(label) ? 'week' : 'other';
+    if (kind === 'other') details.push(line);
     periods.push({ label, used: Number(match[2]), resetsAt: reset?.at, timeZone: reset?.timeZone, kind });
   }
-  return periods;
+  return { periods, details: details.join('\n').trim() };
+}
+
+export function parseUsage(text: string, now: Date): UsagePeriod[] {
+  return parseReport(text, now).periods;
 }
 
 export function formatClaudeUsage(text: string, now = new Date()): string {
-  const periods = parseUsage(text, now);
-  if (!periods.some(period => period.kind === 'session' || period.kind === 'week')) {
+  const { periods, details } = parseReport(text, now);
+  if (!periods.length) {
     return '### Claude usage limits\n\n_Claude Code returned no usage limits; the server may be unreachable. Try !usage again later._\n\n```\n' + text.replace(/```/g, '`\u200b``') + '\n```';
   }
   const lines = ['### Claude usage limits', '', formatUsageTable(periods, USAGE_COLUMNS, now), ''];
-  // Claude Code's own explanation of what contributes to usage, kept verbatim.
-  const details = text.split('\n').filter(line => !/%\s*used/i.test(line) && !/^You are currently using/i.test(line)).join('\n').trim();
   if (details) lines.push('#### Details from Claude Code', '', details.replace(/^(\s*)([-*+>#])/gm, '$1\\$2'));
   return lines.join('\n').trim();
 }

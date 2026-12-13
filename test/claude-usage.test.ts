@@ -28,6 +28,35 @@ test('usage lines are classified by period', () => {
 
 const row = (text: string, name: string) => text.split('\n').find(line => line.startsWith('| ' + name))!.split('|').slice(2, 4).map(cell => cell.trim());
 
+test('weekly progress metadata and separate model limits do not change the account quota', () => {
+  const all = 'Current week (all models): 13% used · day 1 of 7 · resets Oct 7 at 7:55pm (UTC)';
+  const model = 'Current week (Fable): 0% used · resets Oct 1 at 7:55pm (UTC)';
+  for (const lines of [[all, model], [model, all]]) {
+    const text = formatClaudeUsage(lines.join('\n'), now);
+    assert.deepEqual(row(text, 'Quota'), ['—', '87%']);
+    assert.deepEqual(row(text, 'Time'), ['—', '7 d']);
+    assert.deepEqual(row(text, 'Target'), ['—', '12.4%/d']);
+    assert.deepEqual(row(text, 'Pace ratio'), ['—', '0.87']);
+    assert.ok(text.includes(model));
+    assert.ok(!text.includes(all));
+  }
+});
+
+test('a model quota cannot fill a missing account limit', () => {
+  const model = 'Current week (Sonnet only): 24% used · resets Oct 4 at 2am (UTC)';
+  const text = formatClaudeUsage('Current session: 12% used · resets 10pm (UTC)\n' + model, now);
+  assert.deepEqual(row(text, 'Quota'), ['88%', '—']);
+  assert.ok(text.includes(model));
+  assert.ok(formatClaudeUsage(model, now).includes(model));
+});
+
+test('additional fields leave the percentage available even without a recognizable reset', () => {
+  const text = formatClaudeUsage('Current week (all models): 33.5% used · day 3 of 7 · resets later', now);
+  assert.deepEqual(row(text, 'Quota'), ['—', '66.5%']);
+  assert.deepEqual(row(text, 'Time'), ['—', '—']);
+  assert.deepEqual(row(text, 'Target'), ['—', '—']);
+});
+
 test('the 5-hour and weekly limits are shown as an aligned table', () => {
   const text = formatClaudeUsage(sample, now);
   assert.match(text, /^### Claude usage limits/);

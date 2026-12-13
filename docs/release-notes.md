@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Claude weekly quota
+
+`!usage` now reads the weekly total even when Claude Code includes a progress
+indicator such as `day 1 of 7`. Model-specific limits appear under Details. If Claude
+Code omits the overall weekly limit, the 7-day column shows a dash.
+
 ## Connector error reports
 
 Each connector groups Matrix homeserver connection failures and HTTP 5xx responses across its bots. The
