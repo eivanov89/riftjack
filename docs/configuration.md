@@ -14,10 +14,12 @@ restores inheritance; it does not reset conversation history.
 ## Files in the context after compaction
 
 `RIFTJACK_COMPACTION_FILES` accepts a JSON object in the instance environment.
-For example, replace the placeholders with the actual engine session IDs:
+Follow the [agent setup guide](agents/initialization.md#configure-riftjack_compaction_files)
+to find the engine session ID, choose files and verify delivery. Replace
+the placeholders below with the actual IDs and omit unused entries.
 
 ```dotenv
-RIFTJACK_COMPACTION_FILES='{"codex:THREAD_ID":["notes/profile.md","notes/current.md"],"claude:SESSION_ID":["project/brief.md"]}'
+RIFTJACK_COMPACTION_FILES='{"codex:THREAD_ID":["notes/restore.md","notes/brief.md"],"claude:SESSION_ID":["notes/restore.md"]}'
 ```
 
 Each key selects one existing conversation by backend and session ID. A reset
@@ -26,7 +28,9 @@ List 1–32 regular UTF-8 files relative to the bot workspace, in reading order.
 Use ordinary files without symlinks, hard links, absolute paths or parent traversal. The
 combined limit is 256 KiB per delivery. The connector reads the current files
 after compaction and sends their full text to the selected model. Choose files
-appropriate for everyone with access to that conversation and its history.
+safe for the whole session, including linked rooms. The agent may receive
+the text before it can verify its identity. Exclude secrets and private notes
+that require a prior check.
 If the complete set cannot be read, the model receives a failure notice and
 the ordinary checkpoint instructions. Earlier usage warnings still work.
 

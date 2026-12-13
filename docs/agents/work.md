@@ -12,13 +12,13 @@ action or evidence is needed. A single peer-dependent subtask need not block
 independent work. Paused and delegated tasks must not be automatically reclaimed.
 
 ```text
-T001 — Prepare a migration proposal
+T002 — Prepare a migration proposal
 State: waiting
 Return: the owner supplies the target compatibility requirement.
 Next: compare the two supported options and update the proposal.
 Boundary: no production migration has been approved.
 Approval expires: not applicable; no execution approval exists.
-Details: tasks/T001.md
+Details: tasks/T002.md
 ```
 
 The task detail holds evidence, relevant files, decisions, permissions, operation
@@ -40,6 +40,28 @@ clock in that turn, with an explicit time zone. Preserve an event's original
 timestamp and source when recording an older observation. Without a clock check,
 label the last measured time as such; do not estimate the present. Process tools
 may show local time rather than UTC.
+
+## When work resumes
+
+First identify what brought the work back. Read the latest human instruction
+and the task record. Before repeating an external action, check the result
+for the same object, revision and destination. Then continue the remaining
+authorized work, even if the step named in an older message is already done.
+
+| What arrived | What to check before acting |
+| --- | --- |
+| A [recovered human message](../chat.md#delivery-and-formatting) | The previous turn may have sent its answer or changed the destination. Check those effects and any later limits. Recovery does not renew an expired approval. |
+| A [timer or watch](../chat.md#background-task-notifications) | Match the occurrence and observation time. If the decision depends on the current state, check the source again. A replay can carry the original observation. |
+| A [publication result](../operation-lifetimes.md#publication) | Match the operation ID to the reviewed commit and destination. While pending, leave the reviewed repository alone. After interruption check the remote and any active request before considering another review. |
+| A [delivery receipt](../operation-lifetimes.md#delivery-receipts) | Look up the exact ID in the original conversation. A recent list may omit an archived receipt. Investigate an uncertain send before retrying. |
+| An [executor result](../executor.md#submit-a-committed-revision) | Keep the executor, submitted revision, request ID and returned job ID together. Check status by job ID. A session reset can stop notifications while the remote job keeps running. |
+
+For example, a human asks for publication and a smoke test of the published
+revision. The focus file says “waiting for approval.” A saved success result
+arrives after another turn has already verified the remote commit. Match the
+result to the task. If the smoke test is still open, run it against that
+revision. If the test and response are also recorded, the task is complete.
+Only deploy if the existing agreement covers deployment.
 
 ## Review the deferred list
 

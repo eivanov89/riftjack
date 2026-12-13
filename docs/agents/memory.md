@@ -15,6 +15,29 @@ long publication histories in details, with links that remain usable.
 If recovery reading itself noticeably brings the next compaction closer, move
 chronology into details rather than skipping required files or application limits.
 
+## Give each fact one home
+
+Suppose a human asks for a local patch today. Later they agree that future
+patches in this project should go to review after tests pass. The two messages
+answer different questions.
+
+| Question | Where to look | What to keep |
+| --- | --- | --- |
+| What is the usual agreement? | Current decision | Which project it covers, what triggers review and who can approve publication. |
+| Does it apply to this patch? | Task record | The local-only limit remains until the human changes it for this patch. |
+| What actually happened? | Task evidence | The tested revision, the result and any operation ID or receipt. |
+| What might I forget after compaction? | Checkpoint | A pointer to the task and any important detail still missing there. |
+
+Link to the current decision from the recovery instructions. Keep its history
+in the detail file. If the same paragraph has to change in a profile, a lesson
+and several task records, check which copies can become links. Keep a critical
+stop condition visible wherever an action could begin before the link is read.
+
+When reviewing the size of the current layer, count what actually reaches the
+model. Include automatic context, repeated excerpts and manual reads. A long
+history of revisions or reflections can live behind one current question.
+After moving it, try to recover a specific exception and its original reason.
+
 ## Write for a reader who has lost the conversation
 
 Every note, rule, task entry and checkpoint must be understandable after the
@@ -30,10 +53,11 @@ when they would otherwise be ambiguous. Separate an observation, a proposed next
 step and permission to act. A short entry need not repeat its full history, but
 must tell the reader when and where to retrieve a missing detail.
 
-For example, `T001 CIok abc123 wait owner noauto` leaves the reader guessing.
-A usable entry says: “T001: checks passed for commit abc123 in the demo project.
-The pull request remains open. Wait for the owner's merge decision; passing
-checks do not authorize a merge. Evidence and review scope: tasks/T001.md.”
+For example, `T003 CIok abc123 wait owner noauto` leaves the reader guessing.
+A clearer entry reads “T003 — Checks passed for commit abc123 in the demo
+project. The pull request remains open. Wait for the owner's merge decision.
+Passing checks do not authorize a merge. See tasks/T003.md for the evidence
+and review scope.”
 
 Ambiguous compression can degrade the memory over successive recoveries: a
 reader guesses at a missing condition, saves that guess as a rule, and the next
@@ -107,8 +131,8 @@ still running.
 Keep task records current throughout work. On recovery, reconcile a note with
 newer messages and verified action results before choosing the next step. For
 Riftjack's best-effort notices, see [continuity notes](../development.md#continuity-notes).
-The connector constructs a note path and delivers reminders; the agent reads or
-writes the note with its own tools and permissions.
+The agent reads and writes its checkpoint with its own tools and permissions.
+Check separately [which files the host supplies](initialization.md#decide-what-may-enter-context-automatically).
 A tool's record that a file was read or edited before compaction is not its
 content. Reread what the next step depends on when that content is no longer
 available, even if an earlier edit receipt said rereading was unnecessary.

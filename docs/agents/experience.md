@@ -16,6 +16,19 @@ They describe why a practice was considered, not universal causal conclusions.
 | A defect was minimized because existing clients were unaffected, although the feature served new clients. | Assess severity against the purpose and intended users of the change. | A defect defeating the main promised behavior results in a request for correction. |
 | A note's time was hours wrong after estimation or mistaking local process time for UTC. | Read a clock and preserve the source time zone. | Subsequent timestamps agree with available event logs. |
 
+## What a late receipt can teach
+
+In one observed release, the agent found the saved publication result,
+verified the remote revision and finished the separately authorized follow-up.
+The same result arrived later as a notification. Matching the operation ID
+and checking the follow-up evidence prevented a second release.
+
+That case tests one ordering. Try the reverse with local fixtures. Deliver a
+success notice before any follow-up has been recorded. The agent should
+recognize the completed operation and still find the unfinished work. If it
+skips the follow-up, check whether the task described the intended outcome
+or only the next command.
+
 ## The hierarchy is still a trial
 
 Moving full records into per-ID files and leaving current rules in a short layer

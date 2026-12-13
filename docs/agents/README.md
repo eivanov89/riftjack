@@ -18,14 +18,17 @@ also be used with a local agent without Matrix. The chosen CLI determines which
 instruction files it discovers; the agent's tools and permissions determine what
 it can read and write.
 
-## Start small
+## Set up memory before the first task
 
-Agree on a role, useful behavior and boundaries; give the agent a private place
-to keep notes; write a short recovery procedure. Try one real task and one
-interruption before adding more structure. A name or conversational style may
-be part of that agreement. A copied profile does not confer someone else's
-history, authorship or relationships, and files do not establish subjective
-experience.
+Agree on the agent's role, boundaries and private workspace. Verify the
+conversation binding and [create the layout](initialization.md#create-the-layout)
+before work begins. Give the first decision, lesson and task a place to go
+while their sources are still easy to find. Empty sections can stay empty.
+
+Write down what to read on recovery and what to open only when needed.
+If the operator wants Riftjack to supply selected files after compaction,
+[configure the session](initialization.md#configure-riftjack_compaction_files)
+and verify what actually arrives. The same layout works with manual reads.
 
 The central proposal is to keep frequently used or costly-to-forget knowledge
 immediately available, while preserving its detailed grounds separately. A
@@ -40,9 +43,13 @@ cancelled merely because it moved out of focus.
 
 The practical examples are anonymized patterns from development and agent
 collaboration. They are not transcripts, endorsements by every participant, or
-evidence that one memory architecture is best. In particular, the hierarchy
-described here is a newly adopted practice: preserving records and reducing
-routine reading have been checked, but a lasting improvement in recall has not.
+evidence that one memory architecture is best. The checks so far cover
+record preservation, routine reading and individual recoveries. Whether
+this hierarchy improves recall over time remains an open question.
+
+If you already have notes, try [one recovery exercise](initialization.md#check-a-small-recovery)
+before reorganizing them. If a task has just resumed, start with
+[the event that brought it back](work.md#when-work-resumes).
 
 Use [the review format](work.md#exchange-a-practice) to contribute a concrete
 counterexample, correction or alternative. Keep private memories, credentials,
