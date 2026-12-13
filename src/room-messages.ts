@@ -26,7 +26,8 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     stopping(): boolean;
     continuePrivate?(id: string, target: BackgroundTarget, message: string): void;
     handoffs?: CaseHandoffs;
-    sendHandoff?(room: string, content: object, transaction: string, authorize: () => Promise<void>): Promise<string>;
+    sendHandoff?(room: string, content: object, transaction: string, authorize: () => Promise<void>,
+      stillPending: () => boolean): Promise<string | undefined>;
     send(room: string, content: { msgtype: 'm.text'; body: string; format?: 'org.matrix.custom.html'; formatted_body?: string; 'm.mentions': { user_ids: string[] }; [GRANT]?: ReturnType<ConversationLinks['reserve']> | ReturnType<ConversationLinks['reserveMentions']> }): Promise<string>;
     read?(room: string, eventId: string): Promise<MatrixEvent | undefined>;
     receive?(event: MatrixEvent, key: string, signal: AbortSignal, authorize: () => Promise<void>): Promise<IncomingAttachment>;
@@ -111,9 +112,11 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
     if (!recipients.every(id => peers.includes(id))) throw new PublicError('Only other agents of this shared room can be mentioned.');
     if (request.handoff) {
       const { handoffs, sendHandoff } = transport;
-      if (!handoffs || !sendHandoff || request.mentions?.length !== 1 || request.mention !== undefined
-        || Buffer.byteLength(request.text) > 2500 || /[\x00-\x08\x0b-\x1f]/.test(request.text)) {
-        throw new PublicError('A configured handoff requires one explicit recipient and up to 2500 UTF-8 bytes of text.');
+      if (!handoffs || !sendHandoff) throw new PublicError('Report handoffs are not configured.');
+      if (request.mentions?.length !== 1 || request.mention !== undefined) throw new PublicError('A report handoff requires one explicit recipient in mentions.');
+      if (Buffer.byteLength(request.text) > 2500) throw new PublicError('A report handoff allows up to 2500 UTF-8 bytes of text.');
+      if (/[\x00-\x08\x0b-\x1f]/.test(request.text)) {
+        throw new PublicError('Remove control characters from the report. Use line feeds for newlines and omit carriage returns.');
       }
       if (request.text.startsWith('!exec ')) throw new PublicError('A report handoff cannot start with an executor command.');
       const handoff = request.handoff, recipient = recipients[0];
@@ -121,18 +124,35 @@ export function linkedRoomMessages(links: ConversationLinks, bot: string,
       const id = prepared.grant.id;
       const deliver = async () => {
         const entry = handoffs.reserve(bot, request.room, recipient, handoff, request.text, id);
-        const event_id = entry.event ?? await sendHandoff(request.room, {
-          msgtype: 'm.text', body: request.text, 'm.mentions': { user_ids: recipients }, [CASE_HANDOFF]: entry.grant,
-        }, entry.grant.id, async () => {
+        let roomsCurrent: () => boolean;
+        const authorize = async () => {
+          roomsCurrent = handoffs.guardRooms(context.event.sender!, context.room, request.room);
           if (context.room !== request.room) await allowed(context.room);
           await allowed(request.room);
-          handoffs.recheck(entry);
-        });
-        handoffs.confirm(entry.grant.id, event_id);
-        return JSON.stringify({ status: 'sent', room: request.room, event_id, transaction_id: entry.grant.id, handoff: entry.grant });
+        };
+        const recheck = () => {
+          const recovered = handoffs.recheck(entry);
+          if (!roomsCurrent()) throw new DestinationUnavailable('Handoff withheld: destination access changed.');
+          return recovered;
+        };
+        const confirm = (event_id: string | undefined) => {
+          if (!event_id) throw new Error('Missing Matrix handoff confirmation.');
+          handoffs.confirm(entry.grant.id, event_id);
+          return JSON.stringify({ status: 'sent', room: request.room, event_id, transaction_id: entry.grant.id, handoff: entry.grant });
+        };
+        if (entry.event != null) await authorize();
+        else {
+          const sent = await sendHandoff(request.room, {
+            msgtype: 'm.text', body: request.text, 'm.mentions': { user_ids: recipients }, [CASE_HANDOFF]: entry.grant,
+          }, entry.grant.id, authorize, () => recheck() === undefined);
+          if (sent !== undefined) return confirm(sent);
+        }
+        return { recover: () => confirm(recheck()) };
       };
       const fingerprint = JSON.stringify([id, bot, request.room, recipient, handoff.case, handoff.revision, request.text]);
-      return store ? store.run(request.id, fingerprint, deliver, true) : deliver();
+      if (store) return store.run(request.id, fingerprint, deliver, true);
+      const outcome = await deliver();
+      return typeof outcome === 'string' ? outcome : outcome.recover();
     }
     const grants = recipients.length ? links.reserveMentions(bot, request.room, recipients) : undefined;
     if (recipients.length && !grants) throw new PublicError('Room message withheld: no peer credit is available for all recipients. It is restored when the human next writes to you; select fewer recipients or send without mention.');

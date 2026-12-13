@@ -31,6 +31,31 @@ function setup(t: { after(fn: () => void): void }, kind: 'codex' | 'claude' = 'c
   return { root, file, state, queue, bridge, prompts, replies, options, saved, succeed: () => { fail = false; } };
 }
 
+test('a failed handoff startup waits for recovery instead of launching on every pump', async t => {
+  const f = setup(t), id = 'case-' + 'a'.repeat(64);
+  f.queue.notify(id, target, 'Report', { group: id, progress: false });
+  let attempts = 0;
+  const bridge = new Bridge({ botId: '@bot:test', kind: 'codex', since: 0, timeoutMs: 1000, state: f.state,
+    isAuthorized: () => true, isPrivateRoom: async () => true, report: () => {}, reply: async () => {},
+    run: async (...args) => {
+      if (++attempts === 1) throw new Error('Backend unavailable');
+      args[8]?.submittingInput?.();
+      return 'NO_REPLY';
+    },
+  });
+  const options = { ...f.options, deliver: (...args: Parameters<typeof f.options.deliver>) => {
+    const [to, message, admit, ready, completed] = args;
+    return bridge.resumeBackground(to.room, message, to.session, admit, ready, completed, 'start');
+  } };
+  await f.queue.pump(options);
+  await f.queue.pump(options);
+  assert.equal(attempts, 1);
+  assert.equal(f.saved().state, 'interrupted');
+  await new BackgroundTasks(f.file, f.root).pump(options);
+  assert.equal(attempts, 2);
+  assert.equal(f.saved().state, 'delivered');
+});
+
 for (const kind of ['codex', 'claude'] as const) test(`${kind}: failed timer remains recoverable after an admitted backend failure`, async t => {
   const f = setup(t, kind);
   const registered = JSON.parse(f.queue.action({ action: 'remind', label: 'Check', message: 'Inspect existing results.', deliver: 'agent', delay_minutes: 1 }, target, new AbortController().signal));

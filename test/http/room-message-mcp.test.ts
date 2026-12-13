@@ -80,7 +80,12 @@ test('room MCP delivers an authenticated follow-up and reconciles a lost respons
   const A = 'a'.repeat(40), B = 'b'.repeat(40), caseId = 'demo/0001_report';
   writeFileSync(policy.state, JSON.stringify({ active: { case: caseId, dispatch: 'demo-dispatch', followup: B } }));
   writeFileSync(join(dir, 'ledger.json'), '{}', { flag: 'wx' });
-  const load = () => new CaseHandoffs(policy, join(dir, 'ledger.json'));
+  const target = { room: '!author-home:test', sender: owner, key: 'author', session: 'author-thread' };
+  const load = () => {
+    const registry = new CaseHandoffs(policy, join(dir, 'ledger.json'));
+    registry.validateParticipants(id => id === author ? target : { room: home, sender: owner, key, session: 'test-thread' });
+    return registry;
+  };
   let handoffs = load();
   for (const phase of ['report', 'correction', 'revised-report'] as const) {
     const [from, to] = phase === 'correction' ? [coordinator, author] : [author, coordinator];
@@ -92,9 +97,10 @@ test('room MCP delivers an authenticated follow-up and reconciles a lost respons
   const start = (beforeReserve?: () => void, beforeAuthorization?: () => void) => startRoomMessageMcp(roomMessageDelivery(linkedRoomMessages(links, coordinator,
     { room: home, event: source, key }, { handoffs, allowed: async target => target !== home || sourceAllowed, stopping: () => false,
       send: async () => assert.fail('Unexpected ordinary send'),
-      sendHandoff: async (target, content, txn, authorize) => {
+      sendHandoff: async (target, content, txn, authorize, stillPending) => {
         beforeAuthorization?.();
         await authorize();
+        if (!stillPending()) return;
         if (!accepted.has(txn)) {
           accepted.set(txn, { type: 'm.room.message', room_id: target, sender: coordinator, event_id: '$correction2', content });
           throw new Error('Matrix accepted the event before the connection closed.');
@@ -125,6 +131,9 @@ test('room MCP delivers an authenticated follow-up and reconciles a lost respons
     } finally { await broken.close(); sourceAllowed = true; writeFileSync(ledger, beforeCorrection); }
   }
   const first = await start(); t.after(() => first.close());
+  const invalid = (await (await post(first, 7, { ...input, id: 'control', text: 'First\r\nNext' })).json()).result;
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0].text, /control character|carriage return/i);
   const command = { ...input, id: 'command', text: '!exec @worker:test ' };
   assert.equal((await (await post(first, 8, command)).json()).result.isError, true);
   assert.deepEqual(readFileSync(ledger), beforeCorrection);
@@ -146,7 +155,6 @@ test('room MCP delivers an authenticated follow-up and reconciles a lost respons
   assert.equal(accepted.size, 1);
   const event = accepted.get(receipt.transaction_id)!;
   const notices: string[] = [];
-  const target = { room: '!author-home:test', sender: owner, key: 'author', session: 'author-thread' };
   for (let i = 0; i < 2; i++) {
     const recipient = load();
     recipient.receive(room, author, event, target);

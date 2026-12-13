@@ -4,6 +4,7 @@ import { diagnosticOperation, matrixEndpoint, type reportDiagnostic } from './di
 import { PublicError } from './errors.js';
 
 type SendGuard = { authorize: () => Promise<void>; stillPending: () => boolean };
+type RequestGuard = SendGuard & { checkBeforeAuthorization?: boolean };
 const skippedSend = Symbol('skipped Matrix send');
 
 const disconnectCodes = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
@@ -33,7 +34,7 @@ export class RateLimitedMatrixClient extends MatrixClient {
   syncSucceeded?: () => void;
   diagnosticReport?: typeof reportDiagnostic;
   private readonly retryController = new AbortController();
-  private readonly sendGuards = new WeakMap<object, SendGuard>();
+  private readonly sendGuards = new WeakMap<object, RequestGuard>();
   private readonly disconnectedReads = new WeakSet<object>();
 
   private sends: Promise<unknown> = Promise.resolve();
@@ -46,15 +47,21 @@ export class RateLimitedMatrixClient extends MatrixClient {
     return hasCause(error, cause => this.disconnectedReads.has(cause));
   }
 
-  async sendEncryptedTransaction(room: string, content: object, id: string, authorize: () => Promise<void>): Promise<string> {
+  async sendHandoffTransaction(room: string, content: object, id: string, authorize: () => Promise<void>,
+    stillPending: () => boolean): Promise<string | undefined> {
     await authorize();
+    if (!stillPending()) return;
     if (!await this.crypto?.isRoomEncrypted(room)) throw new PublicError('Case handoffs require encryption.');
     const encrypted = await this.crypto.encryptRoomEvent(room, 'm.room.message', content);
-    this.sendGuards.set(encrypted, { authorize, stillPending: () => true });
+    // Even a recovered handoff receipt requires current access to both rooms.
+    this.sendGuards.set(encrypted, { authorize, stillPending, checkBeforeAuthorization: false });
     try {
       const result = await this.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
         + '/send/m.room.encrypted/' + encodeURIComponent(id), null, encrypted);
       return result.event_id;
+    } catch (error) {
+      if (error === skippedSend) return;
+      throw error;
     } finally { this.sendGuards.delete(encrypted); }
   }
 
@@ -129,12 +136,12 @@ export class RateLimitedMatrixClient extends MatrixClient {
     return delay(ms, undefined, { signal: this.retryController.signal });
   }
 
-  private async retryRequest(args: Parameters<MatrixClient['doRequest']>, sync: boolean, guard?: SendGuard): Promise<any> {
+  private async retryRequest(args: Parameters<MatrixClient['doRequest']>, sync: boolean, guard?: RequestGuard): Promise<any> {
     let waited = 0, disconnects = 0;
     for (let attempt = 0; ; attempt++) {
       this.retryController.signal.throwIfAborted();
       if (guard) {
-        if (!guard.stillPending()) throw skippedSend;
+        if (guard.checkBeforeAuthorization !== false && !guard.stillPending()) throw skippedSend;
         await guard.authorize();
         this.retryController.signal.throwIfAborted();
         if (!guard.stillPending()) throw skippedSend;

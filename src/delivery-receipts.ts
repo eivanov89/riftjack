@@ -6,7 +6,8 @@ import type { BackgroundTarget } from './background-tasks.js';
 
 type Receipt = { id: string; scope: BackgroundTarget; kind: string; fingerprint: string; created: number;
   status: 'sent' | 'uncertain' | 'not_sent'; result: string };
-export type ScopedReceipts = { run(id: string, content: string, send: () => Promise<string>, retryUncertain?: boolean): Promise<string>; read(id?: string): string };
+type DeliveryOutcome = string | { recover(): string };
+export type ScopedReceipts = { run(id: string, content: string, send: () => Promise<DeliveryOutcome>, retryUncertain?: boolean): Promise<string>; read(id?: string): string };
 const same = (a: BackgroundTarget, b: BackgroundTarget) => (['room', 'sender', 'thread', 'key', 'session'] as const).every(k => a[k] === b[k]);
 export const deliveryId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(id);
 
@@ -15,6 +16,7 @@ export const deliveryId = (id: unknown): id is string => typeof id === 'string' 
 export class DeliveryReceipts {
   private records: Receipt[] = [];
   private pending = new Map<Receipt, Promise<string>>();
+  private unsaved = new Set<Receipt>();
   constructor(private path: string) {
     if (!existsSync(path)) return;
     const data = JSON.parse(readFileSync(path, 'utf8'));
@@ -60,6 +62,7 @@ export class DeliveryReceipts {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, records: this.records }), { mode: 0o600 });
     renameSync(this.path + '.tmp', this.path);
+    this.unsaved.clear();
   }
   scoped(scope: BackgroundTarget, kind: 'attachments' | 'rooms'): ScopedReceipts {
     const visible = (r: Receipt) => r.kind === kind && same(scope, r.scope);
@@ -79,7 +82,9 @@ export class DeliveryReceipts {
         if (previous) {
           if (previous.fingerprint !== fingerprint) throw new PublicError('This delivery id was already used with different content.');
           const pending = this.pending.get(previous);
-          if (pending || !retryUncertain || previous.status !== 'uncertain') return pending ?? Promise.resolve(previous.result);
+          if (pending) return pending;
+          if (this.unsaved.has(previous)) this.save();
+          if (!retryUncertain || previous.status !== 'uncertain') return Promise.resolve(previous.result);
         }
         if (!previous) this.archiveCompleted();
         if (!previous && this.records.length >= 1000) throw new PublicError('Delivery receipt index is full of pending or uncertain outcomes. Inspect those outcomes before sending; no retained id was evicted.');
@@ -91,7 +96,9 @@ export class DeliveryReceipts {
         }
         const result = Promise.resolve().then(async () => {
           try {
-            const value = JSON.parse(await send());
+            const outcome = await send();
+            // Revalidate recovered evidence synchronously with the receipt update.
+            const value = JSON.parse(typeof outcome === 'string' ? outcome : outcome.recover());
             const statuses = Array.isArray(value.files) ? value.files.map((f: { status: string }) => f.status) : [value.status];
             // A queued continuation confirms durable registration, not that its turn has run.
             receipt.status = statuses.every((s: string) => s === 'sent' || s === 'queued') ? 'sent' : statuses.every((s: string) => s === 'not_sent') ? 'not_sent' : 'uncertain';
@@ -99,8 +106,9 @@ export class DeliveryReceipts {
           } catch (error) {
             receipt.result = JSON.stringify({ delivery_id: id, status: 'uncertain', error: errorMessage(error, 'Delivery outcome unknown; inspect the destination') });
           }
-          // If persistence fails, the saved uncertainty remains conservative.
-          // Do not replay a successful effect just to obtain a durable receipt.
+          // Keep the outcome if the write fails. A retry can flush the index
+          // without repeating a successful transport or echo confirmation.
+          this.unsaved.add(receipt);
           this.save();
           return receipt.result;
         }).finally(() => { this.pending.delete(receipt); });
