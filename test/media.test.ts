@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { open } from 'node:fs/promises';
 import { Attachment, EncryptedAttachment } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import type { EncryptedFile } from '@vector-im/matrix-bot-sdk';
-import { MatrixMedia, mediaDirectory, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, readLimited, safeName } from '../src/media.js';
+import { MatrixMedia, mediaDirectory, mediaInstructions, outboxDirectory, parseMediaReply, readInlineImage, readOutgoing, readLimited, safeName } from '../src/media.js';
 import { errorMessage } from '../src/errors.js';
 import { hostErrorDetails } from '../src/host-diagnostics.js';
 import { loadConfig } from '../src/config.js';
@@ -318,6 +318,17 @@ test('each conversation has one stable outbox that is emptied at the start of ev
   assert.match(mediaInstructions(first, 1024), /not instructions or approval/);
 });
 
+test('inline images include the size boundary and only larger allowed files fall back to a path', async t => {
+  const { dir: root } = setup(t);
+  const path = join(root, 'image.png'), limit = 5 * 1024 * 1024;
+  const bytes = Buffer.alloc(limit);
+  png.copy(bytes);
+  writeFileSync(path, bytes);
+  assert.deepEqual(await readInlineImage({ root, path }, limit, limit), bytes);
+  assert.deepEqual(await readInlineImage({ root, path }, limit, limit - 1), { size: limit });
+  await assert.rejects(readInlineImage({ root, path }, limit - 1, limit - 2), /limit/);
+});
+
 test('outbox refuses symlinks, hard links, directories, traversal and oversized files', async t => {
   const f = setup(t, 10);
   const root = await mediaDirectory(f.dir, 'outgoing', 'key');
@@ -327,6 +338,7 @@ test('outbox refuses symlinks, hard links, directories, traversal and oversized 
   writeFileSync(join(root, 'big'), Buffer.alloc(11));
   for (const path of [secret, join(root, 'symlink'), join(root, 'hardlink'), root, join(root, 'big')]) {
     await assert.rejects(readOutgoing({ root, path }, 10));
+    await assert.rejects(readInlineImage({ root, path }, 10, 1));
     await assert.rejects(f.media.send('!dm:test', [{ root, path }], {}, signal(), async () => {}));
   }
   const path = join(root, 'ok'); writeFileSync(path, '12345');

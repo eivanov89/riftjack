@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Large images sent to Claude
+
+An image over 5 MiB no longer blocks your message to Claude. Within the
+configured attachment limit, Riftjack keeps the original and gives Claude
+its local path and size. Smaller images still appear inline.
+
 ## Missing attachments
 
 If a file is missing from a final reply, Riftjack asks the same agent once

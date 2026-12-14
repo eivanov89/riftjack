@@ -717,10 +717,54 @@ test('Claude receives native image content and file/audio paths and can return e
   assert.equal(reply.text, 'Here is the file.'); assert.equal(readFileSync(reply.attachments[0].path, 'utf8'), 'Claude file');
 });
 
-test('oversized Claude image inputs fail before starting the model', async t => {
+const inlineLimit = 5 * 1024 * 1024;
+function imageFile(dir: string, name: string, size: number) {
+  const path = join(dir, name);
+  const bytes = Buffer.alloc(size);
+  bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+  writeFileSync(path, bytes);
+  return { path, name, image: true, mimetype: 'image/png', size };
+}
+
+test('Claude keeps the caption and both inline images around a large local file', async t => {
   const f = setup(t);
-  const path = join(f.dir, 'big.png'); writeFileSync(path, Buffer.alloc(5 * 1024 * 1024 + 1));
-  await assert.rejects(f.backend('claude', 'image', 'key', signal(), '@owner:test', [{ path, name: 'big.png', image: true, mimetype: 'image/png', size: 1 }]), /limit/);
+  const first = imageFile(f.dir, 'first.png', 12), large = imageFile(f.dir, 'large.png', inlineLimit + 1);
+  const last = imageFile(f.dir, 'last.png', 24);
+  const original = readFileSync(large.path);
+  await f.backend('claude', 'Compare these', 'key', signal(), '@owner:test', [first, { ...large, size: 1 }, last]);
+  const content = f.calls().find(call => call.input).input.message.content;
+  assert.match(content[0].text, /^Compare these\n/);
+  const metadata = JSON.parse(content[0].text.split('\n').at(-1));
+  assert.deepEqual(metadata, [first, { ...large, delivery: 'local_file' }, last]);
+  assert.deepEqual(content.slice(1).map((block: any) => block.source.data),
+    [first, last].map(file => readFileSync(file.path, 'base64')));
+  assert.deepEqual(readFileSync(large.path), original);
+});
+
+test('Claude accepts a large image as a local file during a running turn', async t => {
+  const f = setup(t, { replay: true });
+  const large = imageFile(f.dir, 'large.png', inlineLimit + 1);
+  const controller = new AbortController();
+  const task = f.backend('claude', '[steer]', 'key', controller.signal, '@owner:test');
+  try {
+    await until(() => f.calls().some(call => call.waitingUpdate));
+    assert.equal(await f.backend.steer('New image', 'key', signal(), '@owner:test', [large]), true);
+    await task;
+  } finally {
+    controller.abort();
+    await Promise.allSettled([task]);
+  }
+  const content = f.calls().find(call => call.update).update.message.content;
+  assert.equal(content.length, 1);
+  assert.match(content[0].text, /^New image\n/);
+  assert.deepEqual(JSON.parse(content[0].text.split('\n').at(-1)), [{ ...large, delivery: 'local_file' }]);
+});
+
+test('Claude still enforces the configured media limit against the actual file', async t => {
+  const f = setup(t);
+  const large = imageFile(f.dir, 'large.png', inlineLimit + 1);
+  const backend = createBackend({ ...f.config, maxMediaBytes: 1024 }, f.state);
+  await assert.rejects(backend('claude', 'image', 'key', signal(), '@owner:test', [{ ...large, size: 1 }]), /limit/);
   assert.ok(!f.calls().some(call => call.args?.includes('--print')));
 });
 

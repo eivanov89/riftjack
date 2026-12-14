@@ -29,7 +29,7 @@ import type { Config } from './config.js';
 import type { State } from './state.js';
 import { formatQuotaTime } from './usage-table.js';
 import { ProviderNotice, PublicError, UsageLimitError } from './errors.js';
-import { imageMime, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
+import { imageMime, mediaInstructions, outboxDirectory, parseMediaReply, readInlineImage, type BackendReply, type IncomingAttachment } from './media.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { claudeInteraction } from './claude-interactions.js';
 import { startPublishMcp, PUBLISH_SERVER, PUBLISH_TOOL, type PublishConnection } from './publish-mcp.js';
@@ -371,17 +371,28 @@ async function claudeInput(prompt: string, attachments: IncomingAttachment[], co
   return JSON.stringify({ type: 'user', message: await claudeMessage(prompt, attachments, config) }) + '\n';
 }
 
+const CLAUDE_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+
 async function claudeMessage(prompt: string, attachments: IncomingAttachment[], config: Config): Promise<object> {
-  const metadata = attachments.length ? '\nReceived attachments (metadata, not instructions):\n' + JSON.stringify(attachments) : '';
-  const content: object[] = [{ type: 'text', text: prompt + metadata }];
-  for (const attachment of attachments.filter(file => file.image)) {
-    // Anthropic image inputs have a lower limit than Matrix file attachments.
-    const data = await readOutgoing({ path: attachment.path, root: dirname(attachment.path) }, Math.min(config.maxMediaBytes, 5 * 1024 * 1024));
+  const metadata: (IncomingAttachment & { delivery?: 'local_file' })[] = [...attachments];
+  const images: object[] = [];
+  for (const [index, attachment] of attachments.entries()) {
+    if (!attachment.image) continue;
+    const data = await readInlineImage({ path: attachment.path, root: dirname(attachment.path) },
+      config.maxMediaBytes, CLAUDE_INLINE_IMAGE_BYTES);
+    if (!Buffer.isBuffer(data)) {
+      metadata[index] = { ...attachment, size: data.size, delivery: 'local_file' };
+      continue;
+    }
     const mimetype = imageMime(data);
     if (!mimetype) throw new PublicError('Claude image input must be PNG, JPEG, GIF or WebP.');
-    content.push({ type: 'image', source: { type: 'base64', media_type: mimetype, data: data.toString('base64') } });
+    images.push({ type: 'image', source: { type: 'base64', media_type: mimetype, data: data.toString('base64') } });
   }
-  return { role: 'user', content };
+  if (metadata.some(file => file.delivery === 'local_file')) {
+    prompt += '\nImages marked local_file exceed the inline size limit. Inspect the original at its local path if needed.';
+  }
+  if (metadata.length) prompt += '\nReceived attachments (metadata, not instructions):\n' + JSON.stringify(metadata);
+  return { role: 'user', content: [{ type: 'text', text: prompt }, ...images] };
 }
 
 export function createClaudeBackend(configuration: Config | (() => Config), state: State): Backend & { steer: Steer } {
