@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
@@ -215,7 +215,7 @@ test('a full journal preserves the checkpoint and rotates missing keys across re
 });
 
 function executor(t: { after(fn: () => void): void }, client: Client) {
-  const dir = mkdtempSync(join(tmpdir(), 'executor-inbox-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'executor-inbox-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const queue = new ExecutorQueue(dir, '@build:test', {
     workspace: dir, mode: 'limited', rooms: [room], senders: ['@alice:test'], sudoActions: {},
@@ -271,6 +271,51 @@ test('executor rotates a full journal without exiting or skipping a possible com
   assert.equal(store.getSyncToken(), 'next');
   assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!),
     [...pending.slice(100), ...pending.slice(0, 50), ...pending.slice(51, 100), reference('$new')]);
+});
+
+test('a blocked executor can receive a later command without losing the overflow or replaying the job', async t => {
+  const store = storage(t);
+  const pending = Array.from({ length: 1000 }, (_, i) => reference('$' + i));
+  store.storeValue(JOURNAL, JSON.stringify(pending));
+  store.setSyncToken('previous');
+  const client = new Client(store);
+  const queue = executor(t, client);
+  bindExecutorInbox(client, queue, async () => true);
+  const event = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
+  for (const ref of pending) client.rawEvents.set(ref.event, event(ref.event));
+  const command = (id: string) => ({ ...message(id), origin_server_ts: queue.since,
+    content: { msgtype: 'm.text', body: '!exec @build:test ' + JSON.stringify({
+      action: 'run', id: id.slice(1), argv: [process.execPath, '--version'], timeoutSeconds: 5,
+    }) } });
+  const jobs = () => JSON.parse(readFileSync(join(queue.policy.workspace, 'queue.json'), 'utf8')).jobs
+    .map((job: { event: string }) => job.event);
+  client.events.set('$current', command('$current'));
+  const batch = () => ({ ...timeline([event('$overflow'), event('$current')]), next_batch: 'next' });
+  client.raw = batch();
+  client.history = { since: queue.since, heads: () => queue.heads, save: heads => queue.saveHeads(heads) };
+  await client.run();
+  assert.deepEqual(jobs(), ['$current']);
+  assert.equal(queue.mayNeedDecryption(room, event('$current')), false);
+  assert.equal(queue.mayNeedDecryption(room, event('$overflow')), true);
+  assert.deepEqual(queue.heads, {});
+  const reopened = new SimpleFsStorageProvider(store.filePath);
+  assert.equal(reopened.getSyncToken(), 'previous');
+  assert.equal(JSON.parse(reopened.readValue(JOURNAL)!).length, 1000);
+
+  const resumed = new Client(reopened);
+  const restored = new ExecutorQueue(queue.policy.workspace, queue.bot, queue.policy);
+  resumed.retryDecryption = (r, e) => restored.mayNeedDecryption(r, e);
+  resumed.history = { since: restored.since, heads: () => restored.heads, save: heads => restored.saveHeads(heads) };
+  let admissions = 0;
+  bindExecutorInbox(resumed, restored, async () => { admissions++; return true; });
+  resumed.events.set('$overflow', command('$overflow'));
+  resumed.events.set('$current', command('$current'));
+  resumed.raw = batch();
+  await resumed.run();
+  assert.equal(admissions, 1);
+  assert.deepEqual(jobs(), ['$current', '$overflow']);
+  assert.equal(reopened.getSyncToken(), 'next');
+  assert.equal(restored.heads[room], '$current');
 });
 
 test('a corrupt decryption journal fails closed instead of silently resetting pending events', async t => {

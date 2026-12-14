@@ -101,10 +101,22 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       retried = true;
       await this.retryFailedDecryptions(emit);
     };
+    let overflow: DecryptionJournalFull | undefined;
     await super.processSync(raw, async (type, ...args) => {
-      if (type === 'room.failed_decryption') await this.rememberFailedDecryption(args[0], args[1], retry);
+      if (type === 'room.failed_decryption' && !overflow) {
+        try {
+          await this.rememberFailedDecryption(args[0], args[1], retry);
+        } catch (error) {
+          if (!this.retryDecryption || !(error instanceof DecryptionJournalFull)) throw error;
+          // Only the executor deduplicates admitted commands by event ID.
+          // Finish this timeline so an old missing key cannot block a live
+          // command. Keep both the room heads and sync token for replay.
+          overflow = error;
+        }
+      }
       await emit(type, ...args);
     });
+    if (overflow) throw overflow;
     // The SDK processes to-device room keys before room timelines. Also retry
     // on the first sync after restart, when the key may already be stored.
     if (pendingBefore || raw?.to_device?.events?.length) await retry();
