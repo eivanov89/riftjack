@@ -5,7 +5,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, sta
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { saveJson, syncDirectory } from '../scripts/executor-storage.mjs';
-import { executorOperation, type ExecutorObservation, type ExecutorOperation, parseExecutorRequest, type ExecutorPolicy, type RunRequest } from './executor-protocol.js';
+import { executorDetailLimit, executorOperation, type ExecutorObservation, type ExecutorOperation, parseExecutorRequest, type ExecutorPolicy, type RunRequest } from './executor-protocol.js';
 
 export type ExecutorEvent = { type?: string; sender?: string; event_id?: string; origin_server_ts?: number;
   content?: { msgtype?: string; body?: string; 'riftjack.executor_request'?: unknown; 'm.relates_to'?: { rel_type?: string } } };
@@ -79,7 +79,9 @@ export class ExecutorQueue {
       ? `Executor journal: ${this.data.jobs.length}/${jobLimit} jobs, ${events}/${eventLimit} control messages, ${replies}/${replyLimit} pending replies.` : '';
     if (!job) {
       const suffix = warning ? ' ' + warning : '';
-      return { ...meta, state: 'rejected', detail: body.slice(0, 500 - suffix.length) + suffix };
+      // A split surrogate pair would make the encrypted observation unreadable.
+      const reason = body.slice(0, executorDetailLimit - suffix.length).replace(/[\uD800-\uDBFF]$/, '');
+      return { ...meta, state: 'rejected', detail: reason + suffix };
     }
     const result: ExecutorObservation = { ...meta, state: job.state, code: job.result?.code, signal: job.result?.signal };
     if (warning) result.detail = warning;

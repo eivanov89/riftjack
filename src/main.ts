@@ -1,6 +1,6 @@
 import { CASE_HANDOFF, CaseHandoffs, linkedCaseNotices } from './case-handoffs.js';
 import { ExecutorJobs } from './executor-jobs.js';
-import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
+import { checkExecutorJournals, executorFileOutsideWorkspace, executorJournalFile, isExecutorBot, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, transportConfiguration } from './diagnostics.js';
 import { linkedToolConversation } from './tool-conversation.js';
@@ -85,6 +85,14 @@ function diagnostics(error: unknown, operation = 'connector', bot?: string) {
   reportDiagnostic(error, { operation, bot });
 }
 
+function botDirectory(dataDir: string, userId: string) {
+  return join(dataDir, 'bots', createHash('sha256').update(userId).digest('hex'));
+}
+
+function botStores(dataDir: string, accounts: Account[]) {
+  return accounts.map(a => ({ dir: botDirectory(dataDir, a.userId), kind: a.kind, userId: a.userId }));
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length > 1 || args.some(arg => !['--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
@@ -96,14 +104,23 @@ async function main() {
   let handoffs: CaseHandoffs | undefined;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
+  let checkedStores = new Set<string>();
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
     handoffs = CaseHandoffs.load(config.dataDir);
     handoffs?.assertOutsideWorkspace(config.workspace);
-    if ((config.executorClientsFile || handoffs) && existsSync(accountFile)) {
-      for (const account of new Accounts(accountFile).list()) {
-        if (!account.workspace) continue;
+    if (existsSync(accountFile)) {
+      const saved = new Accounts(accountFile).list();
+      const stores = botStores(config.dataDir, saved);
+      const layout = checkExecutorJournals(config.dataDir, stores);
+      checkedStores = layout.checked;
+      if (layout.unavailable.size) {
+        const affected = stores.filter(store => layout.unavailable.has(store.dir)).map(store => store.userId);
+        console.warn(`Executor layout check incomplete. The connector will retry unavailable stores individually for ${affected.join(', ')}.`);
+      }
+      for (const account of saved) {
+        if (!account.workspace || (!config.executorClientsFile && !handoffs)) continue;
         let workspace: string;
         try { workspace = resolveWorkspace(account.workspace, config.workspace); }
         catch (error) {
@@ -331,6 +348,9 @@ async function main() {
   }
 
   async function connectAccount(account: Account, resources: StartupResources) {
+    // Consume the startup check even if a workspace or store fails to open.
+    const dir = botDirectory(config.dataDir, account.userId);
+    const checked = checkedStores.delete(dir);
     // Startup phase durations, logged once the bot is online.
     const startedAt = performance.now(), phases: Record<string, number> = {};
     let phaseStart = startedAt;
@@ -340,8 +360,9 @@ async function main() {
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
-    const dir = join(config.dataDir, 'bots', createHash('sha256').update(account.userId).digest('hex'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Check retries and newly created stores before their first write.
+    if (!checked) checkExecutorJournals(config.dataDir, botStores(config.dataDir, accounts.list()), dir);
     const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
@@ -390,9 +411,9 @@ async function main() {
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
     const policy = executorPolicies.get(account.userId);
-    const executorFile = join(dir, 'executor-jobs.json');
-    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
-      ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
+    const executorFile = executorJournalFile(dir);
+    const executor = isExecutorBot(account.kind) && background
+      ? ExecutorJobs.open(linkedAgent ? 'linked' : 'independent', executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
         dmAllowed: target => strictDM(target.room, target.sender),

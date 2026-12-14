@@ -7,7 +7,8 @@ test('scan and delivery persistence failures both reach the pump caller without 
   // Use a separate process so Node's unhandled-rejection policy is exercised.
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
     import { BackgroundTasks } from ${JSON.stringify(new URL('../src/background-tasks.ts', import.meta.url).href)};
-    import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+    import { failJournalSave } from ${JSON.stringify(new URL('./fixtures/journal-failure.ts', import.meta.url).href)};
+    import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
     import { join } from 'node:path';
     import { tmpdir } from 'node:os';
     const root = mkdtempSync(join(tmpdir(), 'background-pump-failure-'));
@@ -21,12 +22,12 @@ test('scan and delivery persistence failures both reach the pump caller without 
       }
       // The first watch schedules delivery; cancelling the second fails during
       // the scan. The scheduled delivery then fails to save its own snapshot.
-      mkdirSync(file + '.tmp');
+      const restore = failJournalSave(file);
       let caught;
       try {
         await queue.pump({ valid: target => target.room === '!first:example.com',
           deliver: async () => { throw new Error('Delivery must not start without a saved snapshot'); }, report: () => {} });
-      } catch (error) { caught = error; }
+      } catch (error) { caught = error; } finally { restore(); }
       await new Promise(resolve => setImmediate(resolve));
       console.log(JSON.stringify({ aggregate: caught instanceof AggregateError,
         codes: (caught?.errors ?? [caught]).map(error => error?.code) }));

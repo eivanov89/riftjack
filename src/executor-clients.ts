@@ -1,11 +1,92 @@
-import { readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { validId } from './executor-protocol.js';
 
 export type ExecutorRoute = { alias: string; recipient: string; room: string };
 export type ExecutorClientPolicy = { routes: Map<string, ExecutorRoute>; users: string[]; default?: string };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const user = (v: unknown): v is string => typeof v === 'string' && /^@[^\s:]+:\S+$/.test(v);
+
+export const executorJournalFile = (dir: string) => join(dir, 'executor-jobs.json');
+export const retiredExecutorFile = (journal: string) => journal + '.retired';
+export const isExecutorBot = (kind: string): kind is 'codex' | 'claude' => kind === 'codex' || kind === 'claude';
+
+// Other connector stores can replace their files and scratch names before a
+// bot starts. Check every executor link before any of those writers run.
+export function checkExecutorJournals(dataDir: string, bots: { dir: string; kind: string }[], starting?: string) {
+  const identity = (entry: { dev: bigint; ino: bigint }) => `${entry.dev}:${entry.ino}`;
+  const unavailable = new Set<string>(), checked = new Set<string>();
+  // During a retry the returning account must be readable, and only
+  // conflicts involving it block its start.
+  const relevant = (dir: string, other?: string) => !starting || starting === dir || starting === other;
+  function probe<T>(dir: string, read: () => T, required = false) {
+    try { return read(); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      // A dangling file link is a layout error. A temporary access failure
+      // leaves this store unchecked until it can be inspected on startup.
+      if (!code || starting === dir || (required && !starting && ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(code))) throw error;
+      unavailable.add(dir);
+    }
+  }
+  // An executor bot's store also holds its notification queue. Even a bot
+  // without executor support can rewrite that queue if it shares the store.
+  const managed = new Map([[identity(statSync(dataDir, { bigint: true })), { executor: false }]]);
+  let startingRoot: string | undefined;
+  for (const { dir, kind } of bots) {
+    const root = probe(dir, () => statSync(dir, { bigint: true, throwIfNoEntry: false }));
+    if (!root) {
+      // A fresh bot need not have a directory yet. Never cache absence as a
+      // successful check, including a symlink whose target may return later.
+      if (probe(dir, () => lstatSync(dir, { throwIfNoEntry: false }))) unavailable.add(dir);
+      continue;
+    }
+    if (!root.isDirectory()) continue;
+    const id = identity(root);
+    if (dir === starting) startingRoot = id;
+    const owner = managed.get(id);
+    const executor = isExecutorBot(kind) || !!owner?.executor;
+    if (owner && executor && (!starting || startingRoot === id)) {
+      throw Error('Use a separate store directory for each executor bot.');
+    }
+    managed.set(id, { executor });
+    checked.add(dir);
+  }
+  const files = new Map<string, string>();
+  for (const { dir, kind } of bots) {
+    if (!isExecutorBot(kind)) continue;
+    const journal = executorJournalFile(dir);
+    for (let path of [journal, retiredExecutorFile(journal)]) {
+      let entry = probe(dir, () => lstatSync(path, { bigint: true, throwIfNoEntry: false }));
+      if (!entry) continue;
+      for (;;) {
+        const id = identity(entry);
+        const owner = files.get(id);
+        if (entry.nlink !== 1n || owner || (!entry.isFile() && !entry.isSymbolicLink())) {
+          if (!relevant(dir, owner)) break;
+          throw Error('Use a separate regular file for each executor journal and retired ledger.');
+        }
+        files.set(id, dir);
+        if (entry.isFile()) break;
+        // Check intermediate links too. Preserve '..' after directory links for the kernel.
+        const link = probe(dir, () => {
+          const next = readlinkSync(path);
+          const target = isAbsolute(next) ? next : dirname(path) + sep + next;
+          return { target, parent: identity(statSync(dirname(target), { bigint: true })) };
+        }, true);
+        if (!link) break;
+        if (managed.has(link.parent) && (relevant(dir) || startingRoot === link.parent)) {
+          throw Error('Relocate executor files to a dedicated directory. Do not place them directly in DATA_DIR or a bot store directory.');
+        }
+        path = link.target;
+        entry = probe(dir, () => lstatSync(path, { bigint: true }), true);
+        if (!entry) break;
+      }
+    }
+  }
+  for (const dir of unavailable) checked.delete(dir);
+  return { unavailable, checked };
+}
 
 export function executorFileOutsideWorkspace(file: string, workspace: string) {
   const root = realpathSync(workspace);

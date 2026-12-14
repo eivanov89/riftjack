@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { realpathSync, renameSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, realpathSync, renameSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,15 +13,21 @@ import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { Bridge, sessionKey } from '../src/bridge.js';
 import { BackgroundTasks } from '../src/background-tasks.js';
 import { State } from '../src/state.js';
+import { CONFIG_EXIT_CODE } from '../src/restart.js';
 import { ExecutorJobs, type ExecutorClientTransport } from '../src/executor-jobs.js';
-import { loadExecutorClients } from '../src/executor-clients.js';
+import { checkExecutorJournals, loadExecutorClients } from '../src/executor-clients.js';
 import { executorCrypto } from './fixtures/executor-crypto.js';
 import { executorObservation } from '../src/executor-protocol.js';
 import { ExecutorQueue, type ExecutorPost } from '../src/executor-queue.js';
 
 const human = '@alice:example.com', host = '@executor:example.com';
 const bot = '@builder:example.com', room = '!build:example.com';
-const origin = { room: '!dm:example.com', sender: human, key: 'conversation', thread: '$thread', session: 'native', event: '$input' };
+function jobOrigin(thread?: string) {
+  const room = '!dm:example.com';
+  const key = sessionKey(room, { sender: human, content: thread ? { 'm.relates_to': { rel_type: 'm.thread', event_id: thread } } : {} });
+  return { room, sender: human, key, thread, session: 'native', event: '$input' };
+}
+const origin = jobOrigin('$thread');
 const run = { action: 'run', request_id: 'compile', argv: ['/bin/echo', 'hello'] };
 function setup(t: TestContext) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'executor-client-')));
@@ -37,7 +45,7 @@ function setup(t: TestContext) {
     notify: (id, target, text) => { if (failNotify) throw Error('disk full'); notices.push({ id, target: target as typeof origin, text }); },
   };
   const open = () => new ExecutorJobs(join(dir, 'jobs.json'), bot, 'codex', policy, human, io);
-  return { dir, file, config, workspace, open, sent, notices, io, revoke: () => { allowed = false; }, failNotify: (v: boolean) => { failNotify = v; } };
+  return { dir, file, config, policy, workspace, open, sent, notices, io, revoke: () => { allowed = false; }, failNotify: (v: boolean) => { failNotify = v; } };
 }
 test('configuration validates fixed routes and protects policy from workspace edits', t => {
   const f = setup(t);
@@ -495,21 +503,179 @@ test('a pending restart blocks outgoing jobs and retains incoming completions ac
   assert.equal(resumed, true);
 });
 
-test('connector startup isolates execution rooms and persists decrypted completions during a pending restart', t => {
+function connector(t: TestContext) {
   const f = setup(t), data = join(f.dir, 'data');
   mkdirSync(data);
-  writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture', roomId: origin.room }]));
-  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', new URL('./fixtures/executor-job-routing.ts', import.meta.url).href,
-    fileURLToPath(new URL('../src/main.ts', import.meta.url))], { cwd: f.dir, encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL',
-    env: { PATH: process.env.PATH, HOME: f.dir, DATA_DIR: data, EXECUTOR_CLIENTS_FILE: f.file, RIFTJACK_WORKSPACE: f.workspace,
+  const account = { userId: bot, kind: 'codex', name: 'Builder', accessToken: 'fixture', roomId: origin.room };
+  writeFileSync(join(data, 'accounts.json'), JSON.stringify([account]));
+  const botDir = (id: string) => join(data, 'bots', createHash('sha256').update(id).digest('hex'));
+  const dir = botDir(bot);
+  mkdirSync(dir, { recursive: true });
+  const start = (policy?: string, ...args: string[]) => spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import', new URL('./fixtures/executor-job-routing.ts', import.meta.url).href,
+    fileURLToPath(new URL('../src/main.ts', import.meta.url)), ...args], { cwd: f.dir, encoding: 'utf8', timeout: 15000, killSignal: 'SIGKILL',
+    env: { PATH: process.env.PATH, HOME: f.dir, DATA_DIR: data, EXECUTOR_CLIENTS_FILE: policy, RIFTJACK_WORKSPACE: f.workspace,
       MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: human, MATRIX_CONNECTOR_SUPERVISED: '1', WORKER_PORT: '8788' } });
+  return { account, dir, data, botDir, start, file: f.file, workspace: f.workspace };
+}
+
+test('connector startup protects a relocated retired ledger before the first session write without a policy', t => {
+  const f = connector(t), target = join(f.data, 'sessions.json.tmp'), link = join(f.dir, 'executor-jobs.json.retired');
+  const ledger = JSON.stringify([{ id: 'old', requestId: run.request_id, origin, outcome: 'succeeded', generation: 'previous' }]);
+  writeFileSync(target, ledger);
+  symlinkSync(f.data, join(f.workspace, 'alias'));
+  symlinkSync(join(f.workspace, 'alias', 'sessions.json.tmp'), link);
+  const result = f.start();
+  assert.equal(existsSync(join(f.data, 'sessions.json')), false);
+  assert.equal(realpathSync.native(link), target);
+  assert.equal(readFileSync(link, 'utf8'), ledger);
+  assert.ifError(result.error);
+  assert.equal(result.status, CONFIG_EXIT_CODE, result.stderr);
+});
+
+test('executor bots cannot share an empty store before their journals exist', t => {
+  const f = connector(t), other = { ...f.account, userId: '@other:example.com', kind: 'claude' };
+  writeFileSync(join(f.data, 'accounts.json'), JSON.stringify([f.account, other]));
+  const alias = f.botDir(other.userId), third = f.botDir('@third:example.com');
+  symlinkSync(f.dir, alias);
+  mkdirSync(third);
+  const result = f.start(undefined, '--check-config');
+  assert.ifError(result.error);
+  assert.equal(result.status, CONFIG_EXIT_CODE, result.stderr);
+  const bots = [{ dir: f.dir, kind: 'codex' }, { dir: alias, kind: 'claude' }, { dir: third, kind: 'codex' }];
+  assert.throws(() => checkExecutorJournals(f.data, bots, f.dir));
+  assert.throws(() => checkExecutorJournals(f.data, bots, alias));
+  assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, third));
+});
+
+test('a different bot kind cannot share the store that delivers executor notifications', t => {
+  const f = connector(t), pi = f.botDir('@pi:example.com'), third = f.botDir('@third:example.com');
+  symlinkSync(f.dir, pi);
+  mkdirSync(third);
+  const bots = [{ dir: f.dir, kind: 'codex' }, { dir: pi, kind: 'pi' }, { dir: third, kind: 'claude' }];
+  for (const order of [bots, [...bots].reverse()]) {
+    assert.throws(() => checkExecutorJournals(f.data, order));
+    assert.throws(() => checkExecutorJournals(f.data, order, pi));
+    assert.throws(() => checkExecutorJournals(f.data, order, f.dir));
+    assert.doesNotThrow(() => checkExecutorJournals(f.data, order, third));
+  }
+});
+
+test('offline configuration rejects a relocated executor journal in another bot store', t => {
+  const f = connector(t), other = '@other:example.com';
+  writeFileSync(join(f.data, 'accounts.json'), JSON.stringify([f.account, { ...f.account, userId: other, kind: 'claude' }]));
+  mkdirSync(f.botDir(other));
+  const target = join(f.botDir(other), 'run-journal.json.tmp');
+  writeFileSync(target, JSON.stringify({ version: 1, jobs: [] }));
+  symlinkSync(target, join(f.dir, 'executor-jobs.json'));
+  const result = f.start(undefined, '--check-config');
+  assert.equal(result.status, CONFIG_EXIT_CODE, result.stderr);
+  assert.match(result.stderr, /DATA_DIR/);
+});
+
+test('connector startup isolates execution rooms and persists decrypted completions during a pending restart', t => {
+  const f = connector(t), dir = f.dir;
+  const target = join(f.data, '..', 'jobs.tmp');
+  writeFileSync(target, '[]');
+  symlinkSync(target, join(dir, 'executor-jobs.json.retired'));
+  const result = f.start(f.file);
   assert.ifError(result.error);
   assert.equal(result.status, 75, result.stderr);
-  const dir = join(data, 'bots', createHash('sha256').update(bot).digest('hex'));
   const jobs = JSON.parse(readFileSync(join(dir, 'executor-jobs.json'), 'utf8')).jobs;
   assert.deepEqual(jobs.map((job: { observation?: { state: string } }) => job.observation?.state), ['succeeded']);
   const background = JSON.parse(readFileSync(join(dir, 'background-tasks.json'), 'utf8'));
   assert.deepEqual(background.watches.map((w: typeof origin) => [w.room, w.thread, w.session]), [[origin.room, origin.thread, origin.session]]);
+});
+
+for (const kind of ['codex', 'claude', 'grok']) {
+  test('offline checks defer an unavailable ' + kind + ' store and still check visible executor links', t => {
+    const f = connector(t), offline = { ...f.account, userId: '@offline:example.com', kind };
+    writeFileSync(join(f.data, 'accounts.json'), JSON.stringify([offline, f.account]));
+    const unavailable = f.botDir(offline.userId);
+    symlinkSync(unavailable, unavailable);
+    const ledger = join(f.dir, 'executor-jobs.json.retired'), target = join(f.data, '..', 'ledger');
+    writeFileSync(target, '[]');
+    if (kind === 'grok') symlinkSync(target, ledger);
+    const result = f.start(undefined, '--check-config');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /unavailable/i);
+    assert.ok(result.stderr.includes(offline.userId));
+    assert.ok(!result.stderr.includes(f.account.userId));
+
+    if (kind === 'grok') rmSync(target);
+    else {
+      const reserved = join(f.data, 'sessions.json.tmp');
+      writeFileSync(reserved, '[]');
+      symlinkSync(reserved, ledger);
+    }
+    const invalid = f.start(undefined, '--check-config');
+    assert.equal(invalid.status, CONFIG_EXIT_CODE, invalid.stderr);
+    assert.match(invalid.stderr, kind === 'grok' ? /ENOENT|dangling/i : /dedicated/);
+  });
+}
+
+test('a temporarily inaccessible ledger target defers its owner without disabling unrelated accounts', t => {
+  const f = connector(t), other = f.botDir('@other:example.com'), third = f.botDir('@third:example.com');
+  const volume = join(other, 'archives');
+  mkdirSync(volume, { recursive: true });
+  mkdirSync(third);
+  const bots = [{ dir: f.dir, kind: 'codex' }, { dir: other, kind: 'claude' }, { dir: third, kind: 'codex' }];
+  writeFileSync(join(volume, 'ledger'), '[]');
+  symlinkSync(join(volume, 'ledger'), join(f.dir, 'executor-jobs.json.retired'));
+  const stat = fs.statSync;
+  const blocked = t.mock.method(fs, 'statSync', new Proxy(stat, {
+    apply(target, self, args) {
+      if (args[0] === volume) throw Object.assign(new Error('Unavailable'), { code: 'EACCES' });
+      return Reflect.apply(target, self, args);
+    },
+  }));
+  syncBuiltinESMExports();
+  try {
+    assert.ok(checkExecutorJournals(f.data, bots).unavailable.has(f.dir));
+    assert.throws(() => checkExecutorJournals(f.data, bots, f.dir), { code: 'EACCES' });
+    assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, third));
+  } finally { blocked.mock.restore(); syncBuiltinESMExports(); }
+  assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, f.dir));
+});
+
+test('a late conflict blocks its participants without blocking an unrelated retry', t => {
+  const f = connector(t), returning = f.botDir('@returning:example.com'), third = f.botDir('@third:example.com');
+  const volume = join(f.dir, 'volume');
+  mkdirSync(volume);
+  mkdirSync(third);
+  const bots = [{ dir: f.dir, kind: 'codex' }, { dir: returning, kind: 'grok' }, { dir: third, kind: 'claude' }];
+  const target = join(volume, 'run-journal.json.tmp');
+  writeFileSync(target, '[]');
+  symlinkSync(target, join(f.dir, 'executor-jobs.json.retired'));
+  symlinkSync(volume, returning);
+  assert.throws(() => checkExecutorJournals(f.data, bots, returning), /dedicated/);
+  assert.throws(() => checkExecutorJournals(f.data, bots, f.dir), /dedicated/);
+  assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, third));
+  rmSync(target);
+  assert.throws(() => checkExecutorJournals(f.data, bots));
+  assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, third));
+});
+
+test('executor relocation checks every file link and keeps bot ledgers independent', t => {
+  const f = connector(t), other = f.botDir('@other:example.com');
+  mkdirSync(other);
+  const check = () => checkExecutorJournals(f.data, [{ dir: f.dir, kind: 'codex' }, { dir: other, kind: 'claude' }]);
+  const volume = join(f.dir, 'volume'), ledger = join(volume, 'ledger');
+  mkdirSync(join(volume, 'current'), { recursive: true });
+  writeFileSync(ledger, '[]');
+  symlinkSync(join(volume, 'current'), join(f.dir, 'link'));
+  symlinkSync('link/../ledger', join(f.dir, 'executor-jobs.json.retired'));
+  const second = join(other, 'executor-jobs.json.retired');
+  assert.doesNotThrow(check);
+  symlinkSync(ledger, second);
+  assert.throws(check, /separate/);
+  rmSync(second);
+  linkSync(ledger, second);
+  assert.throws(check, /separate/);
+  rmSync(second);
+  const scratch = join(f.data, 'sessions.json.tmp');
+  symlinkSync(ledger, scratch);
+  symlinkSync(scratch, second);
+  assert.throws(check, /dedicated/);
 });
 
 test('offline executor config tolerates a missing bot workspace and rejects policy inside an available one', t => {
@@ -528,11 +694,99 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
 });
 
+test('a relocated executor journal keeps its link and uses the original ledger across rotation', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json'), target = join(f.dir, 'volume', 'relocated-jobs.json');
+  const empty = JSON.stringify({ version: 1, jobs: [] });
+  mkdirSync(join(f.dir, 'volume', 'current'), { recursive: true });
+  symlinkSync(join(f.dir, 'volume', 'current'), join(f.dir, 'link'));
+  symlinkSync('link/../relocated-jobs.json', file);
+  const sibling = join(f.dir, 'relocated-jobs.json');
+  writeFileSync(sibling, empty);
+  writeFileSync(target, empty);
+  const admitted = JSON.parse(f.open().call(run, origin));
+  assert.equal(realpathSync.native(file), realpathSync.native(target));
+  assert.equal(readFileSync(sibling, 'utf8'), empty);
+  assert.equal(JSON.parse(readFileSync(target, 'utf8')).jobs[0].id, admitted.job_id);
+  assert.deepEqual(JSON.parse(f.open().call(run, origin)), admitted);
+
+  const old = { id: admitted.job_id, requestId: run.request_id, origin, outcome: 'uncertain', generation: 'previous' };
+  writeFileSync(file + '.retired', JSON.stringify([old]));
+  assert.throws(f.open, /rotation/i);
+  writeFileSync(target, empty);
+  const reopened = f.open();
+  assert.equal(JSON.parse(reopened.call({ action: 'status', job_id: old.id }, origin)).state, 'archived');
+  assert.throws(() => reopened.call(run, { ...origin, session: 'new' }), /archived/);
+});
+
+test('a relocated ledger can occupy the temporary name beside a relocated journal', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json'), target = join(f.dir, 'volume', 'jobs');
+  mkdirSync(join(f.dir, 'volume'));
+  writeFileSync(target, JSON.stringify({ version: 1, jobs: [] }));
+  const old = { id: 'old', requestId: 'earlier', origin, outcome: 'succeeded', generation: 'previous' };
+  writeFileSync(target + '.tmp', JSON.stringify([old]));
+  symlinkSync(target, file);
+  symlinkSync(target + '.tmp', file + '.retired');
+  const admitted = JSON.parse(f.open().call(run, origin));
+  assert.equal(realpathSync.native(file), target);
+  assert.equal(realpathSync.native(file + '.retired'), target + '.tmp');
+  const resumed = f.open();
+  assert.deepEqual(JSON.parse(resumed.call(run, origin)), admitted);
+  assert.equal(JSON.parse(resumed.call({ action: 'status', job_id: old.id }, origin)).outcome, old.outcome);
+});
+
+test('background startup preserves a retired ledger relocated beside the background journal', t => {
+  const f = setup(t), file = join(f.dir, 'background-tasks.json'), target = join(f.dir, 'volume', 'tasks');
+  mkdirSync(join(f.dir, 'volume'));
+  writeFileSync(target, JSON.stringify({ version: 1, watches: [] }));
+  symlinkSync(target, file);
+  const old = { id: 'old', requestId: run.request_id, origin, outcome: 'succeeded', generation: 'previous' };
+  writeFileSync(target + '.tmp', JSON.stringify([old]));
+  symlinkSync(target + '.tmp', join(f.dir, 'jobs.json.retired'));
+  new BackgroundTasks(file, f.workspace);
+  const jobs = f.open();
+  assert.equal(JSON.parse(jobs.call({ action: 'status', job_id: old.id }, origin)).outcome, old.outcome);
+  assert.throws(() => jobs.call(run, origin), /archived/);
+});
+
+for (const name of ['jobs.json', 'jobs.json.retired']) {
+  test('startup rejects a dangling executor journal link at ' + name, t => {
+    const f = setup(t);
+    symlinkSync(join(f.dir, 'missing'), join(f.dir, name));
+    assert.throws(f.open, { code: 'ENOENT' });
+    assert.throws(() => ExecutorJobs.open('independent', join(f.dir, 'jobs.json'), bot, 'codex', undefined, human, f.io), { code: 'ENOENT' });
+  });
+}
+
+test('with no executor policy, only saved jobs need room routing', t => {
+  const f = setup(t);
+  const withoutPolicy = () => ExecutorJobs.open('independent', join(f.dir, 'jobs.json'), bot, 'codex', undefined, human, f.io);
+  assert.equal(withoutPolicy(), undefined);
+  f.open().call(run, origin);
+  const restored = withoutPolicy();
+  assert.ok(restored && restored.executionRoom(room));
+  assert.equal(restored.permitted(human), false);
+});
+
+test('switching to a linked session validates rotation without activating the executor client', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json');
+  const live = JSON.parse(f.open().call(run, origin));
+  const linked = () => ExecutorJobs.open('linked', file, bot, 'codex', f.policy, human, f.io);
+  assert.equal(linked(), undefined);
+  const old = { id: live.job_id, requestId: run.request_id, origin, outcome: 'succeeded', generation: 'previous' };
+  writeFileSync(file + '.retired', JSON.stringify([old]));
+  assert.throws(linked, /rotation/i);
+  writeFileSync(file, JSON.stringify({ version: 1, jobs: [] }));
+  assert.equal(linked(), undefined);
+  writeFileSync(file + '.retired', JSON.stringify([old, old]));
+  assert.throws(linked, /duplicate/i);
+});
+
 test('startup checks the identity and disposition of each archived receipt', t => {
   const f = setup(t), file = join(f.dir, 'jobs.json.retired');
-  const row = { id: 'job-1', requestId: 'original', origin: { ...origin, thread: undefined }, outcome: 'uncertain', generation: 'previous' };
+  const row = { id: 'job-1', requestId: 'original', origin: jobOrigin(), outcome: 'uncertain', generation: 'previous' };
   for (const records of [{}, [{ ...row, requestId: 'invalid id' }], [{ ...row, outcome: '' }], [{ ...row, generation: '' }],
-    ...[{ session: undefined }, { key: undefined }, { thread: '' }].map(change => [{ ...row, origin: { ...row.origin, ...change } }])]) {
+    ...[{ session: undefined }, { key: undefined }, { thread: '' }, { thread: undefined }, { thread: '$other' },
+      { room: '!other:example.com' }, { sender: '@other:example.com' }].map(change => [{ ...row, origin: { ...origin, ...change } }])]) {
     writeFileSync(file, JSON.stringify(records));
     assert.throws(f.open, /Invalid retired/);
   }
@@ -540,14 +794,34 @@ test('startup checks the identity and disposition of each archived receipt', t =
   assert.doesNotThrow(f.open);
 });
 
+test('a repeated rotation must leave one disposition per job even when request IDs repeat', t => {
+  const f = setup(t), file = join(f.dir, 'jobs.json.retired');
+  const old = { id: 'old', requestId: run.request_id, origin, outcome: 'uncertain', generation: 'first' };
+  const updated = { ...old, outcome: 'succeeded', generation: 'second' };
+  writeFileSync(file, JSON.stringify([old, updated]));
+  assert.throws(f.open, /duplicate/i);
+  const other = { ...updated, id: 'other' };
+  writeFileSync(file, JSON.stringify([old, other]));
+  const jobs = f.open();
+  for (const receipt of [old, other]) {
+    assert.equal(JSON.parse(jobs.call({ action: 'status', job_id: receipt.id }, origin)).outcome, receipt.outcome);
+  }
+  assert.throws(() => jobs.call(run, origin), /archived/);
+});
+
 test('a live request can still be inspected when an older archived job used the same request ID', t => {
   const f = setup(t), file = join(f.dir, 'jobs.json');
-  const live = JSON.parse(f.open().call(run, origin));
+  const command = { ...run, argv: ['/bin/echo', 'one', 'two'] };
+  const live = JSON.parse(f.open().call(command, origin));
   const retired = { id: 'older-job', requestId: run.request_id, origin, outcome: 'uncertain', generation: 'previous' };
   writeFileSync(file + '.retired', JSON.stringify([retired]));
+  // An offline rotation can reserialize retained commands with a different key order.
+  const active = JSON.parse(readFileSync(file, 'utf8'));
+  active.jobs[0].run = Object.fromEntries(Object.entries(active.jobs[0].run).reverse());
+  writeFileSync(file, JSON.stringify(active));
   const journal = readFileSync(file, 'utf8'), jobs = f.open();
-  assert.equal(JSON.parse(jobs.call(run, origin)).job_id, live.job_id);
-  assert.throws(() => jobs.call({ ...run, argv: ['/bin/false'] }, origin), /bound to a different/);
+  assert.equal(JSON.parse(jobs.call(command, origin)).job_id, live.job_id);
+  assert.throws(() => jobs.call({ ...command, argv: ['/bin/echo', 'two', 'one'] }, origin), /bound to a different/);
   assert.equal(readFileSync(file, 'utf8'), journal);
   assert.equal(JSON.parse(jobs.call({ action: 'status', job_id: retired.id }, origin)).state, 'archived');
 });
@@ -590,10 +864,14 @@ test('a submission warns on reaching eighty percent of client journal capacity',
   const sample = JSON.parse(readFileSync(file, 'utf8')).jobs[0];
   const jobs = Array.from({ length: 798 }, (_, i) => ({ ...sample, id: 'job-' + i, requestId: 'request-' + i }));
   writeFileSync(file, JSON.stringify({ version: 1, jobs }));
+  writeFileSync(file + '.retired', JSON.stringify([{ id: 'old', requestId: 'earlier', origin, outcome: 'succeeded', generation: 'previous' }]));
   const client = f.open();
+  const archived = (action: string) => JSON.parse(client.call({ action, job_id: 'old' }, origin));
   assert.equal(JSON.parse(client.call(run, origin)).capacity_warning, undefined);
+  for (const action of ['status', 'log']) assert.equal(archived(action).capacity_warning, undefined);
   const receipt = JSON.parse(client.call({ ...run, request_id: 'another' }, origin));
   assert.match(receipt.capacity_warning, /800\/1000/);
+  for (const action of ['status', 'log']) assert.equal(archived(action).capacity_warning, receipt.capacity_warning);
 });
 
 for (const counter of ['events', 'jobs', 'outbox'] as const) {
@@ -628,5 +906,17 @@ for (const counter of ['events', 'jobs', 'outbox'] as const) {
     assert.equal(rejected.observation.state, 'rejected');
     assert.match(rejected.observation.detail, /missing|directory|ENOENT/i);
     assert.ok(rejected.observation.detail.includes(`${counter === 'jobs' ? threshold : threshold + 1}/${limit} ${label}`));
+    if (counter === 'events') {
+      // Exercise both alignments of a surrogate pair at the detail limit.
+      const crypto = await executorCrypto(t, host, bot, room);
+      for (const prefix of ['', 'a']) {
+        await submit('long' + prefix, prefix + '𐍈'.repeat(240));
+        const { body, observation } = JSON.parse(readFileSync(file, 'utf8')).outbox.at(-1);
+        assert.ok(observation.detail.length <= 500 && observation.detail.includes('control messages'));
+        const encrypted = await crypto.encrypt({ msgtype: 'm.text', body, 'riftjack.executor_observation': observation });
+        const result = await crypto.decrypt('$result' + prefix, encrypted);
+        assert.equal(result.content['riftjack.executor_observation'].detail, observation.detail);
+      }
+    }
   });
 }

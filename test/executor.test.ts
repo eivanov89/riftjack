@@ -9,6 +9,7 @@ import { bindExecutorInbox } from '../src/executor-main.js';
 import { fileURLToPath } from 'node:url';
 import { ExecutorQueue, saveExecutorJson, type ExecutorPost, type ExecutorTransport } from '../src/executor-queue.js';
 import { executorPolicy, parseExecutorRequest, executorRoomAllowed } from '../src/executor-protocol.js';
+import { failJournalSave } from './fixtures/journal-failure.js';
 const bot = '@executor:test', sender = '@alice:test', room = '!lab:test';
 const pause = () => new Promise(r => setTimeout(r, 30));
 function fixture(t: { after(fn: () => void): void }) {
@@ -197,11 +198,11 @@ test('launch happens only after request and starting state have been saved; fail
     assert.deepEqual(JSON.parse(readFileSync(join(dir, 'spec.json'), 'utf8')).argv, f.run().argv);
   });
   await q.receive(room, f.event(f.run()), f.transport.allowed);
-  mkdirSync(join(f.dir, 'queue.json.tmp'));
+  const restore = failJournalSave(join(f.dir, 'queue.json'), t);
   await assert.rejects(q.tick(f.transport));
   assert.equal(launches, 0);
   assert.equal(f.saved().jobs[0].state, 'queued');
-  rmSync(join(f.dir, 'queue.json.tmp'), { recursive: true });
+  restore();
   // Recover from the durable queued record, not the failed in-memory transition.
   const restored = new ExecutorQueue(f.dir, bot, f.policy, dir => {
     launches++;
@@ -257,10 +258,10 @@ for (const stage of ['admission', 'launch']) test(`executor requires journal rec
   const q = new ExecutorQueue(f.dir, bot, f.policy, dir => launches.push(dir));
   const event = f.event(f.run());
   if (stage === 'launch') await q.receive(room, event, f.transport.allowed);
-  mkdirSync(join(f.dir, 'queue.json.tmp'));
+  const restore = failJournalSave(join(f.dir, 'queue.json'), t);
   if (stage === 'admission') await assert.rejects(q.receive(room, event, f.transport.allowed));
   else await assert.rejects(q.tick(f.transport));
-  rmSync(join(f.dir, 'queue.json.tmp'), { recursive: true });
+  restore();
   const durable = readFileSync(join(f.dir, 'queue.json'), 'utf8');
   await assert.rejects(q.tick(f.transport), /journal.*restart/i);
   await assert.rejects(q.receive(room, event, f.transport.allowed), /journal.*restart/i);
@@ -283,9 +284,9 @@ test('failed journal write during an awaited access check prevents the pending l
   const tick = q.tick({ ...f.transport, allowed: async () => { entered(); await gate; return true; } });
   const failed = assert.rejects(tick, /journal.*restart/i);
   await ready;
-  mkdirSync(join(f.dir, 'queue.json.tmp'));
+  const restore = failJournalSave(join(f.dir, 'queue.json'), t);
   assert.throws(() => q.saveHeads({ [room]: '$unsaved' }));
-  rmSync(join(f.dir, 'queue.json.tmp'), { recursive: true });
+  restore();
   release(); await failed;
   assert.equal(launches.length, 0);
   assert.deepEqual(f.saved().heads, {});
@@ -304,9 +305,9 @@ test('failed journal write during final delivery authorization prevents sending'
   } });
   const failed = assert.rejects(tick, /journal.*restart/i);
   await ready;
-  mkdirSync(join(f.dir, 'queue.json.tmp'));
+  const restore = failJournalSave(join(f.dir, 'queue.json'), t);
   assert.throws(() => q.saveHeads({ [room]: '$unsaved' }));
-  rmSync(join(f.dir, 'queue.json.tmp'), { recursive: true });
+  restore();
   release(); await failed;
   assert.equal(f.posts.length, 0);
   assert.equal(f.saved().outbox.length, 1);

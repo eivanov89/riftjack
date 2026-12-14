@@ -65,6 +65,7 @@ export function executorRoomAllowed(state: any[], bot: string, sender: string, p
 }
 
 export type ExecutorOperation = { jobId: string; token: string; action: Request['action'] };
+export const executorDetailLimit = 500;
 export type ExecutorObservation = ExecutorOperation & { request: string; originalRequest?: string; sequence: number; state: string; code?: number | null; signal?: string | null; tail?: string; detail?: string };
 export function executorOperation(v: unknown): v is ExecutorOperation {
   return record(v) && validId(v.jobId) && validId(v.token) && typeof v.action === 'string' && ['run', 'status', 'log', 'cancel'].includes(v.action);

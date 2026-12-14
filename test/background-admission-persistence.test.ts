@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BackgroundTasks } from '../src/background-tasks.js';
+import { failJournalSave } from './fixtures/journal-failure.js';
 
 const target = { room: '!home:example.com', sender: '@alice:example.com', key: 'key', session: 'session' };
 for (const deliver of ['agent', 'room']) for (const series of [false, true]) {
@@ -17,9 +18,10 @@ for (const deliver of ['agent', 'room']) for (const series of [false, true]) {
       ...(series ? { schedule: { frequency: 'interval', interval_minutes: 1, count: 1 } } : { delay_minutes: 1 }) });
     t.mock.timers.setTime(Date.parse(saved.due));
     const before = action({ action: 'list' }), disk = readFileSync(file, 'utf8');
+    let restore!: () => void;
     let executions = 0;
     const run = async (_target: unknown, _message: unknown, admit: () => void) => {
-      mkdirSync(file + '.tmp');
+      restore = failJournalSave(file, t);
       admit();
       executions++;
       return true;
@@ -27,7 +29,7 @@ for (const deliver of ['agent', 'room']) for (const series of [false, true]) {
     await assert.rejects(queue.pump({ valid: () => true, deliver: run, post: run, report: () => {} }), { code: 'EISDIR' });
     assert.equal(executions, 0);
     assert.equal(readFileSync(file, 'utf8'), disk);
-    rmSync(file + '.tmp', { recursive: true });
+    restore();
     const current = action({ action: 'list' });
     assert.equal(current.length, 1);
     assert.equal(current[0].state, 'waiting');

@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { syncDirectory } from '../scripts/executor-storage.mjs';
+import { replaceJournal, syncDirectory } from '../scripts/executor-storage.mjs';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
 import { NotificationQueueFullError, type BackgroundTarget, type BackgroundTasks } from './background-tasks.js';
 import type { MatrixEvent } from './bridge.js';
@@ -149,15 +149,8 @@ export class CaseHandoffs {
   }
 
   private save(records: Record<string, Receipt>) {
-    const ledger = realpathSync.native(this.ledger), temp = ledger + '.' + randomUUID() + '.tmp';
-    const fd = openSync(temp, 'wx', 0o600);
-    try {
-      try { writeFileSync(fd, JSON.stringify(records)); fsyncSync(fd); } finally { closeSync(fd); }
-      renameSync(temp, ledger);
-    } catch (error) {
-      rmSync(temp, { force: true });
-      throw error;
-    }
+    const ledger = realpathSync.native(this.ledger);
+    replaceJournal(ledger, records);
     this.pendingRecipients = undefined;
     syncDirectory(dirname(ledger));
     this.indexPending(records);

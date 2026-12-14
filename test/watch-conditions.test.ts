@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync, utimesSync, renameSync, symlinkSync, truncateSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync, utimesSync, renameSync, symlinkSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BackgroundTasks, type BackgroundTarget } from '../src/background-tasks.js';
 import { prepareConditions, observeConditions, watchInterval, type ProcessProbe } from '../src/watch-conditions.js';
+import { failJournalSave } from './fixtures/journal-failure.js';
 
 const target: BackgroundTarget = { room: '!room:test', sender: '@alice:test', key: 'key', session: 'session' };
 const input = { action: 'watch', label: 'Build', mode: 'text', status_file: 'result', text_condition: { operator: 'starts_with', value: 'exit ' } };
@@ -178,9 +179,9 @@ test('an idle observation is saved after storage recovers without resetting its 
   const f = setup(t), now = Date.now();
   f.register({ action: 'watch', label: 'Log', mode: 'idle', idle_file: 'log', idle_seconds: 60 });
   writeFileSync(join(f.root, 'log'), 'new activity');
-  mkdirSync(f.file + '.tmp');
+  const restore = failJournalSave(f.file, t);
   await assert.rejects(f.queue.pump(f.options, now + 10000), { code: 'EISDIR' });
-  rmSync(f.file + '.tmp', { recursive: true });
+  restore();
   await f.queue.pump(f.options, now + 25000);
   assert.equal(f.received.length, 0);
   const resumed = new BackgroundTasks(f.file, f.root);

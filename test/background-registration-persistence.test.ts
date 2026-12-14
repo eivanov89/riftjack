@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BackgroundTasks } from '../src/background-tasks.js';
+import { failJournalSave } from './fixtures/journal-failure.js';
 
 const target = { room: '!home:test', sender: '@alice:test', key: 'key', session: 'session' };
 const signal = new AbortController().signal;
@@ -14,10 +15,8 @@ function fixture(t: { after(fn: () => void): void }) {
   const file = join(root, 'queue.json'), queue = new BackgroundTasks(file, root);
   const action = (input: unknown) => JSON.parse(queue.action(input, target, signal));
   const list = () => action({ action: 'list' });
-  const block = () => mkdirSync(file + '.tmp');
-  const unblock = () => rmSync(file + '.tmp', { recursive: true });
   const restored = () => JSON.parse(new BackgroundTasks(file, root).action({ action: 'list' }, target, signal));
-  return { root, queue, action, list, block, unblock, restored };
+  return { root, file, queue, action, list, restored };
 }
 for (const kind of ['reminder', 'file', 'conditions']) test(`failed ${kind} registration remains absent and retryable`, async t => {
   const f = fixture(t), status = join(f.root, 'status.json');
@@ -25,10 +24,10 @@ for (const kind of ['reminder', 'file', 'conditions']) test(`failed ${kind} regi
   const input = kind === 'reminder' ? reminder : kind === 'file'
     ? { action: 'watch', label: 'File', status_file: status, field: 'state', terminal: ['done'] }
     : { action: 'watch', mode: 'idle', label: 'Idle', idle_file: status, idle_seconds: 60 };
-  f.block();
+  const restore = failJournalSave(f.file, t);
   assert.throws(() => f.action(input));
   assert.deepEqual(f.list(), []);
-  f.unblock();
+  restore();
   assert.deepEqual(f.restored(), []);
   const saved = f.action(input);
   assert.equal(saved.alreadyWatching, undefined);
@@ -41,9 +40,11 @@ for (const operation of ['update', 'cancel', 'cancel-notification']) test(`faile
   const before = f.list(), id = before[0].id;
   const change = () => operation === 'cancel-notification' ? f.queue.cancelNotifications('group', target)
     : f.action(operation === 'cancel' ? { action: 'cancel', id } : { ...reminder, action: 'update', id, label: 'Changed' });
-  f.block(); assert.throws(change);
+  const restore = failJournalSave(f.file, t);
+  assert.throws(change);
   assert.deepEqual(f.list(), before);
-  f.unblock(); assert.deepEqual(f.restored(), before);
+  restore();
+  assert.deepEqual(f.restored(), before);
   change();
   assert.deepEqual(f.list(), f.restored());
   if (operation === 'update') assert.equal(f.list()[0].label, 'Changed');

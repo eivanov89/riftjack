@@ -4,11 +4,12 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BackgroundTasks } from '../src/background-tasks.js';
 import { createConfirmationJobs } from '../src/decision-jobs.js';
+import { failJournalSave } from './fixtures/journal-failure.js';
 
 const target = { room: '!private:test', sender: '@human:test', key: 'linked-key', session: 'session' };
 const signal = () => new AbortController().signal;
@@ -75,12 +76,11 @@ for (const deliver of ['agent', 'room']) test(`failed ${deliver} admission resto
 test('notification admission retries after failed persistence and survives restart', t => {
   const root = fixture(t), file = join(root, 'background.json');
   const queue = new BackgroundTasks(file, root);
-  // Force one deterministic write failure, then restore the writable location.
-  mkdirSync(file + '.tmp');
+  const restore = failJournalSave(file, t);
   const notify = () => queue.notify('result-1', target, 'Completed operation', { group: 'operation-1', progress: false });
   assert.throws(notify);
   assert.equal(JSON.parse(queue.action({ action: 'list' }, target, signal())).length, 0);
-  rmSync(file + '.tmp', { recursive: true });
+  restore();
   assert.doesNotThrow(notify);
   assert.equal(JSON.parse(queue.action({ action: 'list' }, target, signal())).length, 1);
   assert.equal(JSON.parse(new BackgroundTasks(file, root).action({ action: 'list' }, target, signal())).length, 1);
@@ -98,9 +98,10 @@ test('approval result is marked notified only after its notification is persiste
     notify: (id: string, scope: typeof target, message: string) => queue.notify(id, scope, message, { group: id, progress: false }),
     report: (error: unknown) => { errors.push(error); } };
   const jobs = createConfirmationJobs(jobsFile, options);
-  mkdirSync(file + '.tmp'); jobs.pump(); assert.equal(errors.length, 1);
+  const restore = failJournalSave(file, t);
+  jobs.pump(); assert.equal(errors.length, 1);
   assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].notified, false);
-  rmSync(file + '.tmp', { recursive: true }); jobs.pump();
+  restore(); jobs.pump();
   assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].notified, true);
   const recovered = new BackgroundTasks(file, root);
   let redeliveries = 0;

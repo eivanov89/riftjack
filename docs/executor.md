@@ -295,7 +295,22 @@ Run `npm --prefix ../riftjack run check:config` from the agent instance director
 
 ### Retired executor receipts
 
-During offline rotation, retain a JSON array beside the bot's client journal at `executor-jobs.json.retired`. Each entry contains the original job's `id`, `requestId` and `origin`, plus nonempty `generation` and `outcome` strings supplied by the operator. Preserve previous entries when rotating again. Write this ledger before removing the archived jobs from the active journal. Startup detects jobs present in both files so the operator can finish an interrupted rotation. A sender who still has executor access can use `status` and `log` in the originating native session to read the operator’s archived disposition after the original route is retired. The ledger contains no executor output. Retrying its request ID within the original sender, room and thread cannot submit another job, including after a session reset.
+During offline rotation, retain a JSON array beside the bot's client journal at `executor-jobs.json.retired`. If `executor-jobs.json` is a symlink, rotate its target and keep the ledger beside the symlink. To relocate the ledger too, give it its own symlink. A dangling symlink for either file prevents startup.
+
+Give each executor bot its own store directory, even before its first job. Use a dedicated directory for relocated files. The connector reserves files directly in `DATA_DIR` and in each bot's store directory, including temporary names. Keep link targets and intermediate file links out of those locations. Give each journal and ledger its own regular file without hard links. Keep the layout fixed while the connector runs.
+
+Before restarting, run `npm --prefix ../riftjack run check:config` from the agent instance directory, adjusting the repository path as needed. This checks for layout conflicts across accounts even after a bot's executor policy has been removed.
+
+An unavailable bot store makes the layout check incomplete. The connector warns and retries that account separately. A hidden file link cannot be checked while its directory is unavailable. Before restoring a store, verify that it has no links to connector-owned files. The connector rechecks the layout before opening a returning account and leaves it offline if a conflict appears.
+
+Copy each original job's `id`, `requestId` and complete `origin` unchanged, including the thread when present. Startup checks that the conversation key matches the room, sender and thread. Add nonempty `generation` and `outcome` strings describing the rotation and disposition. Keep one entry per job ID and preserve previous entries when rotating again.
+
+1. Stop the connector and back up both files. Confirm which jobs can be retired. Keep jobs with pending work or notifications in the active journal.
+2. Write the updated ledger to a new temporary file in the ledger target's directory. Call `fsync` on the file, close it, atomically rename it over the ledger target and `fsync` the directory. Complete this step before pruning the journal, even when the two targets are on different filesystems.
+3. Write the pruned active journal to a fresh temporary file in the journal target's directory. Repeat the file sync, close, atomic rename and directory sync for that target.
+4. If any step fails, keep the connector stopped and reconcile both files against the backups. Startup rejects duplicate ledger entries and jobs present in both files. Verify that every retired ID appears exactly once in the ledger before restarting.
+
+A sender who still has executor access can use `status` and `log` in the originating native session to read the operator’s archived disposition after the original route is retired. The ledger contains no executor output. Archived views carry the same `capacity_warning` as active views when the active journal reaches 80%. Retrying a retired request ID within the original sender, room and thread cannot submit another job, including after a session reset. If a distinct active job already has that request ID, an identical retry returns the active job.
 
 ### Foreground build wrapper on Linux
 
