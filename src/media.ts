@@ -50,8 +50,12 @@ export async function mediaDirectory(workspace: string, area: 'incoming' | 'outg
 
 // One outbox per conversation, emptied at the start of each turn. A stable path keeps the agent
 // instructions identical across turns, so they stay out of the history and the prompt cache stays valid.
-export async function outboxDirectory(workspace: string, scope: string): Promise<string> {
+export async function outboxDirectory(workspace: string, scope: string, repairOutbox?: string): Promise<string> {
   const dir = await mediaRoot(workspace, ['.matrix-media', 'outgoing', createHash('sha256').update(scope).digest('hex'), 'outbox']);
+  if (repairOutbox !== undefined) {
+    if (dir !== repairOutbox) throw new PublicError('The attachment outbox changed during correction.');
+    return dir;
+  }
   for (const entry of await readdir(dir)) await rm(join(dir, entry), { recursive: true, force: true });
   return dir;
 }
@@ -113,7 +117,22 @@ export function outgoingAttachments(manifest: unknown, root: string): OutgoingAt
   });
 }
 
+export class MissingAttachment extends PublicError {
+  constructor(readonly file: OutgoingAttachment, cause: unknown) {
+    super('An attachment is missing from the outbox.', { cause });
+  }
+}
+
 async function openOutgoing(file: OutgoingAttachment, maxBytes: number) {
+  try { return await openCheckedFile(file, maxBytes); }
+  catch (cause) {
+    const code = (cause as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new MissingAttachment(file, cause);
+    throw cause;
+  }
+}
+
+async function openCheckedFile(file: OutgoingAttachment, maxBytes: number) {
   const root = await realpath(file.root);
   const path = await realpath(file.path);
   if (root !== file.root || path !== file.path || !within(root, path)) throw new PublicError('Attachment symlinks and paths outside the outbox are not allowed.');

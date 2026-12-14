@@ -887,6 +887,12 @@ test('peer-started turns may stay silent, never steer and cannot be injected fro
   assert.match(calls[2], /Another agent/);
 });
 
+function outgoingFile(dir: string) {
+  const root = realpathSync(dir), path = join(root, 'result.txt');
+  writeFileSync(path, 'result');
+  return { root, path };
+}
+
 test('an outgoing reply with a mention block starts the peer turn after attachments', async t => {
   const f = pair(t), sent: string[] = [], peerPrompts: string[] = [], events: MatrixEvent[] = [];
   const replyContentFor = (room: string, event: MatrixEvent, text: string, msgtype: 'm.text' | 'm.notice', mentions?: string[]) => {
@@ -906,7 +912,7 @@ test('an outgoing reply with a mention block starts the peer turn after attachme
         events.push({ type: 'm.room.message', sender: bot, event_id: '$out' + events.length, origin_server_ts: 3000, content });
       }
     },
-    run: async () => ({ text: 'Please review.\n```matrix-mentions\n{"to":["' + peer + '"]}\n```', attachments: [{ path: '/x', root: '/' }] }),
+    run: async () => ({ text: 'Please review.\n```matrix-mentions\n{"to":["' + peer + '"]}\n```', attachments: [outgoingFile(f.dir)] }),
   });
   const reviewer = new Bridge({ botId: peer, owner: human, kind: 'claude', state: f.state, since: 0, timeoutMs: 5000,
     isAuthorized: id => id === human, isPrivateRoom: async () => true,
@@ -1000,7 +1006,7 @@ test('an agent may decline a shared-room human message with NO_REPLY, but not a 
   const withFile = new Bridge({ botId: bot, owner: human, kind: 'codex', state: f.state, since: 0, timeoutMs: 5000,
     isAuthorized: id => id === human, isPrivateRoom: async () => true,
     linkedSession: (room, event) => f.links.key(bot, room, event), shared: room => !!f.links.room(bot, room),
-    run: async () => ({ text: 'NO_REPLY', attachments: [{ path: '/x', root: '/' }] }),
+    run: async () => ({ text: 'NO_REPLY', attachments: [outgoingFile(f.dir)] }),
     sendAttachments: async () => { sent.push('attachment'); }, reply: async (_room, _event, text) => { sent.push(text); }, report: e => { throw e; },
   });
   await withFile.handle(group, message('Send the file', '$file'));

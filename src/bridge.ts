@@ -9,7 +9,7 @@ import type { RunJournal } from './run-journal.js';
 import type { CompactionPhase } from './compaction-notices.js';
 import { taskTyping, type TypingMeasurement } from './task-typing.js';
 import { roomMessageDelivery, type MessageRequest, type RoomMessageTool } from './room-messages.js';
-import { attachmentDelivery, type SendAttachments } from './attachment-delivery.js';
+import { attachmentDelivery, attachmentLabel, repairFinalAttachments, type SendAttachments } from './attachment-delivery.js';
 import type { Pending, QuotaScope, State } from './state.js';
 import { PublicError } from './accounts.js';
 import { formatQuotaTime } from './usage-table.js';
@@ -46,7 +46,10 @@ export type MatrixEvent = {
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).
 export type Mentions = { text: string; mentions: string[]; replyTo?: string; error?: string };
 export type Mode = 'codex' | 'claude' | 'pi' | 'grok' | 'manager';
-export type BackendHooks = { executorJobs?: BackgroundAction; quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; streamAssistantText?: boolean; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
+export type BackendHooks = {
+  attachmentRepair?: { outbox: string; session: string };
+  attemptedAttachments?: Set<string>;
+  executorJobs?: BackgroundAction; quotaCheck?: boolean; accountUsageInReply?: boolean; submittingInput?: () => void; beforeInputRetry?: () => Promise<void>; releaseNotes?: () => string; deliveryReceipts?: () => Promise<ScopedReceipts>; detached?: BackgroundAction; confirmation?: BackgroundAction; github?: BackgroundAction; background?: BackgroundAction; progress?: (text: string) => Promise<void>; streamAssistantText?: boolean; compaction?: (phase: CompactionPhase) => Promise<void>; sendAttachments?: SendAttachments; roomMessages?: RoomMessageTool };
 
 export type Backend = (mode: Mode, prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[], interact?: Interact, publish?: PublishAction, hooks?: BackendHooks) => Promise<string | BackendReply>;
 export type Steer = (prompt: string, key: string, signal: AbortSignal, sender: string, attachments?: IncomingAttachment[]) => Promise<boolean>;
@@ -755,6 +758,7 @@ export class Bridge {
     let quotaFailure: { scope: QuotaScope; origin?: Pending; retryAt?: number } | undefined;
     let repeatedQuotaNotice = false;
     let runStage: 'preparing' | 'running' | 'delivering' = 'preparing';
+    const deadline = performance.now() + o.timeoutMs;
     const timeout = setTimeout(() => {
       if (controller.signal.aborted) return;
       timedOut = true;
@@ -851,7 +855,9 @@ export class Bridge {
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
             onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
         let submitted = false;
+        const attemptedAttachments = new Set<string>();
         const hooks: BackendHooks = {
+          attemptedAttachments,
           submittingInput: () => { submitted = true; },
           accountUsageInReply: event.sender === o.owner && !o.shared?.(room),
           beforeInputRetry: () => this.authorize(room, current),
@@ -992,27 +998,68 @@ export class Bridge {
         if (verb !== 'publish' && !next.prompt.startsWith('!')) o.promptDelivered?.();
         while (current.buffered) await current.steering;
         controller.signal.throwIfAborted();
+        const attachmentNotices: string[] = [];
+        const target = this.publicationTarget(room, requestEvent, backendKey);
+        const maxBytes = o.maxMediaBytes ?? 512 * 1024 * 1024;
+        let files = typeof result === 'string' ? [] : result.attachments;
+        if (files.length && o.sendAttachments && target && verb !== 'publish') {
+          files = await repairFinalAttachments(files, maxBytes, attemptedAttachments, controller.signal,
+            attachmentNotices, async (prompt, outbox) => {
+              const authorize = async () => {
+                await this.authorize(room, current);
+                if (this.publicationTarget(room, requestEvent, backendKey)?.session !== target.session) {
+                  throw new PublicError('The session changed during attachment correction.');
+                }
+              };
+              await authorize();
+              // Leave time to deliver the original reply even if the agent stalls.
+              const budget = Math.min(60_000, Math.floor((deadline - performance.now()) / 2));
+              if (budget <= 0) return '';
+              const repairSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(budget)]);
+              try {
+                return await o.run(o.kind, prompt, backendKey, repairSignal, target.sender,
+                  [], undefined, undefined, { attachmentRepair: { outbox, session: target.session }, beforeInputRetry: authorize });
+              } catch (error) {
+                controller.signal.throwIfAborted();
+                withoutOwnerDiagnostics(() => o.report(error));
+                return '';
+              } finally { await authorize(); }
+            });
+        }
+        controller.signal.throwIfAborted();
         runStage = 'delivering';
         if (runId) o.journal!.update(runId, runStage);
         const command = next.prompt.startsWith('!'), responseEvent = next.event;
-        const files = typeof result === 'string' ? [] : result.attachments;
         const mention = command ? undefined : o.mentions?.(room, typeof result === 'string' ? result : result.text);
         const text = mention?.text ?? (typeof result === 'string' ? result : result.text);
         const mentions = mention?.mentions.length ? mention.mentions : undefined, replyTo = mention?.replyTo;
         const sendFiles = async () => {
           if (!files.length) return;
           if (!o.sendAttachments) throw new PublicError('Attachment sending is not configured.');
-          const send = (batch: OutgoingAttachment[], signal: AbortSignal) => this.deliver(room, () => o.sendAttachments!(room, responseEvent, batch, signal, sentHere));
-          const target = this.publicationTarget(room, responseEvent, backendKey);
-          if (o.receipts && target && responseEvent.event_id) {
-            const id = 'final-' + createHash('sha256').update(responseEvent.event_id).digest('hex');
-            const delivery = attachmentDelivery(files[0].root, o.maxMediaBytes ?? 512 * 1024 * 1024, send, async () => {
-              await this.authorize(room, current);
-              return o.receipts!.scoped(target, 'attachments');
-            });
+          const send = async (batch: OutgoingAttachment[], signal: AbortSignal) => {
+            await this.authorize(room, current);
+            await this.deliver(room, () => o.sendAttachments!(room, responseEvent, batch, signal, sentHere));
+          };
+          const durable = o.receipts && target && responseEvent.event_id;
+          const delivery = attachmentDelivery(files[0].root, maxBytes, send, durable ? async () => {
+            await this.authorize(room, current);
+            return o.receipts!.scoped(target!, 'attachments');
+          } : undefined);
+          const id = 'final-' + createHash('sha256').update(responseEvent.event_id ?? '').digest('hex');
+          try {
             const receipt = JSON.parse(await delivery.sendFinal(id, files, controller.signal));
-            if (!receipt.files?.every((file: {status: string}) => file.status === 'sent')) throw new PublicError(`Final attachment delivery ${id} is incomplete or uncertain. Inspect its saved receipt before retrying.`);
-          } else await send(files, controller.signal);
+            for (const [i, file] of files.entries()) {
+              const status = receipt.files?.[i]?.status;
+              if (status === 'not_sent') attachmentNotices.push('Could not send ' + attachmentLabel(file) + '.');
+              else if (status !== 'sent') attachmentNotices.push('Delivery unconfirmed for ' + attachmentLabel(file) + '. Check the chat before retrying.');
+            }
+          } catch (error) {
+            controller.signal.throwIfAborted();
+            await this.authorize(room, current);
+            withoutOwnerDiagnostics(() => o.report(error));
+            attachmentNotices.push('Could not verify final attachment delivery. Check the chat before retrying.');
+          }
+          controller.signal.throwIfAborted();
         };
         // A peer-started turn, or any turn in a shared room, may decline to
         // answer: the text is dropped, attachments are still sent. Commands
@@ -1020,14 +1067,17 @@ export class Bridge {
         const peerTurn = !!responseEvent.content?.[AGENT_TRIGGER];
         const quietNotice = ['restart', 'timer', 'background', 'shared-backlog'].includes(responseEvent.content?.[NOTICE] as string);
         const quiet = (quietNotice || peerTurn || (!command && !!o.shared?.(room))) && (text.trim() === 'NO_REPLY' || (peerTurn && !text.trim()));
-        if (!quiet || files.length) {
+        if (!quiet || files.length || attachmentNotices.length) {
           // A mention wakes the peer, so it goes out only after everything else.
           if (mentions) await sendFiles();
           const respond = (body: string) => this.reply(room, responseEvent, body, !command, command ? 'm.notice' : 'm.text', mentions, sentHere, replyTo);
           // A declined reply sends no text and wakes nobody.
           if (!quiet && (text || mentions)) await respond(text);
-          else if (!quiet && !files.length && !(typeof result === 'object' && result.textDelivered)) await respond(typeof result === 'string' ? 'The task completed without a text response.' : 'The task completed without a response.');
+          else if (!quiet && !files.length && !attachmentNotices.length && !(typeof result === 'object' && result.textDelivered)) await respond(typeof result === 'string' ? 'The task completed without a text response.' : 'The task completed without a response.');
           if (!mentions) await sendFiles();
+          if (attachmentNotices.length) {
+            await this.reply(room, responseEvent, ['Attachment error', ...attachmentNotices].join('\n'), false, 'm.notice');
+          }
           if (!quiet && mention?.error) await this.reply(room, responseEvent, mention.error);
         }
         while (current.buffered) await current.steering;

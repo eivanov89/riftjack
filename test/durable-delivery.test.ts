@@ -203,3 +203,121 @@ test('persistent room receipts preserve the per-turn message limit', async t => 
   await assert.rejects(tool({ action: 'send', room: '!shared:test', id: 'extra', text: 'Message' }, signal()), /limit reached/);
   assert.equal(sent, 32);
 });
+
+test('a missing tool attachment identifies the relative path before recording the delivery', async t => {
+  const f = fixture(t), sent: string[] = [];
+  const delivery = attachmentDelivery(f.dir, 1024, async files => { sent.push(files[0].path); },
+    () => f.store.scoped(target, 'attachments'));
+  const request = { id: 'draft', files: [{ path: 'typo.txt' }] };
+  await assert.rejects(delivery.action(request, signal()), (error: Error) =>
+    error.message.includes('typo.txt') && !error.message.includes(f.dir) && /outbox/i.test(error.message));
+  assert.deepEqual(sent, []);
+  writeFileSync(join(f.dir, 'fixed.txt'), 'fixed');
+  await delivery.action({ id: 'draft', files: [{ path: 'fixed.txt' }] }, signal());
+  assert.deepEqual(sent, [join(f.dir, 'fixed.txt')]);
+});
+
+for (const repair of ['correct', 'missing', 'duplicate', 'text', 'failed', 'attempted', 'all missing', 'partial'] as const) {
+  test('final attachment correction before Matrix delivery: ' + repair, async t => {
+    const f = fixture(t), state = new State(join(f.dir, 'state.json'));
+    state.update(target.key, { claude: target.session });
+    const file = (name: string) => ({ root: f.dir, path: join(f.dir, name) });
+    for (const name of ['first', 'last', 'fixed']) writeFileSync(file(name).path, name);
+    const sent: string[] = [], replies: string[] = [], prompts: string[] = [], failures: unknown[] = [];
+    const bridge = new Bridge({ botId: '@bot:test', kind: 'claude', since: 0, timeoutMs: 10000, state,
+      receipts: f.store, isAuthorized: () => true, isPrivateRoom: async () => true,
+      linkedSession: () => target.key, reply: async (_r, _e, body) => { replies.push(body); },
+      report: e => { failures.push(e); }, maxMediaBytes: 1024,
+      run: async (_mode, prompt, key, _signal, _sender, inputs, interact, publish, hooks) => {
+        prompts.push(prompt);
+        if (prompts.length === 1) {
+          if (repair === 'attempted') hooks?.attemptedAttachments?.add(file('fixed').path);
+          if (repair === 'all missing' || repair === 'partial') {
+            return { text: 'Original caption', attachments: [file('absent'), file('typo')] };
+          }
+          return { text: 'Original caption', attachments: [file('first'), file('typo'), file('last')] };
+        }
+        assert.equal(key, target.key);
+        assert.deepEqual(inputs, []);
+        assert.equal(interact, undefined);
+        assert.equal(publish, undefined);
+        assert.equal(hooks?.sendAttachments, undefined);
+        assert.equal(sent.length + replies.length, 0);
+        if (repair === 'failed') throw new Error('Model unavailable');
+        if (repair === 'all missing') return 'NO_REPLY';
+        if (repair === 'partial') return { text: '', attachments: [file('absent'), file('fixed')] };
+        if (repair === 'text') return 'Do not publish this';
+        return { text: 'Do not publish this', attachments: [file(repair === 'correct' || repair === 'attempted' ? 'fixed' : repair === 'duplicate' ? 'last' : 'absent')] };
+      },
+      sendAttachments: async (_r, _e, files) => { sent.push(...files.map(x => x.path)); },
+    });
+    await bridge.handle(target.room, event('$repair'));
+    bridge.stop();
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /typo/);
+    assert.ok(!prompts[1].includes(f.dir));
+    assert.equal(failures.length, repair === 'failed' ? 1 : 0);
+    assert.equal(replies[0], 'Original caption');
+    assert.equal(replies.length, 2);
+    assert.match(replies[1], /Attachment error.*typo/s);
+    assert.doesNotMatch(replies[1], /ENOENT|Do not publish|!recover/);
+    assert.match(replies[1], repair === 'correct' ? /corrected/ : /Skipped/);
+    if (repair === 'partial') assert.match(replies[1], /corrected.*typo/);
+    const expected = repair === 'all missing' ? [] : repair === 'partial' ? ['fixed'] :
+      repair === 'correct' ? ['first', 'fixed', 'last'] : ['first', 'last'];
+    assert.deepEqual(sent, expected.map(name => file(name).path));
+    assert.equal(JSON.parse(f.store.scoped(target, 'attachments').read()).length, expected.length ? 1 : 0);
+  });
+}
+
+test('a final file without acknowledgement gets one notice after the caption and remaining files', async t => {
+  const f = fixture(t), state = new State(join(f.dir, 'state.json'));
+  state.update(target.key, { claude: target.session });
+  const attachments = ['first', 'middle', 'last'].map(name => ({ path: join(f.dir, name), root: f.dir, name }));
+  for (const file of attachments) writeFileSync(file.path, 'data');
+  const events: string[] = [];
+  const bridge = new Bridge({ botId: '@bot:test', kind: 'claude', since: 0, timeoutMs: 10000, state,
+    receipts: f.store, isAuthorized: () => true, isPrivateRoom: async () => true, linkedSession: () => target.key,
+    reply: async (_r, _e, text, _md, type) => { events.push(type + ' ' + text); },
+    report: e => { throw e; }, run: async () => ({ text: 'Caption', attachments }),
+    sendAttachments: async (_r, _e, [file]) => {
+      events.push(file.name!);
+      if (file.name === 'middle') throw new Error('private transport details');
+    },
+  });
+  await bridge.handle(target.room, event('$uncertain'));
+  bridge.stop();
+  assert.deepEqual(events.slice(0, 4), ['m.text Caption', 'first', 'middle', 'last']);
+  assert.equal(events.length, 5);
+  assert.match(events[4], /^m.notice Attachment error.*unconfirmed.*middle/s);
+  assert.doesNotMatch(events[4], /private transport|!recover/);
+});
+
+test('a file lost after validation does not prevent recording and sending its neighbours', async t => {
+  const f = fixture(t), sent: string[] = [];
+  const files = ['first', 'gone', 'last'].map(name => ({ root: f.dir, path: join(f.dir, name) }));
+  for (const file of files) writeFileSync(file.path, 'data');
+  const delivery = attachmentDelivery(f.dir, 1024, async ([file]) => { sent.push(file.path); }, () => {
+    rmSync(files[1].path);
+    return f.store.scoped(target, 'attachments');
+  });
+  const result = JSON.parse(await delivery.sendFinal('late-loss', files, signal()));
+  assert.deepEqual(result.files.map((file: { status: string }) => file.status), ['sent', 'not_sent', 'sent']);
+  assert.deepEqual(sent, [files[0].path, files[2].path]);
+  assert.deepEqual(JSON.parse(f.store.scoped(target, 'attachments').read('late-loss')).result, result);
+});
+
+test('a lost Matrix acknowledgement does not suppress other final files or replay the uncertain one', async t => {
+  const f = fixture(t), sent: string[] = [];
+  const files = ['a', 'b', 'c'].map(name => ({ path: join(f.dir, name), root: f.dir }));
+  for (const file of files) writeFileSync(file.path, 'file');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const delivery = attachmentDelivery(f.dir, 1024, async ([file]) => {
+      sent.push(file.path);
+      if (file.path === files[1].path) throw new Error('lost response');
+    }, () => new DeliveryReceipts(f.path).scoped(target, 'attachments'));
+    const result = JSON.parse(await delivery.sendFinal('batch', files, signal()));
+    assert.deepEqual(result.files.map((r: { status: string }) => r.status), ['sent', 'uncertain', 'sent']);
+  }
+  assert.deepEqual(sent, files.map(f => f.path));
+});

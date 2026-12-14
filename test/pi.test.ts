@@ -1,6 +1,8 @@
+import { outboxDirectory } from '../src/media.js';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -121,4 +123,24 @@ test('Pi cancellation during confirmation preserves cancellation and sends no de
   controller.abort(reason);
   await rejected;
   assert.equal(existsSync(join(dir, 'decisions')), false);
+});
+
+test('Pi reuses the outbox only for a correction in the original session', async t => {
+  const { run, state, dir } = setup(t, 'normal');
+  const signal = AbortSignal.timeout(8000);
+  const outbox = await outboxDirectory(dir, 'pi:key');
+  const file = join(outbox, 'saved.txt');
+  writeFileSync(file, 'preserved');
+  const session = 'repair-session';
+  state.update('key', { pi: session });
+  const sessions = join(dir, 'data', 'pi-sessions', createHash('sha256').update('key').digest('hex'));
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, 'fixture_' + session + '.jsonl'), '');
+  const repair = (id: string) => run('pi', 'Correct the path', 'key', signal, '@owner:example.com',
+    [], undefined, undefined, { attachmentRepair: { outbox, session: id } });
+  await assert.rejects(repair('other'), /session changed/);
+  await repair(session);
+  assert.equal(readFileSync(file, 'utf8'), 'preserved');
+  await run('pi', 'Next request', 'key', signal, '@owner:example.com');
+  assert.equal(existsSync(file), false);
 });

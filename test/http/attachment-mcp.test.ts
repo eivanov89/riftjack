@@ -66,7 +66,11 @@ const fs=require('node:fs'),path=require('node:path');
 const args=process.argv.slice(2),send=v=>console.log(JSON.stringify(v));
 if(args.includes('--help')) { console.log(${JSON.stringify(claudeHelp)}); process.exit(); }
 if(args[0]==='auth') {send({loggedIn:true,authMethod:'claude.ai'});process.exit();}
-let connection,instructions;
+let connection,instructions,repair;
+function corrected(prompt) {
+ if(!prompt.includes('typo.txt')||prompt.includes('Send a file and continue.')) throw Error('Wrong repair input');
+ return 'Private correction'+String.fromCharCode(10)+String.fromCharCode(96).repeat(3)+'matrix-attachments\\n{"files":[{"path":"later.txt"}]}\\n'+String.fromCharCode(96).repeat(3);
+}
 async function work(){
  fs.appendFileSync(__filename+'.connections',JSON.stringify(connection)+'\\n');
  if(!instructions.includes('send_attachments')) throw Error('Missing instructions');
@@ -77,12 +81,16 @@ async function work(){
  const result=await r.json();
  if(result.result.isError||JSON.parse(result.result.content[0].text).files[0].status!=='sent') throw Error('Not sent');
  fs.writeFileSync(__filename+'.completed','yes');
- return 'Done\\n'+String.fromCharCode(96).repeat(3)+'matrix-attachments\\n'+JSON.stringify({files:[{path:'ready.txt'},{path:'later.txt'}]})+'\\n'+String.fromCharCode(96).repeat(3);
+ return 'Done\\n'+String.fromCharCode(96).repeat(3)+'matrix-attachments\\n'+JSON.stringify({files:[{path:'ready.txt'},{path:fs.existsSync(__filename+'.typo')?'typo.txt':'later.txt'}]})+'\\n'+String.fromCharCode(96).repeat(3);
 }
 require('node:readline').createInterface({input:process.stdin}).on('line',async line=>{
  try{
  const message=JSON.parse(line);
  if(args.includes('--print')){
+  if(args.includes('--resume') && !args.includes('--mcp-config')){
+   if(!args.includes('--strict-mcp-config')||args[args.indexOf('--resume')+1]!=='same-session'||args[args.indexOf('--tools')+1]!=='Read,Glob,Grep') throw Error('Unsafe correction');
+   send({type:'result',subtype:'success',result:corrected(message.message.content[0].text),session_id:'same-session'});return;
+  }
   connection=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.riftjack_attachments;
   if(!args[args.indexOf('--allowedTools')+1].split(',').includes('mcp__riftjack_attachments__send_attachments')||connection.timeout!==86400000) throw Error('Tool policy');
   instructions=args[args.indexOf('--append-system-prompt')+1];
@@ -96,6 +104,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
  if(method==='account/read') reply({account:{type:'chatgpt'}});
  if(method==='thread/start'||method==='thread/resume'){
   const c=p.config['mcp_servers.riftjack_attachments'];
+  if(p.sandbox==='read-only' && c.enabled===false){
+   if(method!=='thread/resume'||p.threadId!=='same-session') throw Error('Unsafe correction');
+   repair=true;reply({thread:{id:'same-session'}});return;
+  }
   if(!c.required||c.tool_timeout_sec!==86400||c.enabled_tools.join()!=='send_attachments'||c.tools.send_attachments.approval_mode!=='approve') throw Error('Tool policy');
   connection={url:c.url,headers:c.http_headers};
   if(p.developerInstructions!==undefined){instructions=p.developerInstructions;fs.writeFileSync(__filename+'.instructions',instructions);}
@@ -107,7 +119,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
   reply({turn:{id:'turn',status:'inProgress'}});
   send({method:'turn/started',params:{threadId:'same-session',turn:{id:'turn',status:'inProgress'}}});
   send({method:'item/completed',params:{threadId:'same-session',turnId:'turn',item:{id:'progress',type:'agentMessage',phase:'commentary',text:'Sending a ready file.'}}});
-  const text=await work();
+  const text=repair?corrected(p.input[0].text):await work();
   send({method:'turn/completed',params:{threadId:'same-session',turn:{id:'turn',status:'completed',items:[{id:'final',type:'agentMessage',phase:'final_answer',text}]}}});
  }
  }catch(e){console.error(e);process.exit(2);}
@@ -129,15 +141,34 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
     },
   });
   t.after(() => bridge.stop());
-  for (let n = 0; n < 2; n++) {
+  for (let n = 0; n < 3; n++) {
+    if (n === 2) writeFileSync(cli + '.typo', 'request correction');
     rmSync(cli + '.completed', { force: true }); order.length = 0;
     const event: MatrixEvent = { type: 'm.room.message', event_id: '$' + n, sender: '@alice:test', origin_server_ts: Date.now(),
       content: { msgtype: 'm.text', body: 'Send a file and continue.', 'm.relates_to': { rel_type: 'm.thread', event_id: '$thread' } } };
     await bridge.handle('!shared:test', event);
+    if (n === 2) assert.match(order.pop() ?? '', /corrected.*typo.txt/);
     assert.deepEqual(order, ['Sending a ready file.', 'ready', 'Done', 'later']);
   }
   const connections = readFileSync(cli + '.connections', 'utf8').trim().split('\n').map(s => JSON.parse(s));
-  assert.equal(connections.length, 2);
+  assert.equal(connections.length, 3);
   assert.notEqual(connections[0].headers.Authorization, connections[1].headers.Authorization);
   for (const connection of connections) await assert.rejects(post(connection, 10));
+});
+
+test('the attachment tool returns a correctable missing path without exposing the host directory', async t => {
+  const root = fixture(t), controller = new AbortController();
+  const sent: string[] = [];
+  const delivery = attachmentDelivery(root, 1024, async files => { sent.push(files[0].path); });
+  const server = await startAttachmentMcp(delivery.action, controller.signal);
+  t.after(() => server.close());
+  const response = await (await post(server, 1, 'tools/call', { files: [{ path: 'mistyped.txt' }] })).json();
+  assert.equal(response.result.isError, true);
+  const message = response.result.content[0].text;
+  assert.match(message, /mistyped\.txt/);
+  assert.ok(!message.includes(root));
+  assert.deepEqual(sent, []);
+  writeFileSync(join(root, 'ready.txt'), 'ok');
+  await post(server, 2);
+  assert.deepEqual(sent, [join(root, 'ready.txt')]);
 });

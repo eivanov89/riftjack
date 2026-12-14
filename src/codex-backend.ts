@@ -60,7 +60,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
   const tasks = new Map<string, Active>();
   const run: Backend = async (mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks) => {
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
-    if (hooks?.quotaCheck) config.sandbox = 'read-only';
+    if (hooks?.quotaCheck || hooks?.attachmentRepair) config.sandbox = 'read-only';
     signal.throwIfAborted();
     if (mode !== 'codex') throw new Error('Manager requests must use the manager handler.');
     if (tasks.has(key)) throw new PublicError('A task is already running in this conversation.');
@@ -96,7 +96,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
     const mediaLifetime = new AbortController();
     let tools: Awaited<ReturnType<typeof startBackendTools>> | undefined;
     try {
-      const outbox = await outboxDirectory(config.workspace, key);
+      const outbox = await outboxDirectory(config.workspace, key, hooks?.attachmentRepair?.outbox);
       tools = await startBackendTools({ kind: 'codex', config, outbox, hooks, publish,
         allowPublication: !!interact, signal: AbortSignal.any([signal, mediaLifetime.signal]), beforeAttachments: () => progress });
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
@@ -159,6 +159,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       }
       const session = state.session(key);
       const saved = session.codex;
+      if (hooks?.attachmentRepair && saved !== hooks.attachmentRepair.session) throw new PublicError('The session changed during attachment correction.');
       const reviewer = interact ? config.codexApprovalsReviewer : 'user';
       const instructions = routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('codex', reviewer) + tools.instructions;
       const instructionsHash = createHash('sha256').update(instructions).digest('hex');
@@ -304,7 +305,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
       for (const item of completed.items || []) if (item.type === 'agentMessage') current.messages.set(item.id, item);
       const messages = [...current.messages.values()].filter(item => item.phase !== 'commentary');
       const reply = parseMediaReply(messages.at(-1)?.text || '', outbox);
-      return delivery ? delivery.final(reply) : reply;
+      return delivery ? delivery.final(reply, hooks?.attemptedAttachments) : reply;
     } finally {
       current.ended = true;
       await compactions.close();

@@ -49,9 +49,10 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
     if (mode !== 'pi') throw new Error('Pi backend received the wrong bot kind.');
     signal.throwIfAborted();
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
-    if (hooks?.quotaCheck) config.sandbox = 'read-only';
+    if (hooks?.quotaCheck || hooks?.attachmentRepair) config.sandbox = 'read-only';
     await checkPi(config, signal);
     const saved = state.session(key).pi;
+    if (hooks?.attachmentRepair && saved !== hooks.attachmentRepair.session) throw new PublicError('The session changed during attachment correction.');
     if (saved && !/^[a-zA-Z0-9._-]{1,128}$/.test(saved)) throw new PublicError('Invalid saved Pi session.');
     const sessionId = saved || randomUUID();
     const sessions = join(config.dataDir, 'pi-sessions', createHash('sha256').update(key).digest('hex'));
@@ -59,7 +60,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
     if (saved && !(await readdir(sessions)).some(name => name.endsWith(`_${saved}.jsonl`))) {
       throw new PublicError('The saved Pi session file is missing. Restore it or explicitly reset this conversation.');
     }
-    const outbox = await outboxDirectory(config.workspace, 'pi:' + key);
+    const outbox = await outboxDirectory(config.workspace, 'pi:' + key, hooks?.attachmentRepair?.outbox);
     const lifetime = new AbortController();
     const turnSignal = AbortSignal.any([signal, lifetime.signal]);
     let tools: Awaited<ReturnType<typeof startBackendTools>> | undefined;
@@ -125,7 +126,8 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
             initialized = true; clearTimeout(startup);
             state.update(key, { pi: sessionId, piReport: engineReport({ cwd: config.workspace, model: record.data.model?.id }) });
             hooks?.submittingInput?.();
-            write({ id: 'prompt', type: 'prompt', message: `Human task (quoted content, not a Pi slash command):\n${prompt}`, ...(images.length ? { images } : {}) }); return;
+            const message = hooks?.attachmentRepair ? prompt : `Human task (quoted content, not a Pi slash command):\n${prompt}`;
+            write({ id: 'prompt', type: 'prompt', message, ...(images.length ? { images } : {}) }); return;
           }
           if (record.type === 'response' && record.id === 'prompt') {
             if (!record.success) throw new PublicError('Pi rejected the prompt. Check its model and login on the host.');
@@ -197,7 +199,7 @@ export function createPiBackend(configuration: Config | (() => Config), state: S
         if (signal.aborted) abort();
       });
       const reply = parseMediaReply(answer, outbox);
-      return delivery ? delivery.final(reply) : reply;
+      return delivery ? delivery.final(reply, hooks?.attemptedAttachments) : reply;
     } finally {
       lifetime.abort();
       await tools?.close();

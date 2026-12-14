@@ -401,13 +401,14 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
   const turn = async (diagnostic: { stage: string; started: number }, ...[mode, prompt, key, signal, sender, attachments = [], interact, publish, hooks]: Parameters<Backend>) => {
     const stage = (name: string) => { diagnostic.stage = name; diagnostic.started = performance.now(); };
     const config = { ...(typeof configuration === 'function' ? configuration() : configuration) };
-    if (hooks?.quotaCheck) config.sandbox = 'read-only';
+    if (hooks?.quotaCheck || hooks?.attachmentRepair) config.sandbox = 'read-only';
     if (mode !== 'claude') throw new Error('Claude backend received the wrong bot kind.');
     signal.throwIfAborted();
     if (!checked) { ({ replay, systemPromptSnapshot, hookEvents } = await checkClaude(config, signal)); checked = true; }
     stage('input preparation');
-    const outbox = await outboxDirectory(config.workspace, 'claude:' + key);
+    const outbox = await outboxDirectory(config.workspace, 'claude:' + key, hooks?.attachmentRepair?.outbox);
     const savedSession = state.session(key).claude;
+    if (hooks?.attachmentRepair && savedSession !== hooks.attachmentRepair.session) throw new PublicError('The session changed during attachment correction.');
     let currentReport: EngineReport | undefined;
     const sessionCheckpoint = (id: string) => contextCheckpoints(state, key, 'claude', config.workspace, id, config.compactionFiles?.['claude:' + id]);
     let checkpoint = savedSession && !hooks?.quotaCheck ? sessionCheckpoint(savedSession) : undefined;
@@ -486,8 +487,10 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         allowPublication: !!interact, signal: AbortSignal.any([signal, turnLifetime.signal]), beforeAttachments: () => progress });
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
-      await runClaude(config, claudeArguments(config, savedSession, interactive,
-        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck, tools.executor), AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
+      const args = claudeArguments(config, savedSession, interactive,
+        routingInstructions + checkpointInstructions + mediaInstructions(outbox, config.maxMediaBytes, !!media) + approvalInstructions('claude', claudeAutoReview(config, !!interact) ? 'auto_review' : 'user') + tools.instructions, publication, background, media, rooms, replay, systemPromptSnapshot, web, hookEvents, github, diagram, confirmation, detached, releaseNotes, hooks?.quotaCheck, tools.executor);
+      if (hooks?.attachmentRepair) args.push('--strict-mcp-config');
+      await runClaude(config, args, AbortSignal.any([signal, confirmationFailure.signal]), (line, stdin) => {
       let message: any;
       try { message = JSON.parse(line); } catch { throw new PublicError('Claude Code returned invalid stream-json output. Check its installed version.'); }
       // Only permission requests and withdrawals cross the subagent boundary.
@@ -650,7 +653,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     // Every queued send has succeeded before a result can be marked delivered.
     if (!results.length) return { text: '', attachments: [], textDelivered: true } satisfies BackendReply;
     const reply = combineReplies(results.map(text => parseMediaReply(text, outbox)));
-    return delivery ? delivery.final(reply) : reply;
+    return delivery ? delivery.final(reply, hooks?.attemptedAttachments) : reply;
   };
   // With --replay-user-messages, an update is written to the running turn's input
   // and accepted once Claude echoes it; otherwise Bridge runs it as a follow-up.

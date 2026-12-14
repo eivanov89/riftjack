@@ -468,6 +468,14 @@ Codex and Claude can send files as soon as they are ready, then continue working
 
 The tool returns a status for each file: `sent` means the Matrix send completed, `uncertain` means delivery was attempted but not confirmed, and `not_sent` means the batch stopped before that file was attempted. These statuses do not indicate whether the person has read or downloaded the file. An unchanged repeated path returns its previous status without another upload in the same turn. Changed bytes or display names under an attempted path are rejected; use a new path and delivery ID for a new version. Files already attempted by the tool are also excluded from the final reply's attachment manifest. Use a new filename for a new version. Receipts persist across turns and restarts. `{"action":"status","id":"preview-1"}` retrieves a receipt; omitting `id` lists the twenty most recent records. Reusing an ID with identical file content returns its saved result; different content is rejected. After an uncertain result, inspect the conversation before requesting another delivery. A new ID is not permission to repeat an uncertain send.
 
+If a file is missing during the tool's initial check, the agent gets the
+relative path and can correct the list before any files in that call go out.
+For a final reply, Riftjack asks the same agent once to check the existing
+outbox in read-only mode. It keeps the original text and sends the available
+files in order, even if the agent cannot fix the path. A single notice reports
+corrected paths, skipped files and any unconfirmed deliveries. Check the chat
+before retrying an unconfirmed file. Riftjack never automatically resends it.
+
 The tool uses a private, authenticated local connection for each turn, closes when the turn ends, and rechecks access and room privacy during delivery. Both engines also retain the final-response attachment manifest for files not yet sent. Final-manifest sends also retain receipts, using an ID derived from the originating event; they appear in the same status history. Tool setup does not change global CLI configuration.
 
 Linked-room `room_messages` sends use the same persistent receipt model with their

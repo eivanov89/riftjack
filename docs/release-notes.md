@@ -4,6 +4,13 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Missing attachments
+
+If a file is missing from a final reply, Riftjack asks the same agent once
+to correct the path. You still receive the text and the other available
+files. A notice tells you which paths the agent corrected, which files were
+skipped and which deliveries Matrix did not confirm.
+
 ## Attachments across Claude answers
 
 When Claude answers an update during the same task, each answer can
