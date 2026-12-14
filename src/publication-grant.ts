@@ -86,9 +86,15 @@ function readGrantFile(file: string, workspaces: readonly string[], files: Set<s
   } finally { closeSync(fd); }
 }
 
-export function publicationMode(grants: readonly PublicationGrant[], unavailable?: ReadonlySet<PublicationGrant>) {
+export function publicationMode(grants: readonly PublicationGrant[], workspace?: string) {
   const exclusive = grants.filter(grant => grant.exclusive);
-  return Object.freeze({ exclusive: exclusive.length > 0, grants: Object.freeze((exclusive.length ? exclusive : grants).filter(grant => !unavailable?.has(grant))) });
+  // An unavailable exclusive route still rules out interactive publication.
+  const selected = exclusive.length ? exclusive : grants;
+  const available = workspace === undefined ? [...selected] : selected.flatMap(entry => {
+    const canonical = canonicalWorkspace(workspace, entry.workspace);
+    return canonical === undefined ? [] : [Object.freeze({ ...entry, workspace: canonical })];
+  });
+  return Object.freeze({ exclusive: exclusive.length > 0, grants: Object.freeze(available) });
 }
 export type PublicationMode = ReturnType<typeof publicationMode>;
 export const interactivePublication = publicationMode([]);
@@ -139,23 +145,9 @@ export function publicationPolicyLoader(dataDir: string, workspaces: readonly st
     }
     return Object.freeze({
       files: Object.freeze([...files]),
-      forWorkspace(workspace: string) {
-        const unavailable = new Set<PublicationGrant>();
-        const grants = declarations.map(entry => {
-          const canonical = canonicalWorkspace(workspace, entry.workspace);
-          const grant = Object.freeze({ ...entry, workspace: canonical ?? resolve(workspace, entry.workspace) });
-          if (canonical === undefined) unavailable.add(grant);
-          return grant;
-        });
-        return publicationMode(grants, unavailable);
-      },
+      forWorkspace: (workspace: string) => publicationMode(declarations, workspace),
     });
   };
-}
-
-export function loadPublicationPolicy(dataDir: string, botDir: string | undefined, workspace: string, workspaces: readonly string[]) {
-  const snapshot = publicationPolicyLoader(dataDir, workspaces)(botDir);
-  return Object.freeze({ mode: snapshot.forWorkspace(workspace), files: snapshot.files });
 }
 
 type Origin = { sender: string; room: string };

@@ -116,7 +116,11 @@ for (const change of ['published-base', 'new-destination'] as const) test(`new-b
   f.git('--git-dir=' + f.remote, 'symbolic-ref', 'HEAD', 'refs/heads/main');
   const r = await preparePublish({ ...f.input, branch: 'feature' }, f.root, signal());
   f.git('push', 'origin', change === 'published-base' ? 'HEAD:main' : 'HEAD:feature');
-  await assert.rejects(pushReviewed(r, signal()), /changed after review/);
+  await assert.rejects(pushReviewed(r, signal()), (error: Error) => {
+    assert.match(error.message, /changed after review/);
+    assert.doesNotMatch(error.message, /request confirmation/i);
+    return true;
+  });
 });
 
 test('creating a branch at an already published tip still requires approval', async t => {
@@ -572,13 +576,13 @@ test('an identity URL rewrite preserves ordinary publication and the standing gr
   const review = await f.prepare();
   assert.equal(review.url, f.remote);
   assert.equal(review.head, f.head);
-  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, branch: 'main', auditor };
+  const grant = { workspace: f.repo, remote: 'origin', url: f.remote, auditor };
   const submit = (mode: ReturnType<typeof publicationMode>) => requestPublish(f.input, f.root, f.root, 1024 ** 2, signal(),
     async () => ({ publish: true }), async () => { throw Error('Reached final authorization'); }, mode);
-  for (const mode of [interactivePublication, publicationMode([{ ...grant, branch: 'other' }])]) {
+  for (const mode of [interactivePublication, publicationMode([{ ...grant, branchPrefix: 'other/' }])]) {
     await assert.rejects(submit(mode), /Reached final authorization/);
   }
-  await assert.rejects(submit(publicationMode([grant])), /stable URL/);
+  await assert.rejects(submit(publicationMode([{ ...grant, branch: 'main', exclusive: true }])), /stable URL/);
   assert.equal(f.remoteHead(), f.base);
 });
 

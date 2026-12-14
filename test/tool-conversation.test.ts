@@ -81,7 +81,8 @@ test('publication uses the original Matrix input on linked home turns', async t 
   const request = { repository: '.', remote: 'origin', branch: 'topic' };
   const bridge = new Bridge({ botId: bot, kind: 'codex', owner, state: f.state, recoverMessages: true, since: 0, timeoutMs: 2000,
     linkedSession: (room, event) => f.links.key(bot, room, event), isAuthorized: sender => sender === owner,
-    isPrivateRoom: async () => true, decoratePrompt: (room, event, prompt, steering) => f.links.prompt(bot, room, event, prompt, steering),
+    isPrivateRoom: async () => true,
+    decoratePrompt: (room, event, prompt, steering, supplemental) => f.links.prompt(bot, room, event, prompt, steering, supplemental),
     promptDelivered: () => f.links.acknowledge(bot), publications: jobs, publish: async () => assert.fail('Expected durable publication'), reply: async () => {}, report: error => { throw error; },
     run: async (_mode, prompt, _key, signal, _sender, _files, _interact, publish) => {
       prompts.push(prompt); await publish!(request, signal); return 'Done';

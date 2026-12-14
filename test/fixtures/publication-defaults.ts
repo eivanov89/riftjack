@@ -63,7 +63,7 @@ globalThis.fetch = async (input, init) => {
   throw Error('Unexpected request in manager fixture.');
 };
 
-// Restore the missing bot directory after startup attempts its first connection.
+// Restore the missing workspace and optionally the store before the retry.
 const recoveringPolicy = process.env.TEST_RECOVER_POLICY;
 if (recoveringPolicy) {
   globalThis.setTimeout = new Proxy(realTimeout, {
@@ -71,7 +71,8 @@ if (recoveringPolicy) {
       if (args[1] === 30_000) {
         globalThis.setTimeout = target;
         renameSync('offline', join(process.env.RIFTJACK_WORKSPACE!, 'next'));
-        writeFileSync(recoveringPolicy, 'null');
+        if (process.env.TEST_RESTORE_STORE) renameSync('store', process.env.TEST_RESTORE_STORE);
+        else writeFileSync(recoveringPolicy, 'null');
         args[1] = 50;
       }
       return Reflect.apply(target, receiver, args);

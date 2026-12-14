@@ -630,7 +630,10 @@ test('a temporarily inaccessible ledger target defers its owner without disablin
   }));
   syncBuiltinESMExports();
   try {
-    assert.ok(checkExecutorJournals(f.data, bots).unavailable.has(f.dir));
+    const layout = checkExecutorJournals(f.data, bots);
+    assert.ok(layout.unavailable.has(f.dir));
+    assert.ok(layout.searchableStores.has(f.dir));
+    assert.ok(!layout.checked.has(f.dir));
     assert.throws(() => checkExecutorJournals(f.data, bots, f.dir), { code: 'EACCES' });
     assert.doesNotThrow(() => checkExecutorJournals(f.data, bots, third));
   } finally { blocked.mock.restore(); syncBuiltinESMExports(); }

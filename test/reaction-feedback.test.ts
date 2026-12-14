@@ -253,7 +253,9 @@ test('Grok feedback enters the durable worker queue in the target thread and ded
   assert.equal(queue.list().length, 1); assert.equal(queue.list()[0].id, task.id);
 });
 
-for (const timing of ['during acceptance', 'during refusal', 'after refusal']) test('publication authority ' + timing + ' of reaction feedback', async t => {
+for (const timing of ['during acceptance', 'during refusal', 'after refusal', 'after owner steering']) test('publication authority ' + timing + (timing === 'after owner steering' ? '' : ' of reaction feedback'), async t => {
+  const steering = timing === 'after owner steering';
+  const publishAfterUpdate = steering || timing === 'after refusal';
   const started = deferred(), release = deferred(), submitted = deferred(), updates: string[] = [];
   const dir = directory(t), state = new State(join(dir, 'state.json'));
   let origin: unknown = 'no submission', publish!: () => Promise<string>;
@@ -273,16 +275,16 @@ for (const timing of ['during acceptance', 'during refusal', 'after refusal']) t
     },
     steer: async prompt => {
       updates.push(prompt);
-      if (timing !== 'after refusal') await publish();
-      return timing === 'during acceptance';
+      if (!publishAfterUpdate) await publish();
+      return steering || timing === 'during acceptance';
     },
     reply: async () => {}, report: error => { throw error; } });
   const task = bridge.handle(room, message()); await started.promise;
   try {
-    await bridge.handle(room, reaction('👎'));
+    await bridge.handle(room, steering ? { ...message('Keep the same branch'), event_id: '$update' } : reaction('👎'));
     assert.equal(updates.length, 1);
-    if (timing === 'after refusal') await publish();
+    if (publishAfterUpdate) await publish();
     await submitted.promise;
-    assert.deepEqual(origin, timing === 'after refusal' ? { sender: owner, room } : undefined);
+    assert.deepEqual(origin, publishAfterUpdate ? { sender: owner, room } : undefined);
   } finally { release.resolve(); await task; publications.stop(); }
 });

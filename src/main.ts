@@ -24,7 +24,7 @@ import { withEngineSettings } from './engine-settings.js';
 import { parseBotSettingsRequest, manageBotSettings, showBotOptions } from './bot-settings.js';
 import { BackgroundTasks, handoffNotice } from './background-tasks.js';
 import { RunJournal } from './run-journal.js';
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { InstanceBusyError, lockInstance } from './instance-lock.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -119,6 +119,11 @@ async function main() {
   let loadPolicy: ReturnType<typeof publicationPolicyLoader>;
   const publicationPolicies = new Map<string, ReturnType<typeof loadPolicy>>();
   const protectedPublicationFiles = new Set<string>();
+  const rememberPolicy = (userId: string, policy: ReturnType<typeof loadPolicy>) => {
+    publicationPolicies.set(userId, policy);
+    for (const file of policy.files) protectedPublicationFiles.add(file);
+    return policy;
+  };
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   let checkedStores = new Set<string>();
   try {
@@ -138,19 +143,13 @@ async function main() {
       const stores = botStores(config.dataDir, saved);
       const layout = checkExecutorJournals(config.dataDir, stores);
       checkedStores = layout.checked;
+      for (const { dir, userId } of stores) {
+        if (!layout.searchableStores.has(dir)) continue;
+        rememberPolicy(userId, loadPolicy(dir));
+      }
       if (layout.unavailable.size) {
         const affected = stores.filter(store => layout.unavailable.has(store.dir)).map(store => store.userId);
-        console.warn(`Executor layout check incomplete. The connector will retry unavailable stores individually for ${affected.join(', ')}.`);
-      }
-      for (const { dir, userId } of stores) {
-        // Defer only an inaccessible store. A missing workspace or ledger
-        // target must not hide an invalid declaration in a readable store.
-        if (layout.unavailable.has(dir)) {
-          try { accessSync(dir, constants.X_OK); } catch { continue; }
-        }
-        const policy = loadPolicy(dir);
-        publicationPolicies.set(userId, policy);
-        for (const file of policy.files) protectedPublicationFiles.add(file);
+        console.warn(`Store check incomplete. The connector will retry unavailable stores individually for ${affected.join(', ')}.`);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -381,9 +380,8 @@ async function main() {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     // Check retries and newly created stores before their first write.
     if (!checked) checkExecutorJournals(config.dataDir, botStores(config.dataDir, accounts.list()), dir);
-    const policySnapshot = publicationPolicies.get(account.userId) ?? loadPolicy(dir, savedWorkspaces(config, accounts.list()));
-    publicationPolicies.set(account.userId, policySnapshot);
-    for (const file of policySnapshot.files) protectedPublicationFiles.add(file);
+    const policySnapshot = publicationPolicies.get(account.userId)
+      ?? rememberPolicy(account.userId, loadPolicy(dir, savedWorkspaces(config, accounts.list())));
     const publication = policySnapshot.forWorkspace(botConfig.workspace);
     const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.

@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { validId } from './executor-protocol.js';
 
@@ -41,7 +41,12 @@ export function checkExecutorJournals(dataDir: string, bots: { dir: string; kind
       if (probe(dir, () => lstatSync(dir, { throwIfNoEntry: false }))) unavailable.add(dir);
       continue;
     }
-    if (!root.isDirectory()) continue;
+    if (!root.isDirectory()) {
+      unavailable.add(dir);
+      continue;
+    }
+    // Keep the identity below even if child files cannot be accessed.
+    probe(dir, () => accessSync(dir, constants.X_OK));
     const id = identity(root);
     if (dir === starting) startingRoot = id;
     const owner = managed.get(id);
@@ -50,8 +55,11 @@ export function checkExecutorJournals(dataDir: string, bots: { dir: string; kind
       throw Error('Use a separate store directory for each executor bot.');
     }
     managed.set(id, { executor });
-    checked.add(dir);
+    if (!unavailable.has(dir)) checked.add(dir);
   }
+  // An inaccessible journal target does not prevent reading unrelated
+  // files in the bot's own directory.
+  const searchableStores = new Set(checked);
   const files = new Map<string, string>();
   for (const { dir, kind } of bots) {
     if (!isExecutorBot(kind)) continue;
@@ -85,7 +93,7 @@ export function checkExecutorJournals(dataDir: string, bots: { dir: string; kind
     }
   }
   for (const dir of unavailable) checked.delete(dir);
-  return { unavailable, checked };
+  return { searchableStores, unavailable, checked };
 }
 
 export function executorFileOutsideWorkspace(file: string, workspace: string) {

@@ -357,7 +357,7 @@ async function prepareWithContext(input: PublicationInput, context: PublicationC
 async function verifyUpstream(ref: PublishReview['upstreamReference'], signal: AbortSignal, repository: Repository, standingGrant: boolean): Promise<void> {
   if (ref && (await publicationDestination(repository, ref.remote, signal, standingGrant) !== ref.url ||
       await remoteHead(repository, ref.url, ref.ref, signal) !== ref.head)) {
-    throw new PublicError('The published review base changed after review. Prepare a new report and request confirmation again. No push was made.');
+    throw new PublicError('The published review base changed after review. Submit a new publication request for the updated state. No push was made.');
   }
 }
 
@@ -365,7 +365,7 @@ export async function pushReviewedBatch(review: PublishBatchReview, signal: Abor
   const repository = worktree ?? review.repository;
   if (worktree && worktree.path !== review.repository) throw new PublicError('The publication worktree does not match the reviewed repository.');
   if (await publicationDestination(repository, review.remote, signal, !!worktree) !== review.url) {
-    throw new PublicError('The destination changed after review. Prepare a new report and request confirmation again.');
+    throw new PublicError('The destination changed after review. Submit a new publication request for the updated state.');
   }
   const refs = [...new Set(review.branches.flatMap(branch =>
     ['refs/heads/' + branch.branch, ...branch.publishedReferences.map(ref => ref.ref)]))];
@@ -377,19 +377,10 @@ export async function pushReviewedBatch(review: PublishBatchReview, signal: Abor
     if ((current.get('refs/heads/' + branch.branch) ?? null) !== branch.base ||
         (branch.baseReference && current.get(branch.baseReference.ref) !== branch.baseReference.head) ||
         branch.publishedReferences.some(ref => current.get(ref.ref) !== ref.head)) {
-      throw new PublicError(`Remote references changed after review (${branch.branch}). Prepare a new report and request confirmation again. No push was made.`);
+      throw new PublicError(`Remote references changed after review (${branch.branch}). Submit a new publication request for the updated state. No push was made.`);
     }
   }
-  await authorize();
-  signal.throwIfAborted();
-  const cwd = checkedPath(repository);
-  try {
-    await git(cwd, ['-c', 'push.followTags=false', 'push', '--atomic', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
-      ...review.branches.map(b => '--force-with-lease=refs/heads/' + b.branch + ':' + (b.base ?? '')),
-      '--', review.url, ...review.branches.map(b => b.head + '^{commit}:refs/heads/' + b.branch)], signal);
-  } catch (cause) {
-    throw pushFailure(review.url, cause, 'Atomic publication was not confirmed. No non-atomic fallback or automatic retry was attempted. An interrupted push may have completed; check all destination branches before retrying. The server must support atomic push.');
-  }
+  await pushReviewedRefs(repository, review, signal, authorize);
 }
 
 export async function pushReviewed(review: PublishReview, signal: AbortSignal, authorize: () => Promise<void> = async () => {}, worktree?: PublicationWorktree): Promise<void> {
@@ -400,20 +391,29 @@ export async function pushReviewed(review: PublishReview, signal: AbortSignal, a
       await publicationDestination(repository, review.remote, signal, !!worktree) !== review.url ||
       await remoteHead(repository, review.url, 'refs/heads/' + review.branch, signal) !== review.base ||
       (review.baseReference && await remoteHead(repository, review.url, review.baseReference.ref, signal) !== review.baseReference.head)) {
-    throw new PublicError('HEAD or the destination changed after review. Prepare a new report and request confirmation again.');
+    throw new PublicError('HEAD or the destination changed after review. Submit a new publication request for the updated state.');
   }
   const currentPublished = new Map((await publishedBranches(repository, review.url, review.publishedReferences.map(ref => ref.ref), signal)).map(ref => [ref.ref, ref.head]));
   if (review.publishedReferences.some(ref => currentPublished.get(ref.ref) !== ref.head)) {
-    throw new PublicError('Published reference changed after review. Prepare a new report and request confirmation again.');
+    throw new PublicError('Published reference changed after review. Submit a new publication request for the updated state.');
   }
+  await pushReviewedRefs(repository, review, signal, authorize);
+}
+
+async function pushReviewedRefs(repository: Repository, review: PublishReview | PublishBatchReview, signal: AbortSignal, authorize: () => Promise<void>) {
+  const atomic = 'branches' in review;
+  const branches = atomic ? review.branches : [review];
   await authorize();
   signal.throwIfAborted();
   const cwd = checkedPath(repository);
   try {
-    await git(cwd, ['-c', 'push.followTags=false', 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
-      '--force-with-lease=refs/heads/' + review.branch + ':' + (review.base ?? ''), '--', review.url, review.head + '^{commit}:refs/heads/' + review.branch], signal);
+    await git(cwd, ['-c', 'push.followTags=false', 'push', ...(atomic ? ['--atomic'] : []), '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
+      ...branches.map(b => '--force-with-lease=refs/heads/' + b.branch + ':' + (b.base ?? '')),
+      '--', review.url, ...branches.map(b => b.head + '^{commit}:refs/heads/' + b.branch)], signal);
   } catch (cause) {
-    throw pushFailure(review.url, cause, 'Publication was not confirmed. It may have reached the remote; check the destination before retrying. Nothing was retried automatically.');
+    throw pushFailure(review.url, cause, atomic
+      ? 'Atomic publication was not confirmed. No non-atomic fallback or automatic retry was attempted. An interrupted push may have completed. Check all destination branches before retrying. The server must support atomic push.'
+      : 'Publication was not confirmed. It may have reached the remote. Check the destination before retrying. Nothing was retried automatically.');
   }
 }
 

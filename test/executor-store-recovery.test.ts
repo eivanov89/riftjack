@@ -21,6 +21,20 @@ function startConnector(root: string, offline: string, volume?: string, missing?
   return readFileSync(join(root, 'lifecycle'), 'utf8').trim().split('\n');
 }
 
+test('a non-directory Pi store leaves healthy bots online and can be repaired before retry', t => {
+  const root = mkdtempSync(join(tmpdir(), 'riftjack-store-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const data = join(root, 'data');
+  const accounts = ['offline', 'healthy'].map(name => ({
+    userId: `@${name}:test`, accessToken: name, kind: 'pi', name, roomId: `!${name}:test`,
+  }));
+  const offline = join(data, 'bots', createHash('sha256').update(accounts[0].userId).digest('hex'));
+  mkdirSync(join(data, 'bots'), { recursive: true });
+  writeFileSync(join(data, 'accounts.json'), JSON.stringify(accounts));
+  writeFileSync(offline, 'temporarily unavailable', { mode: 0o700 });
+  assert.deepEqual(startConnector(root, offline), ['backoff', 'start:healthy', 'start:offline']);
+});
+
 test('a failed workspace lookup consumes the initial store check before retry', t => {
   const root = mkdtempSync(join(tmpdir(), 'riftjack-store-retry-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

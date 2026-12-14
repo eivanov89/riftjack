@@ -8,7 +8,24 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { State } from '../src/state.js';
 import { sessionKey } from '../src/bridge.js';
-import { auditGrantedPublication, grantsDestination, loadPublicationPolicy, publicationForRequest, publicationPolicyLoader } from '../src/publication-grant.js';
+import { auditGrantedPublication, grantsDestination, publicationForRequest, publicationMode, publicationPolicyLoader, selectPublicationGrant } from '../src/publication-grant.js';
+
+function loadPublicationPolicy(dataDir: string, botDir: string | undefined, workspace: string, workspaces: readonly string[]) {
+  const snapshot = publicationPolicyLoader(dataDir, workspaces)(botDir);
+  return { mode: snapshot.forWorkspace(workspace), files: snapshot.files };
+}
+
+test('overlapping grants select the first auditor but any refusal blocks history replacement', () => {
+  const target = { repository: '/srv/demo', remote: 'origin', url: '/srv/remote', branch: 'tasks/demo', upstreamReference: null };
+  const common = { workspace: target.repository, remote: target.remote, url: target.url };
+  const broad = { ...common, branchPrefix: '', auditor: '/opt/demo/all', historyReplacement: 'prompt' as const };
+  const narrow = { ...common, branchPrefix: 'tasks/', auditor: '/opt/demo/tasks' };
+  for (const grants of [[broad, narrow], [narrow, broad]]) {
+    const mode = publicationMode(grants);
+    assert.equal(selectPublicationGrant(mode, [target])?.auditor, grants[0].auditor);
+    assert.throws(() => selectPublicationGrant(mode, [{ ...target, historyReplacement: true }]), /fast-forward/);
+  }
+});
 
 test('default repository aliases resolve within the bot workspace', t => {
   const data = mkdtempSync(join(tmpdir(), 'grant-workspace-'));
@@ -239,6 +256,30 @@ test('installed policy slots distinguish absent entries from unresolvable links'
   }
 });
 
+test('a saved bot without directory search access defers policy loading until its store returns', {
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, t => {
+  const data = mkdtempSync(join(tmpdir(), 'policy-store-'));
+  const workspace = join(data, 'work'), userId = '@offline:example.com';
+  const dir = join(data, 'bots', createHash('sha256').update(userId).digest('hex'));
+  mkdirSync(workspace);
+  mkdirSync(dir, { recursive: true });
+  t.after(() => { chmodSync(dir, 0o700); rmSync(data, { recursive: true, force: true }); });
+  writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ name: 'Demo', kind: 'grok', userId, workspace, accessToken: 'fixture' }]));
+  const check = () => spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--check-config'], {
+    env: { PATH: process.env.PATH, MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: '@alice:example.com',
+      DATA_DIR: data, RIFTJACK_WORKSPACE: workspace }, timeout: 10000, encoding: 'utf8' });
+  chmodSync(dir, 0o600);
+  const offline = check();
+  assert.equal(offline.status, 0, offline.stderr);
+  assert.ok(offline.stderr.includes(userId));
+  chmodSync(dir, 0o700);
+  writeFileSync(join(dir, 'publication-grant.json'), '{}');
+  const invalid = check();
+  assert.equal(invalid.status, 78, invalid.stderr);
+  assert.match(invalid.stderr, /publication grant/i);
+});
+
 test('startup and offline configuration checks reject installed policy links with missing targets', t => {
   const data = mkdtempSync(join(tmpdir(), 'policy-preflight-'));
   t.after(() => rmSync(data, { recursive: true, force: true }));
@@ -358,20 +399,25 @@ test('first connection checks the policy and its auditors against current worksp
   assert.equal(next(bot, [first, second]).forWorkspace(second).grants[0].workspace, realpathSync(second));
 });
 
-test('a saved bot retains its per-bot declarations while its workspace is offline', t => {
+for (const missing of [false, true]) test(missing
+  ? 'a saved bot loads its per-bot declarations when its missing store returns'
+  : 'a saved bot retains its per-bot declarations while its workspace is offline', t => {
   const root = mkdtempSync(join(tmpdir(), 'grant-recover-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const data = join(root, 'data'), base = join(root, 'workspace'), workspace = join(base, 'next'), userId = '@builder:example.com';
   const bot = join(data, 'bots', createHash('sha256').update(userId).digest('hex'));
-  mkdirSync(bot, { recursive: true }); mkdirSync(base);
+  const store = missing ? join(root, 'store') : bot;
+  mkdirSync(store, { recursive: true }); mkdirSync(base);
+  if (missing) mkdirSync(join(data, 'bots'), { recursive: true });
   writeFileSync(join(data, 'accounts.json'), JSON.stringify([{ name: 'Builder', kind: 'codex', userId, workspace,
     accessToken: 'builder', roomId: '!builder:example.com' }]));
-  const file = join(bot, 'publication-grants.json');
+  const file = join(store, 'publication-grants.json');
   const grant = exclusiveFixtureGrant(data, workspace, join(root, 'offline'));
   writeFileSync(file, JSON.stringify([grant.entry]));
   const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--import',
     new URL('./fixtures/publication-defaults.ts', import.meta.url).href, fileURLToPath(new URL('../src/main.ts', import.meta.url))], {
     cwd: root, env: { PATH: process.env.PATH, HOME: root, DATA_DIR: data, RIFTJACK_WORKSPACE: base, TEST_RECOVER_POLICY: file,
+      TEST_RESTORE_STORE: missing ? bot : undefined,
       MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: '@alice:example.com' }, timeout: 10000, encoding: 'utf8' });
   assert.equal(result.error, undefined, result.stderr);
   assert.equal(result.status, 0, result.stderr);
