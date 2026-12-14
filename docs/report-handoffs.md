@@ -1,6 +1,6 @@
 # Authenticated report handoffs
 
-Link two local Codex, Claude or Pi agents on the same connector to an encrypted shared room and their private home chats. Both agents use the connector’s case ledger. See the [linked-room setup](shared-conversations.md). Place `case-handoffs.json` in the connector data directory. For example:
+For the built-in report exchange, link two local Codex, Claude or Pi agents on the same connector to an encrypted shared room and their private home chats. Additional phases can involve other agents and rooms on that connector. All participants use the same case ledger. See the [linked-room setup](shared-conversations.md). Place `case-handoffs.json` in the connector data directory.
 
 ```json
 {"coordinator":"@coordinator:example.com","author":"@author:example.com","room":"!reports:example.com","state":"/srv/demo/active-case.json"}
@@ -42,9 +42,9 @@ A pause suspends submission and notification delivery. On resume, matching notic
 
 A successful send confirms the case receipt. The recipient creates one durable notification when it decrypts the matching room event and verifies it against the receipt. If the event is redacted before sync or the recipient lacks decryption keys, the send can succeed without a notification. An interrupted model turn can resume that same notification with a recovery message.
 
-The ledger is intended for a small installation with one active dispatch and tens of retained dispatches. Each dispatch adds up to five receipts. While a notice is outstanding, the connector reads the whole ledger on each background scan. Each update rewrites and flushes the file. Monitor scan latency before expanding to larger histories. Deleting receipts can allow duplicate delivery.
+The ledger is intended for a small installation with one active dispatch and tens of retained dispatches. Each dispatch has five built-in receipt slots and one more per configured phase. While a notice is outstanding, the connector reads the whole ledger on each background scan. Each update rewrites and flushes the file. Monitor scan latency before expanding to larger histories. Deleting receipts can allow duplicate delivery.
 
-The connector checks the initiating room and the report room before sending. Before a notice enters the recipient’s queue and again before the model turn starts, it checks the report room and the recipient’s pinned home. Those checks remain conditional through backend startup and retries until the connector submits the prompt. If any linked agent observes a denial or Matrix reports a membership or privacy change in either required room during that interval, the operation must pass fresh checks before proceeding.
+The connector checks the initiating room and the phase’s configured room before sending. Before a notice enters the recipient’s queue and again before the model turn starts, it checks the shared room on the receipt and the recipient’s pinned home. Those checks remain conditional through backend startup and retries until the connector submits the prompt. If any linked agent observes a denial or Matrix reports a membership or privacy change in either required room during that interval, the operation must pass fresh checks before proceeding.
 
 Keep the recipient’s background journal with the case ledger during recovery. If the connector stops between queueing a notice and recording the outcome in the ledger, the journal retains the handoff ID until the ledger confirms the outcome. Ordinary notification history can expire during that interval without creating a second notice.
 
@@ -74,10 +74,14 @@ An operator can add an ordered `phases` list to `case-handoffs.json`. Use a uniq
 
 With this configuration, the operator sets `active.master` to the proposal commit. A confirmed proposal permits the reviewer to send an assessment at that same revision. A confirmed assessment permits the author to send the initial report in the reports room. A reservation awaiting confirmation cannot authorize a successor. Each new dispatch has its own receipts.
 
+Keep a pinned revision fixed for the life of the dispatch. To replace the proposal commit, start a new dispatch. Changing `active.master` in place suspends delivery of the original proposal notice until the value is restored. The original slot stays occupied and its confirmed receipt still permits an assessment at the original revision.
+
 In a custom phase, `requires` and `sameRevisionAs` refer to another custom phase listed earlier in `phases`. Both require its confirmed receipt. `sameRevisionAs` also requires the same revision. Use `dispatchRevision` to pin a phase to a revision field in the active dispatch. Use `reportRequires` to name the custom phase that must complete before the built-in initial report. Private notification delivery checks the actual shared room for each receipt as well as the recipient’s home room.
 
 When a route is removed, the next delivery pass drops pending text from the handoff ledger and keeps the receipt. While the handoff policy is installed and the recipient is still a linked agent, a delayed matching echo can confirm the transaction. Unlinking the recipient stops that agent from observing handoff echoes. An unconfirmed transaction then follows the retry rules above.
 
 Restoring a route does not recover discarded text. If Matrix replays the original verified echo in the same active dispatch, the connector can deliver the notice once. Removing the entire policy disables handoff processing and leaves the ledger in place. Restoring that policy can deliver a still-pending notice in the same dispatch.
+
+If only a prerequisite changes, the dependent handoff waits until the current rules allow it again. An identical retry can then use its original transaction. Replacing the dispatch or the recipient’s home session, or withdrawing a round-two follow-up, still cancels outstanding delivery.
 
 A notice already admitted to the bot’s background queue follows that queue’s cancellation rules. A cancelled entry retains its message on disk until the queue removes the entry.

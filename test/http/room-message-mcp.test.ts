@@ -48,6 +48,11 @@ test('room MCP advertises mention and passes it through validated', async t => {
   assert.ok(tools[0].inputSchema.properties.action.enum.includes('receive_attachment'));
   assert.ok(tools[0].inputSchema.properties.action.enum.includes('send_files'));
   assert.deepEqual(tools[0].inputSchema.properties.handoff.properties.round.enum, [2]);
+  const phaseSchema = tools[0].inputSchema.properties.handoff.properties.phase;
+  for (const phase of ['report', 'correction', 'revised-report']) {
+    assert.ok(phaseSchema.description?.split(/[^a-z-]+/).includes(phase), phase);
+  }
+  assert.match('proposal', new RegExp(phaseSchema.pattern));
   assert.equal((await (await post(server, 2, { ...request, mention: true })).json()).result.isError, undefined);
   // A mentioning text must fit whole into the notice that quotes it.
   const long = (await (await post(server, 3, { ...request, id: 'long', text: 'x'.repeat(7000), mention: true })).json()).result;

@@ -59,16 +59,17 @@ class Client extends MessageMatrixClient {
   }
 }
 
-for (const linked of [true, false]) test('a decrypted echo after phase removal respects recipient link state: ' + linked, async t => {
+for (const mode of ['same', 'unlinked', 'replacement', 'replacement without echo']) test('phase removal respects recipient link state: ' + mode, async t => {
+  const linked = mode !== 'unlinked', replaced = mode.startsWith('replacement');
   const f = linkedToolsFixture(t), store = storage(t);
   const reviewer = '@reader:example.com', home = '!reader:example.com', session = 'reader-session';
   const config = join(f.dir, 'links.json'), defaults = JSON.parse(readFileSync(config, 'utf8'));
-  f.state.update(JSON.stringify([home, owner, null]), { codex: session });
   const accounts = [bot, peer, reviewer].map(userId => ({ userId, kind: 'codex' as const, name: userId, accessToken: 'test' }));
-  const links = (enabled: boolean) => {
+  const links = (enabled: boolean, currentSession = session) => {
     const data = structuredClone(defaults);
     if (enabled) {
-      data.agents.push({ bot: reviewer, owner, home, session });
+      f.state.update(JSON.stringify([home, owner, null]), { codex: currentSession });
+      data.agents.push({ bot: reviewer, owner, home, session: currentSession });
       data.rooms.push({ room, owner, bots: [bot, reviewer] });
     }
     writeFileSync(config, JSON.stringify(data));
@@ -79,19 +80,21 @@ for (const linked of [true, false]) test('a decrypted echo after phase removal r
   const registry = (routes: typeof phase[], conversations: ConversationLinks) => {
     writeFileSync(join(f.dir, 'case-handoffs.json'), JSON.stringify({ state, room: shared, author: bot, coordinator: peer, phases: routes }));
     const handoffs = CaseHandoffs.load(f.dir)!;
-    handoffs.validateParticipants((id, room) => {
-      const agent = conversations.agent(id);
-      if (agent && conversations.room(id, room)) return { room: agent.home, sender: agent.owner, session: agent.session,
-        key: conversations.key(id, agent.home, { sender: agent.owner }), ...(agent.thread && { thread: agent.thread }) };
-    });
+    handoffs.validateLinks(conversations, accounts);
     return handoffs;
   };
   writeFileSync(ledger, '{}');
   writeFileSync(state, JSON.stringify({ active: { case: caseId, dispatch: 'one' } }));
   const body = 'Ready for review', id = '$late';
-  const { grant } = registry([phase], links(true)).reserve(bot, room, reviewer,
+  const entry = registry([phase], links(true)).reserve(bot, room, reviewer,
     { case: caseId, phase: phase.phase, revision: 'a'.repeat(40) }, body);
-  const updatedLinks = links(linked), current = registry([], updatedLinks);
+  const { grant } = entry;
+  const updatedLinks = links(linked, replaced ? 'new-session' : session), current = registry([], updatedLinks);
+  if (mode === 'replacement without echo') {
+    current.pendingRooms(bot);
+    assert.throws(() => registry([phase], links(true)).recheck(entry));
+    return;
+  }
   const client = new Client(store);
   let ordinary = 0;
   client.protocol = async () => { ordinary++; };
@@ -105,6 +108,9 @@ for (const linked of [true, false]) test('a decrypted echo after phase removal r
   assert.equal(receipt.event ?? null, linked ? id : null);
   assert.equal(receipt.pending, undefined);
   assert.equal(ordinary, linked ? 0 : 1);
+  const restored = registry([phase], links(true));
+  if (replaced) assert.throws(() => restored.recheck(entry));
+  else assert.equal(restored.recheck(entry), linked ? id : undefined);
 });
 
 test('failed decryptions survive restart and re-enter discovery/inbox before the sync checkpoint', async t => {

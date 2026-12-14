@@ -24,8 +24,8 @@ function fixture(t: TestContext) {
   const save = (data: unknown) => writeFileSync(state, JSON.stringify(data));
   save({ active });
   writeFileSync(ledger, '{}', { flag: 'wx' });
-  const reload = (target: typeof home = home) => {
-    const registry = new CaseHandoffs({ state, coordinator, author, room }, ledger);
+  const reload = (target: typeof home = home, reportRoom = room) => {
+    const registry = new CaseHandoffs({ state, coordinator, author, room: reportRoom }, ledger);
     registry.validateParticipants(() => target);
     return registry;
   };
@@ -57,6 +57,22 @@ function confirmFirstExchange(h: CaseHandoffs) {
 
 const follow = { ...correction, revision: B, round: 2 } as const;
 const final = { ...revised, revision: C, round: 2 } as const;
+for (const change of ['room only', 'session', 'dispatch', 'withdrawal']) test('follow-up reservation across report room change: ' + change, t => {
+  const f = fixture(t), h = f.reload();
+  confirmFirstExchange(h);
+  const approved = { ...active, followup: B };
+  f.save({ active: approved });
+  const entry = h.reserve(coordinator, room, author, follow, 'Review');
+  if (change === 'withdrawal') f.save({ active });
+  if (change === 'dispatch') f.save({ active: { ...approved, dispatch: 'another' } });
+  const changed = f.reload(change === 'session' ? { ...home, session: 'new' } : home, '!other:example.com');
+  assert.deepEqual(changed.pendingRooms(author), []);
+  assert.throws(() => changed.recheck(entry));
+  f.save({ active: approved });
+  if (change === 'room only') assert.equal(f.reload().recheck(entry), undefined);
+  else assert.throws(() => f.reload().recheck(entry), /changed/);
+});
+
 test('round two reconciles one accepted Matrix transaction after restart', async t => {
   for (const recovery of ['echo', 'retry']) for (const withdrawn of [false, true]) {
     await t.test(recovery + (withdrawn ? ' after withdrawal' : ''), async t => {
