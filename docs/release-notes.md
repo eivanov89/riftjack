@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Backup command executor
+
+The Linux installer accepts `--backup` to set up a second executor with
+its own Matrix account, workspace and queue. Optional [systemd checks](executor.md#optional-backup-executor-and-independent-checks)
+let either account see the latest health result for each service.
+
 ## Claude weekly quota
 
 `!usage` now reads the weekly total even when Claude Code includes a progress

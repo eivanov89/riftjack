@@ -35,6 +35,74 @@ limited mode. Its workspace, credentials, policy and device state live under
 existing managed installation. For logs use `sudo journalctl -fu riftjack-executor`.
 To connect agents on another host, follow [Link an existing agent room](#link-an-existing-agent-room).
 
+## Optional backup executor and independent checks
+
+After installing the primary with the wizard, run the same installer again
+with a second Matrix account. Create a separate encrypted room for the backup.
+Choose the senders for that room independently.
+
+```sh
+sudo python3 -I install-executor.py --backup
+```
+
+The second service, OS user and home are named `riftjack-executor-backup`.
+The wizard checks the primary Matrix ID before login. Each service has its own
+credentials, device, policy, workspace and queue. A job sent to both can run
+twice. If a reply is late, check the original room and job ID before taking
+any action. Both services depend on the same host and can compete for build
+resources. Only the administrator should stop or upgrade them, one at a time.
+This setup provides a second command channel without granting either service
+control over the other.
+
+To monitor both from a reviewed Riftjack checkout, install these files as
+root on the executor host. The timers run the checks as the respective
+service users. They never restart services or submit jobs.
+
+```sh
+sudo install -D -m 0644 scripts/executor-watch.py /usr/local/lib/riftjack/executor-watch.py
+sudo install -m 0644 scripts/systemd/riftjack-watch@.service scripts/systemd/riftjack-watch@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now riftjack-watch@riftjack-executor.timer riftjack-watch@riftjack-executor-backup.timer
+```
+
+Once the first checks finish, run either command from either service account.
+The `health` command reads systemd metadata only. Its exit code and the
+printed summary disclose no job identifiers, command arguments or room names.
+
+```sh
+python3 -I /usr/local/lib/riftjack/executor-watch.py health riftjack-executor
+python3 -I /usr/local/lib/riftjack/executor-watch.py health riftjack-executor-backup
+```
+
+Each timer runs about every 30 seconds. An exit code of 0 means the process
+was running, the queue was readable with no uncertain job or stale runner,
+and Matrix storage had been written within four minutes. An idle room can
+also have an old file. Confirm delivery with a new, uniquely named harmless
+job in the target room when testing end-to-end connectivity.
+
+| Code | Observation |
+| --- | --- |
+| 10 | Executor offline |
+| 11, 12 | Uncertain job or stale runner heartbeat |
+| 13, 14 | Stale Matrix storage or unavailable state |
+| 15 | Another check holds this target's lock |
+| 16 | Work or replies pending during an idle check |
+| 17 | Timer inactive or no completed check within 90 seconds |
+
+Before manual maintenance, pause submissions and check the target as its
+own service user. For example, to check the primary, run
+
+```sh
+sudo -u riftjack-executor python3 -I /usr/local/lib/riftjack/executor-watch.py idle riftjack-executor
+```
+
+This check shares `admin.primary.lock` with the primary timer. The backup uses
+`admin.backup.lock` in its own state directory. The lock is released on exit.
+An idle result describes that instant and cannot prevent subsequent submissions.
+Keep submissions paused while working and verify the first service before
+changing the second. To stop monitoring, use `systemctl disable --now` with
+the two timer names above. This leaves the executors running.
+
 ## Manual install
 
 Use a 64-bit OS and Node.js 24 or newer. On ARM64, the pinned Matrix crypto

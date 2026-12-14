@@ -20,14 +20,20 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 
-USER = SERVICE = "riftjack-executor"
-HOME = Path("/var/lib") / USER
-INSTANCE = HOME / "instance"
-CODE = HOME / "riftjack"
-NODE = HOME / "node"
-UNIT_PATH = Path("/etc/systemd/system") / (SERVICE + ".service")
 REPOSITORY = "https://github.com/reikairo/riftjack.git"
-UNIT = f"""[Unit]
+PRIMARY = "riftjack-executor"
+
+
+def select_service(backup):
+    # The installer and the unprivileged provisioning subprocess must agree.
+    global USER, SERVICE, HOME, INSTANCE, CODE, NODE, UNIT_PATH, UNIT
+    USER = SERVICE = PRIMARY + ("-backup" if backup else "")
+    HOME = Path("/var/lib") / USER
+    INSTANCE = HOME / "instance"
+    CODE = HOME / "riftjack"
+    NODE = HOME / "node"
+    UNIT_PATH = Path("/etc/systemd/system") / (SERVICE + ".service")
+    UNIT = f"""[Unit]
 Description=Riftjack build executor
 After=network-online.target
 Wants=network-online.target
@@ -47,6 +53,9 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 """
+
+
+select_service(False)
 
 
 def run(*args, **kwargs):
@@ -94,10 +103,12 @@ def write_private(path, text):
     os.replace(f.name, path)
 
 
-def configure():
+def configure(other_bot=None):
     env = INSTANCE / ".env"
     policy = INSTANCE / "policy.json"
     pending = INSTANCE / ".creating-room"
+    if other_bot and env.exists() and saved_bot() == other_bot:
+        raise ValueError("The two executors require different Matrix accounts.")
     if policy.exists() and env.exists():
         print("Keeping the existing credentials, policy, workspace and encryption state.")
         return
@@ -110,6 +121,8 @@ def configure():
         if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
             raise ValueError("Enter the HTTPS base URL of the homeserver.")
         bot = ask("Dedicated executor Matrix ID (@name:server): ", user_pattern)
+        if bot == other_bot:
+            raise ValueError("Use a separate Matrix account for the backup executor.")
         password = getpass.getpass("Executor account password (Enter to use a device access token): ")
         if password:
             token = matrix(server, "login", payload={"type": "m.login.password",
@@ -160,7 +173,20 @@ def configure():
           f'!exec {bot} {{"action":"run","id":"first-build-check","argv":["/usr/bin/uname","-m"]}}', flush=True)
 
 
-def provision(arch):
+def saved_bot():
+    with (INSTANCE / ".env").open() as f:
+        text = f.read(65537)
+    values = [line.split("=", 1)[1] for line in text.splitlines() if line.startswith("MATRIX_USER_ID=")]
+    if len(text) <= 65536 and len(values) == 1:
+        value = values[0]
+        if len(value) >= 2 and value[0] in "'\"`" and value[0] == value[-1]:
+            value = value[1:-1]
+        if re.fullmatch(r"@[^:\s]+:[^\s]+", value):
+            return value
+    raise ValueError("Cannot identify the installed executor account.")
+
+
+def provision(arch, other_bot=None):
     # Everything here, including dependency installation, runs as the service user.
     os.umask(0o077)
     warnings.simplefilter("error", getpass.GetPassWarning)
@@ -185,7 +211,7 @@ def provision(arch):
     run("npm", "ci", "--include=dev", cwd=CODE)
     for name in ("state", "workspace"):
         (INSTANCE / name).mkdir(parents=True, exist_ok=True)
-    configure()
+    configure(other_bot)
     run(NODE / "bin/node", "--env-file=.env", "--import", CODE / "node_modules/tsx/dist/loader.mjs",
         CODE / "src/executor-main.ts", "--check-config", cwd=INSTANCE)
 
@@ -202,6 +228,20 @@ def ready():
                 return
         time.sleep(2)
     raise ValueError(f"Startup not confirmed in 60 seconds. Inspect sudo journalctl -u {SERVICE} -n 40.")
+
+
+def provision_account(script, arch):
+    options = []
+    if USER != PRIMARY:
+        # Read the primary account name as its owner. Never copy credentials.
+        other = run("runuser", "-u", PRIMARY, "--", "env", "-i", "PATH=/usr/bin:/bin",
+                    "/usr/bin/python3", "-I", script, "--account", cwd="/", timeout=10,
+                    capture_output=True, text=True).stdout.strip()
+        if not re.fullmatch(r"@[^:\s]+:[^\s]+", other):
+            raise ValueError("Cannot identify the primary executor.")
+        options = ["--backup", other]
+    run("runuser", "--pty", "-u", USER, "--", "env", "-i", "PATH=/usr/bin:/bin", "HOME=" + str(HOME),
+        "/usr/bin/python3", "-I", script, "--provision", arch, *options, cwd=HOME)
 
 
 def install():
@@ -228,6 +268,10 @@ def install():
             run("systemctl", "enable", "--now", SERVICE)
             ready()
             return
+        if USER != PRIMARY:
+            primary = pwd.getpwnam(PRIMARY)
+            if not primary.pw_uid or not UNIT_PATH.with_name(PRIMARY + ".service").is_file():
+                raise ValueError("Install the primary executor first.")
         run("apt-get", "update")
         run("apt-get", "install", "-y", "ca-certificates", "curl", "git", "xz-utils")
         try:
@@ -239,13 +283,14 @@ def install():
             account = pwd.getpwnam(USER)
         if account.pw_uid == 0 or account.pw_dir != str(HOME) or account.pw_shell != "/usr/sbin/nologin" or grp.getgrgid(account.pw_gid).gr_name != USER:
             raise ValueError(f"An incompatible local account named {USER} already exists.")
+        if USER != PRIMARY and (primary.pw_uid == account.pw_uid or primary.pw_gid == account.pw_gid):
+            raise ValueError("The two service accounts must have different user and group IDs.")
         with tempfile.TemporaryDirectory(dir="/run") as tmp:
             script = Path(tmp) / "install.py"
             shutil.copyfile(__file__, script)
             script.chmod(0o644)
             Path(tmp).chmod(0o755)
-            run("runuser", "--pty", "-u", USER, "--", "env", "-i", "PATH=/usr/bin:/bin", "HOME=" + str(HOME),
-                "/usr/bin/python3", "-I", script, "--provision", arch, cwd=HOME)
+            provision_account(script, arch)
         write_private(UNIT_PATH, UNIT)
         UNIT_PATH.chmod(0o644)
         run("systemctl", "daemon-reload")
@@ -255,11 +300,17 @@ def install():
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == "--provision" and os.geteuid() != 0:
+        if sys.argv[1:] == ["--account"] and os.geteuid() != 0:
+            print(saved_bot())
+        elif len(sys.argv) == 5 and sys.argv[1] == "--provision" and sys.argv[3] == "--backup" and os.geteuid() != 0:
+            select_service(True)
+            provision(sys.argv[2], sys.argv[4])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--provision" and os.geteuid() != 0:
             provision(sys.argv[2])
-        elif len(sys.argv) == 1:
+        elif sys.argv[1:] in ([], ["--backup"]):
+            select_service(bool(sys.argv[1:]))
             install()
         else:
-            raise ValueError("Usage: sudo python3 -I install-executor.py")
-    except (OSError, ValueError, KeyError, EOFError, getpass.GetPassWarning, subprocess.CalledProcessError) as exc:
+            raise ValueError("Usage: sudo python3 -I install-executor.py [--backup]")
+    except (OSError, ValueError, KeyError, EOFError, getpass.GetPassWarning, subprocess.SubprocessError) as exc:
         sys.exit(f"Installation stopped: {exc}")
