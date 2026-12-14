@@ -51,6 +51,7 @@ export async function executorMain() {
     new SimpleFsStorageProvider(join(dir, 'matrix.json')), new RustSdkCryptoStorageProvider(join(dir, 'crypto'), StoreType.Sqlite));
   client.diagnosticBot = bot; client.diagnosticReport = report;
   const queue = new ExecutorQueue(dir, bot, policy);
+  client.retryDecryption = (room, event) => queue.mayNeedDecryption(room, event);
   client.history = { since: queue.since, heads: () => queue.heads, save: heads => queue.saveHeads(heads) };
   let stopped = false;
   const allowed: ExecutorTransport['allowed'] = async (room, sender, dedicated) => {

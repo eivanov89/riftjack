@@ -248,8 +248,13 @@ cannot silently become executable again. Pending replies are capped as well.
 Initial startup ignores messages older than the first instance start. Thereafter
 it persists the Matrix sync checkpoint only after admission and fills limited
 room timelines after downtime, using the existing message-recovery implementation.
-Failed decryption cannot admit a command; check device keys and resend only after
-inspecting the existing job ID. This mode has local automated tests; real encrypted
+The executor retries failed decryptions only for possible commands. It filters
+out its own replies, rooms and senders outside the configured policy, events
+older than the instance, and already recorded requests. It applies the same
+checks when revisiting old journal entries. A full journal of 1000 possible
+commands pauses sync at its last saved checkpoint while the executor retries
+rotating batches. If this persists, check room keys and connectivity. Check the
+existing job ID before resending a command. This mode has local automated tests. Real encrypted
 room delivery and Linux ARM64 operation need a deployment smoke test.
 
 ## Device verification

@@ -5,12 +5,16 @@ type FailedDecryption = { room: string; event: string };
 const FAILED_DECRYPTIONS = 'riftjack.worker.failed_decryptions.v1';
 const MAX_FAILED_DECRYPTIONS = 1000;
 const RETRY_BATCH_SIZE = 50;
+class DecryptionJournalFull extends Error {}
 
 // Unlike model tasks, durable inbox writes must finish before saving /sync's
 // next_batch. Failures keep the previous checkpoint on disk for restart replay.
 export class WorkerMatrixClient extends RateLimitedMatrixClient {
   inbox?: (room: string, event: any) => Promise<void>;
   protocol?: (room: string, event: any) => Promise<void>;
+  // An executor can rule out some events from the envelope alone. This
+  // filter must never confer admission or replace verified decryption.
+  retryDecryption?: (room: string, event: { event_id: string; sender?: string; origin_server_ts?: number }) => boolean;
   private decrypted = new WeakSet<object>();
   private failures?: FailedDecryption[];
 
@@ -34,6 +38,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
 
   private async rememberFailedDecryption(room: string, event: any, retry: () => Promise<void>) {
     if (!room.startsWith('!') || typeof event?.event_id !== 'string' || !event.event_id.startsWith('$')) return;
+    if (this.retryDecryption && !this.retryDecryption(room, event)) return;
     let failures = await this.failedDecryptions();
     if (failures.some(item => item.room === room && item.event === event.event_id)) return;
     if (failures.length === MAX_FAILED_DECRYPTIONS) {
@@ -42,7 +47,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       await retry();
       failures = await this.failedDecryptions();
       if (failures.length === MAX_FAILED_DECRYPTIONS) {
-        throw new Error('Failed-decryption journal is full; restore room keys before resuming sync.');
+        throw new DecryptionJournalFull('Failed-decryption journal is full; restore room keys before resuming sync.');
       }
     }
     await this.saveFailedDecryptions([...failures, { room, event: event.event_id }]);
@@ -55,15 +60,17 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     for (const item of failures.slice(0, RETRY_BATCH_SIZE)) {
       let encrypted: any;
       attempted++;
+      if (this.retryDecryption && !this.retryDecryption(item.room, { event_id: item.event })) continue;
       try {
         encrypted = await this.getRawEvent(item.room, item.event);
+        if (encrypted?.type !== 'm.room.encrypted' || encrypted.event_id !== item.event) { pending.push(item); continue; }
+        if (this.retryDecryption && !this.retryDecryption(item.room, encrypted)) continue;
         if (!this.crypto || !await this.crypto.isRoomEncrypted(item.room)) { pending.push(item); continue; }
       } catch {
         // A transport cooldown applies to the batch, not fifty independent
         // requests. Preserve unattempted entries and retry on a later sync.
         pending.push(item); break;
       }
-      if (encrypted?.type !== 'm.room.encrypted' || encrypted.event_id !== item.event) { pending.push(item); continue; }
       let event: any;
       try {
         // Never treat a server-provided plaintext fallback as verified E2EE.
@@ -130,7 +137,11 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       try {
         await this.processSync(batch, (type, ...args) => this.admit(type, ...args));
       } catch (error) {
-        if (!this.isDisconnectedRead(error)) throw error;
+        if (this.retryDecryption && error instanceof DecryptionJournalFull) {
+          // Keep the sync token. The next pass rotates to another batch of
+          // old references, even when the first batch could not free a slot.
+          this.diagnosticReport?.(error, { operation: 'executor.decryption_capacity' });
+        } else if (!this.isDisconnectedRead(error)) throw error;
         if (this.syncStopped) return;
         await this.waitForRetry(5000 + Math.random() * 10000);
         continue;

@@ -45,6 +45,14 @@ export class ExecutorQueue {
     this.save();
   }
   get since() { return this.data.since; }
+  // Old journal entries only carry a room and event ID. Missing metadata
+  // must keep a possible command pending until its envelope is available.
+  mayNeedDecryption(room: string, event: ExecutorEvent) {
+    return this.policy.rooms.includes(room) &&
+      (event.sender === undefined || (event.sender !== this.bot && this.policy.senders.includes(event.sender))) &&
+      (event.origin_server_ts === undefined || event.origin_server_ts >= this.since) &&
+      (!event.event_id || !this.data.events.includes(event.event_id));
+  }
   get heads() { return { ...this.data.heads }; }
   saveHeads(heads: Record<string, string>) { this.healthy(); this.data.heads = heads; this.save(); }
   private healthy() { if (this.persistenceError) throw this.persistenceError; }

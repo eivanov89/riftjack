@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { bindExecutorInbox } from '../src/executor-main.js';
+import { ExecutorQueue } from '../src/executor-queue.js';
 
 const JOURNAL = 'riftjack.worker.failed_decryptions.v1';
 const room = '!room:test';
@@ -29,6 +30,7 @@ class Client extends MessageMatrixClient {
   raw: any = { next_batch: 'next' };
   rawEvents = new Map<string, any>();
   fetchFailure?: Error;
+  stopAfterBatch = true;
   constructor(store: SimpleFsStorageProvider) {
     super('https://matrix.test', 'synthetic-token', store);
     Object.defineProperty(this, 'crypto', { value: {
@@ -47,7 +49,7 @@ class Client extends MessageMatrixClient {
   }
   protected override async doSync() { return this.raw; }
   protected override async processSync(raw: any, emit: any) {
-    try { await super.processSync(raw, emit); } finally { this.stop(); }
+    try { await super.processSync(raw, emit); } finally { if (this.stopAfterBatch) this.stop(); }
   }
   override async getRawEvent(_room: string, id: string): Promise<any> {
     this.fetched.push(id);
@@ -210,6 +212,65 @@ test('a full journal preserves the checkpoint and rotates missing keys across re
   assert.deepEqual(admitted, ['$event50']);
   assert.equal(reopened.getSyncToken(), 'next');
   assert.equal(JSON.parse(reopened.readValue(JOURNAL)!).length, 1000);
+});
+
+function executor(t: { after(fn: () => void): void }, client: Client) {
+  const dir = mkdtempSync(join(tmpdir(), 'executor-inbox-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const queue = new ExecutorQueue(dir, '@build:test', {
+    workspace: dir, mode: 'limited', rooms: [room], senders: ['@alice:test'], sudoActions: {},
+  });
+  client.retryDecryption = (r, event) => queue.mayNeedDecryption(r, event);
+  return queue;
+}
+
+test('executor filters impossible commands from new and legacy decryption failures', async t => {
+  const store = storage(t), client = new Client(store);
+  const queue = executor(t, client);
+  const envelope = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
+  const seen = { ...message('$seen'), origin_server_ts: queue.since,
+    content: { msgtype: 'm.text', body: '!exec @build:test {"action":"status","id":"one"}' } };
+  await queue.receive(room, seen, async () => true);
+  const old = { ...envelope('$old'), origin_server_ts: queue.since - 1 };
+  const own = { ...envelope('$own'), sender: '@build:test' };
+  const outsider = { ...envelope('$outside'), sender: '@other:test' };
+  for (const event of [old, own, outsider, envelope('$possible')]) client.rawEvents.set(event.event_id, event);
+  store.storeValue(JOURNAL, JSON.stringify([reference('$seen'), reference('$old'), reference('$own'),
+    reference('$outside'), { room: '!else:test', event: '$else' }]));
+  await client.batch(timeline([own, old, outsider, envelope('$seen'), envelope('$possible')]));
+  assert.deepEqual(client.fetched, ['$old', '$own', '$outside', '$possible']);
+  assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!), [reference('$possible')]);
+});
+
+test('executor rotates a full journal without exiting or skipping a possible command', async t => {
+  const store = storage(t);
+  const pending = Array.from({ length: 1000 }, (_, i) => reference('$' + i));
+  store.storeValue(JOURNAL, JSON.stringify(pending));
+  store.setSyncToken('previous');
+  const tokens: string[] = [];
+  class Resuming extends Client {
+    protected override async doSync(token = '') {
+      tokens.push(token);
+      if (tokens.length > 1) this.stopAfterBatch = true;
+      return this.raw;
+    }
+    protected override async waitForRetry() {}
+  }
+  const client = new Resuming(store);
+  client.stopAfterBatch = false;
+  const queue = executor(t, client);
+  const event = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
+  for (const ref of pending) client.rawEvents.set(ref.event, event(ref.event));
+  client.rawEvents.set('$50', { ...event('$50'), sender: '@build:test' });
+  client.raw = { ...timeline([event('$new')]), next_batch: 'next' };
+  const fatal: unknown[] = [];
+  client.on('worker.inbox_failure', error => fatal.push(error));
+  await client.run();
+  assert.deepEqual(fatal, []);
+  assert.deepEqual(tokens, ['previous', 'previous']);
+  assert.equal(store.getSyncToken(), 'next');
+  assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!),
+    [...pending.slice(100), ...pending.slice(0, 50), ...pending.slice(51, 100), reference('$new')]);
 });
 
 test('a corrupt decryption journal fails closed instead of silently resetting pending events', async t => {
