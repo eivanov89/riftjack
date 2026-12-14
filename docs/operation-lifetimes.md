@@ -46,15 +46,19 @@ same room, sender, thread, conversation and session. Long notification previews
 are marked truncated and refer to these queries. Saved approval histories are
 bounded, like publication histories; they are not unlimited audit archives.
 
+For a prepared detached launch, `approval_source` records `host_policy` when the
+[configured launch policy](configuration.md#detached-launch-approval) matched
+the owner's request, or `matrix` when the requester confirmed it in chat.
+
 A prepared detached launch is still **not running**. The agent must invoke its
 saved `launch_argv` through the ordinary command tool and sandbox approval before
 `launch_by`. Dependencies and cwd remain live; selected script snapshots are
 captured before review. No connector background job executes the launch. If the
 result or the ordinary command approval is delayed, the launch remains valid for
-**24 hours after the run approval**, until the exact saved `launch_by`. This is
-separate from the deadline for answering the initial question and from the
-command's maximum runtime. The confirmation states this validity period. Reading
-status, retrying delivery and restarting the connector do not extend it. Previously
+**24 hours after the run approval**, until the exact saved `launch_by`. The
+command's maximum runtime and any deadline for answering a Matrix confirmation
+are separate. Reading status, retrying delivery and restarting the connector
+do not extend it. Previously
 prepared runs retain their original deadlines; an expired run requires a new
 approval and is never revived automatically. `stop` revokes an unlaunched run;
 session reset and access revocation also revoke it when observed by the connector.

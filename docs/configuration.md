@@ -209,15 +209,27 @@ automatically repeat a Matrix write after a lost response.
 Set `DETACHED_AUTO_APPROVE_ARGV='[["/opt/tools/review","check"]]'` in the
 instance environment to prepare matching owner requests automatically. Each
 prefix matches complete argv entries starting with the absolute executable.
-A prefix containing only the executable accepts all of its arguments. Place a
-trusted wrapper and its dependencies outside agent-writable directories. The
-connector matches the executable path and arguments. It does not pin the file
-contents. Include a subcommand when the wrapper also has administrative operations. The grant applies across working directories in the bot workspace
-and supported run timeouts. The connector tracks the Matrix inputs delivered
-to this turn. Fresh linked-room observations, connector notes, reaction feedback
-and replay of previously attempted work require ordinary confirmation. Feedback
-queued for a later turn leaves the current owner's request eligible.
-Existing session history and operator-selected compaction files remain available
-as reference material. Requests with environment overrides or script snapshots
-require Matrix confirmation. Launching the prepared command still uses the
-ordinary command tool and its sandbox. The saved result records the approval source.
+A prefix can contain up to 128 entries, each at most 8192 characters long.
+A prefix containing only the executable accepts all of its arguments. Include
+a subcommand to narrow the match. The grant applies across bot workspaces,
+working directories within each workspace and supported run timeouts.
+
+The operator is responsible for placing the wrapper and its dependencies
+outside every agent-writable directory. Recheck placement when adding or
+changing a bot workspace. The connector matches paths and arguments without
+pinning file contents. The launcher inherits selected environment variables
+from the command tool, including `PATH` and `HOME`. A wrapper that relies on
+these variables should set its own trusted values.
+
+The connector tracks Matrix inputs delivered to the turn. Fresh linked-room
+observations, connector notes, reaction feedback, a merged restart notice
+and replay of previously attempted work require ordinary confirmation.
+An owner's follow-up keeps the request eligible whether it reaches the
+running turn or waits in the queue. Reaction feedback queued for a later
+turn also leaves the current request eligible. Content obtained through
+tools, session history and operator-selected compaction files does not
+change this decision.
+
+Requests with environment overrides or script snapshots require Matrix
+confirmation. Launching a prepared command still uses the ordinary command
+tool and its sandbox. The saved result records the approval source.

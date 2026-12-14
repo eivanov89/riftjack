@@ -4,10 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { createRunApprovalJobs } from '../src/decision-jobs.js';
-import { DetachedRuns } from '../src/detached-runs.js';
-import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
+import { join } from 'node:path';
+import { detachedApproval } from './fixtures/detached-approval.js';
+import { Bridge, SERVICE, sessionKey, type MatrixEvent } from '../src/bridge.js';
 import { State } from '../src/state.js';
 import { MessageMatrixClient, fillTimeline } from '../src/message-matrix-client.js';
 
@@ -41,22 +40,18 @@ function fixture(t: { after(fn: () => void): void }) {
 }
 
 for (const replay of ['explicit', 'quota']) test(replay + ' replay of attempted owner input requires launch confirmation', async t => {
-  const { create, file } = fixture(t), dir = dirname(file), original = event('$launch', 'Check the runtime');
-  const runs = new DetachedRuns(join(dir, 'runs'), dir, { notify() {}, processTable: () => [] },
-    { owner, prefixes: [[process.execPath]] });
+  const { create } = fixture(t), original = event('$launch', 'Check the runtime');
   const result = gate(); let disposition: string | undefined;
-  const jobs = createRunApprovalJobs(join(dir, 'operations.json'), {
-    valid: () => true, authorize: async () => {}, timeoutMs: 2000, report: error => { throw error; },
+  const { jobs, request } = detachedApproval(t, owner, {
     notify: () => { disposition = 'finished'; result.resolve(); },
     send: async () => { disposition = 'confirmation'; result.resolve(); },
-  }, runs);
+  });
   const f = create({ detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
     run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
       f.state.update(key, { codex: 'session' });
-      await hooks!.detached!({ action: 'start', cwd: dir, label: 'Check', argv: [process.execPath, '--version'] }, signal);
+      await hooks!.detached!(request(), signal);
       await result.promise; return 'Done';
     } });
-  t.after(() => { jobs.stop(); f.bridge.stop(); });
   if (replay === 'explicit') {
     f.bridge.capture(room, original); f.state.setAttempted(bot, [original.event_id!], true);
     await f.bridge.handle(room, retry(original.event_id!));
@@ -65,6 +60,34 @@ for (const replay of ['explicit', 'quota']) test(replay + ' replay of attempted 
     f.state.clearQuota(bot); await f.bridge.drainQueued();
   }
   assert.equal(disposition, 'confirmation');
+});
+
+test('queued owner messages share a launch grant while a following service message stays separate', async t => {
+  const outcomes: string[] = [], prompts: string[] = [];
+  let decision = gate();
+  const { jobs, request } = detachedApproval(t, owner, {
+    notify: () => decision.resolve(), send: async () => decision.resolve(),
+  });
+  const f = fixture(t).create({ detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    run: async (_mode, prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      prompts.push(prompt);
+      f.state.update(key, { codex: 'session' });
+      decision = gate();
+      const { operation_id } = JSON.parse(await hooks!.detached!(request(), signal));
+      await decision.promise;
+      outcomes.push(JSON.parse(jobs.status({ room, sender: owner, key, session: 'session' }, operation_id)).state);
+      return 'Done';
+    } });
+  const service = event('$service', 'Status update');
+  service.content![SERVICE] = true;
+  for (const input of [event('$one', 'First request'), event('$two', 'Second request'), service]) {
+    assert.ok(f.state.enqueue(bot, { room, event: input, feedback: false }));
+  }
+  await f.bridge.drainQueued();
+  assert.deepEqual(outcomes, ['prepared', 'awaiting_approval']);
+  assert.match(prompts[0], /First request.*Second request/s);
+  assert.ok(!prompts[0].includes('Status update'));
+  assert.match(prompts[1], /Status update/);
 });
 
 test('failed turn survives a fresh State and Bridge, waits for explicit retry in the original thread', async t => {

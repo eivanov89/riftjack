@@ -4,8 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, NOTICE, RESTART_PROMPT, sessionKey, type MatrixEvent } from '../src/bridge.js';
-import { createRunApprovalJobs } from '../src/decision-jobs.js';
-import { DetachedRuns } from '../src/detached-runs.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { State } from '../src/state.js';
 
 const room = '!home:example.com', sender = '@alice:example.com', bot = '@bot:example.com';
@@ -54,21 +53,15 @@ test('recovering an unfinished human message consumes the notice without a secon
 });
 
 test('a restart instruction merged into a human turn carries no standing grant', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'restart-origin-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const runs = new DetachedRuns(join(dir, 'runs'), dir, { notify() {}, processTable: () => [] },
-    { owner: sender, prefixes: [[process.execPath]] });
   const outcomes: string[] = [];
   let decision = gate(), prompts = 0;
-  const jobs = createRunApprovalJobs(join(dir, 'jobs.json'), {
-    valid: () => true, authorize: async () => {}, notify: () => decision.resolve(), timeoutMs: 2000,
-    send: async () => { prompts++; decision.resolve(); }, report: error => { throw error; },
-  }, runs);
-  t.after(() => jobs.stop());
+  const { jobs, request } = detachedApproval(t, sender, {
+    notify: () => decision.resolve(), send: async () => { prompts++; decision.resolve(); },
+  });
   const f = fixture(t, { detachedJobs: jobs, detached: async () => assert.fail('Expected a durable operation'),
     run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
       decision = gate();
-      const operation = JSON.parse(await hooks!.detached!({ action: 'start', cwd: dir, label: 'Check', argv: [process.execPath, '--version'] }, signal));
+      const operation = JSON.parse(await hooks!.detached!(request(), signal));
       await decision.promise;
       outcomes.push(JSON.parse(jobs.status({ room, sender, key, session: 'session' }, operation.operation_id)).state);
       return 'Done';
@@ -82,6 +75,26 @@ test('a restart instruction merged into a human turn carries no standing grant',
   await f.bridge.handle(room, event('$next'));
   assert.deepEqual(outcomes, ['awaiting_approval', 'prepared']);
   assert.equal(prompts, 1);
+});
+
+for (const ready of [true, false]) test('a handoff consumes the restart notice only on submission, ready=' + ready, async t => {
+  const prompts: string[] = [];
+  let canSubmit = true, admitted = 0;
+  const f = fixture(t, { run: async (_mode, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    if (!prompts.length) canSubmit = ready;
+    hooks!.submittingInput!();
+    prompts.push(prompt);
+    return 'NO_REPLY';
+  } });
+  const handoff = event('$handoff', 'Review finished');
+  handoff.content![NOTICE] = 'background';
+  await f.bridge.resumeBackground(room, handoff, 'session', () => { admitted++; }, () => canSubmit, undefined, 'start');
+  assert.equal(admitted, ready ? 1 : 0);
+  assert.equal(prompts.length, admitted);
+  await f.bridge.resumeRestart();
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].includes('Review finished'), ready);
+  assert.ok(prompts[0].endsWith(RESTART_PROMPT));
 });
 
 test('background result gets the pending restart notice instead of a separate turn', async t => {

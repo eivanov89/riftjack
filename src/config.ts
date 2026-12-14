@@ -1,7 +1,8 @@
 import { loadDrawioConfig } from './drawio.js';
 import { compactionFiles } from './compaction-files.js';
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { MAX_ARGUMENTS, MAX_ARGUMENT_LENGTH, validCommandArgv } from './command-argv.js';
 import { loadTunnelConfig } from './ssh-tunnel.js';
 import { loadFetchConfig } from './fetch.js';
 import { optionalAudioConfig } from './audio-transcription.js';
@@ -12,13 +13,10 @@ export type DetachedApprovalPolicy = { owner: string; prefixes: string[][] };
 
 function detachedApprovalPolicy(raw: string | undefined, owner: string): DetachedApprovalPolicy | undefined {
   if (!raw?.trim()) return;
-  const message = 'DETACHED_AUTO_APPROVE_ARGV must be a JSON array of nonempty argv prefixes beginning with an absolute executable.';
+  const message = `DETACHED_AUTO_APPROVE_ARGV must be a JSON array of argv prefixes starting with an absolute executable, with 1–${MAX_ARGUMENTS} arguments of at most ${MAX_ARGUMENT_LENGTH} characters each.`;
   let prefixes: unknown;
   try { prefixes = JSON.parse(raw); } catch { throw new Error(message); }
-  if (!Array.isArray(prefixes) || !prefixes.every(prefix => Array.isArray(prefix) && prefix.length > 0 &&
-    prefix.every(arg => typeof arg === 'string' && !arg.includes('\0')) && isAbsolute(prefix[0]))) {
-    throw new Error(message);
-  }
+  if (!Array.isArray(prefixes) || !prefixes.every(validCommandArgv)) throw new Error(message);
   return { owner, prefixes };
 }
 

@@ -48,6 +48,7 @@ test('start stages one reviewed command and script snapshot, but executes nothin
     proposal = JSON.stringify(r); writeFileSync(script, 'throw new Error("after")'); return r.approve!;
   });
   assert.equal(run.status, 'prepared'); assert.equal(run.launch_argv[0], process.execPath);
+  assert.equal(run.approval_source, 'matrix');
   assert.match(proposal, /survive this turn/);
   const spec = JSON.parse(readFileSync(join(f.directory, run.id, 'command.json'), 'utf8'));
   assert.equal(readFileSync(spec.argv[1], 'utf8'), 'console.log("before")');
@@ -306,8 +307,9 @@ for (const failure of ['write', 'rename']) test(`failed run preparation preserve
   await assert.rejects(f.action(f.request), /Two runs/);
 });
 
-test('owner can prepare a matching host-configured argv without a Matrix question', async () => {
+test('owner can prepare a matching host-configured argv without a Matrix question', async t => {
   const f = setup();
+  t.after(() => rmSync(f.workspace, { recursive: true, force: true }));
   const executable = '/opt/review/bin/check';
   const review = [executable, 'changes', ''];
   const manager = new DetachedRuns(f.directory, f.workspace, f.hooks, { owner: target.sender, prefixes: [review] });
@@ -335,6 +337,15 @@ test('owner can prepare a matching host-configured argv without a Matrix questio
     const reply = await manager.action(request, { ...target, sender }, signal, decline, async () => {}, target.sender);
     assert.equal(JSON.parse(reply).status, 'declined');
   }
+});
+
+test('detached host policy uses the launch argument limits', () => {
+  const env = { MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: target.sender, RIFTJACK_WORKSPACE: process.cwd() };
+  const policy = (prefix: string[]) => loadConfig({ ...env, DETACHED_AUTO_APPROVE_ARGV: JSON.stringify([prefix]) });
+  const prefix = ['/opt/tools/check', 'x'.repeat(8192), ...Array<string>(126).fill('')];
+  assert.deepEqual(policy(prefix).detachedApproval?.prefixes, [prefix]);
+  assert.throws(() => policy([...prefix, '']), /DETACHED_AUTO_APPROVE_ARGV/);
+  assert.throws(() => policy([prefix[0], 'x'.repeat(8193)]), /DETACHED_AUTO_APPROVE_ARGV/);
 });
 
 test('detached host policy accepts only lists of nonempty absolute argv prefixes', () => {

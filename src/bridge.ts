@@ -511,7 +511,7 @@ export class Bridge {
     // All local bots share State. Claim this connector-wide command once,
     // after authorization but before even the stopping/busy reply. Persisting
     // the claim also silences delayed copies received after the restart.
-    if (verb === 'restart' && (background || feedback || event.content?.[NOTICE] || event.content?.[AGENT_TRIGGER] || event.content?.[SERVICE])) return;
+    if (verb === 'restart' && (background || feedback || isConnectorInput(event))) return;
     if (verb === 'restart' && event.sender === o.owner &&
       !o.state.claim(JSON.stringify(['connector-restart', room, event.event_id]))) return;
     const key = sessionKey(room, event);
@@ -889,7 +889,7 @@ export class Bridge {
         const messages = o.roomMessages && roomMessageDelivery((request, signal, store) =>
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
             onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal, store), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
-        let submitted = false, startingHandoff = false, includeRestart = false;
+        let submitted = false, startingHandoff = false;
         const hooks: BackendHooks = {
           // Each adapter can await startup, even on a retry. Commit a handoff
           // synchronously with the first write of the prompt to the provider.
@@ -917,6 +917,8 @@ export class Bridge {
           } : undefined,
           detached: o.detached ? async (input, callSignal) => {
             const signal = AbortSignal.any([controller.signal, turnLifetime.signal, callSignal]);
+            // Steering can change the turn while conversation selection or admission awaits.
+            const sender = current.originatingSender;
             const selected = await selectConversation(input, signal);
             input = selected.input;
             const request = input as { action?: string; id?: string } | undefined;
@@ -927,7 +929,8 @@ export class Bridge {
                 if (Object.keys(request).some(k => !['action', 'id'].includes(k))) throw new PublicError('Use only action and optional id.');
                 return o.detachedJobs.status(target, request.id);
               }
-              return o.detachedJobs.start(input, target, signal, current.originatingSender);
+              return o.detachedJobs.start(input, target, signal, () =>
+                sender === current.originatingSender ? sender : undefined);
             }
             if (selected.conversation && ['start', 'close'].includes(request?.action ?? '')) throw new PublicError('Selected-conversation runs require connector-owned operations.');
             return o.detached!(input, selected.context, signal, interact, async () => {
@@ -1005,10 +1008,8 @@ export class Bridge {
           if (next.event.content?.[NOTICE] !== 'restart') modelPrompt += '\n\nConnector restart notice:\n' + restart.event.content!.body;
           const unfinished = o.restartContext?.(room, requestEvent, backendKey, restart.session);
           if (unfinished) modelPrompt += '\n' + unfinished;
-          // Consume only when a model turn actually begins, not at privacy
-          // checks or admission. A backend failure gets no immediate retry.
-          if (handoff) includeRestart = true;
-          else this.restartNotice = undefined;
+          // A handoff consumes the notice in submittingInput, after its last readiness check.
+          if (!handoff) this.restartNotice = undefined;
         }
         const manualTarget = verb === 'publish' ? this.publicationTarget(room, requestEvent, backendKey) : undefined;
         let result: string | BackendReply;

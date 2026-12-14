@@ -6,6 +6,7 @@ import { digest, processes, same, save, failureDetails, type ProcessIdentity } f
 import { PublicError, safeErrorSummary } from './errors.js';
 import { confirmationDetails } from './confirmation-format.js';
 import type { DetachedApprovalPolicy } from './config.js';
+import { validCommandArgv } from './command-argv.js';
 import type { Interact } from './interactions.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
@@ -230,8 +231,7 @@ export class DetachedRuns {
         ...(input.action === 'stop' && { stop_requested: true, note: 'Only the live supervisor can stop its observed processes. A request is not proof that they stopped; lost requires manual inspection.' }) });
     }
     if (input.action !== 'start' || Object.keys(input).some(k => !['action', 'label', 'cwd', 'argv', 'env', 'timeout_seconds', 'snapshot_args'].includes(k)) ||
-      !text(input.label, 160) || !text(input.cwd, 4096) || !Array.isArray(input.argv) || input.argv.length < 1 || input.argv.length > 128 ||
-      !input.argv.every(x => typeof x === 'string' && x.length <= 8192 && !x.includes('\0')) || !isAbsolute(input.argv[0]) ||
+      !text(input.label, 160) || !text(input.cwd, 4096) || !validCommandArgv(input.argv) ||
       JSON.stringify(input).length > 32_000) throw new PublicError('Use start with label, workspace cwd and argv beginning with an absolute executable. No implicit shell.');
     const timeout = input.timeout_seconds ?? 3600;
     if (!Number.isSafeInteger(timeout) || (timeout as number) < 1 || (timeout as number) > 604800) throw new PublicError('timeout_seconds must be 1–604800.');
@@ -253,7 +253,7 @@ export class DetachedRuns {
     }).length >= 2) throw new PublicError('Two runs are already active or uncertain. Inspect them; use close with inspection evidence for lost runs whose processes have ended.');
     this.pending++;
     try {
-      const argv = [...input.argv] as string[];
+      const argv = [...input.argv];
       const hostApproved = requestedBy === target.sender && this.approvalPolicy?.owner === target.sender && Object.keys(env).length === 0 &&
         snapshots.length === 0 && this.approvalPolicy.prefixes.some(prefix => prefix.every((arg, i) => argv[i] === arg));
       if (!hostApproved) {

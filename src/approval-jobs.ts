@@ -72,7 +72,7 @@ export class ApprovalJobs {
     live.controller.signal.throwIfAborted();
     if (!this.options.valid(live.job.target)) throw new PublicError(`${this.options.label} access or session changed.`);
   }
-  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, originatingSender?: string): Promise<string> {
+  async start(input: unknown, target: BackgroundTarget, signal: AbortSignal, getOriginatingSender?: () => string | undefined): Promise<string> {
     signal.throwIfAborted();
     const parsed = this.options.validate(input);
     await this.options.authorize(target);
@@ -85,6 +85,7 @@ export class ApprovalJobs {
     if (this.jobs.length >= 100) throw new PublicError('Approval history is full of undelivered results.');
     const now = Date.now(), timeout = this.options.timeoutFor?.(parsed) ?? this.options.timeoutMs;
     if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86_400_000) throw new PublicError('Invalid operation timeout.');
+    const originatingSender = getOriginatingSender?.();
     const job: Job = { id: randomUUID(), target: { ...target }, input: parsed, state: 'preparing', created: now, expires: now + timeout };
     this.jobs.push(job);
     try { this.save(); } catch (error) { this.jobs.pop(); throw error; }

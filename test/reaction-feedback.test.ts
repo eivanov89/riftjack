@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reactionFeedback, feedbackMeaning } from '../src/reaction-feedback.js';
 import { Bridge, sessionKey, type MatrixEvent, type Backend } from '../src/bridge.js';
-import { createRunApprovalJobs } from '../src/decision-jobs.js';
-import { DetachedRuns } from '../src/detached-runs.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { State } from '../src/state.js';
 import { WorkerBridge } from '../src/worker-bridge.js';
 import { WorkerQueue } from '../src/worker-queue.js';
@@ -111,15 +110,18 @@ for (const accepted of [true, false]) test(`active feedback is ${accepted ? 'ste
   assert.equal(prompts.length, accepted ? 1 : 2);
 });
 
-for (const stage of ['during', 'accepted', 'uncertain'] as const) test('matching launch asks for confirmation after reaction feedback: ' + stage, async t => {
+for (const stage of ['during', 'accepted', 'uncertain', 'pending admission'] as const) test('matching launch asks for confirmation after reaction feedback: ' + stage, async t => {
   const started = deferred(), release = deferred(), question = deferred(), prepared = deferred();
+  const authorizing = deferred(), proceed = deferred();
+  let pauseAdmission = false;
   const dir = directory(t), state = new State(join(dir, 'state.json'));
-  const runs = new DetachedRuns(join(dir, 'runs'), dir, { notify() {}, processTable: () => [] },
-    { owner, prefixes: [[process.execPath]] });
-  const jobs = createRunApprovalJobs(join(dir, 'jobs.json'), {
-    valid: () => true, authorize: async () => {}, notify: () => prepared.resolve(), timeoutMs: 2000,
-    send: async () => { question.resolve(); }, report: error => { throw error; },
-  }, runs);
+  const { jobs, request } = detachedApproval(t, owner, {
+    notify: () => prepared.resolve(),
+    authorize: async () => {
+      if (pauseAdmission) { authorizing.resolve(); await proceed.promise; }
+    },
+    send: async () => { question.resolve(); },
+  });
   let launch!: () => Promise<string>, updates = 0, operation = '';
   const lost = new Error('Steering acknowledgement lost');
   const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state, detachedJobs: jobs,
@@ -127,7 +129,7 @@ for (const stage of ['during', 'accepted', 'uncertain'] as const) test('matching
     detached: async () => assert.fail('Expected a durable preparation'),
     run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
       state.update(key, { claude: 'session' });
-      launch = () => hooks!.detached!({ action: 'start', cwd: dir, label: 'Check', argv: [process.execPath, '--version'] }, signal);
+      launch = () => hooks!.detached!(request(), signal);
       await launch(); await prepared.promise; started.resolve();
       await release.promise; return 'Done';
     },
@@ -140,42 +142,45 @@ for (const stage of ['during', 'accepted', 'uncertain'] as const) test('matching
     reply: async () => {}, report: error => { if (error !== lost) throw error; } });
   const task = bridge.handle(room, message()); await started.promise;
   try {
+    pauseAdmission = stage === 'pending admission';
+    const pending = pauseAdmission ? launch() : undefined;
+    if (pending) await authorizing.promise;
     await bridge.handle(room, reaction('👎'));
     assert.equal(updates, 1);
-    if (stage !== 'during') operation = JSON.parse(await launch()).operation_id;
+    proceed.resolve();
+    if (stage !== 'during') operation = JSON.parse(await (pending ?? launch())).operation_id;
     await Promise.race([question.promise, new Promise((_, reject) => {
       const timer = setTimeout(() => reject(Error('No Matrix confirmation')), 1000); timer.unref();
     })]);
     const origin = { room, sender: owner, key: sessionKey(room, message()), session: 'session' };
     assert.equal(JSON.parse(jobs.status(origin, operation)).state, 'awaiting_approval');
-  } finally { release.resolve(); await task; jobs.stop(); }
+  } finally { proceed.resolve(); release.resolve(); await task; }
 });
 
-test('feedback deferred without delivery preserves the current owner launch grant', async t => {
+for (const accepted of [true, false]) test((accepted ? 'accepted owner message' : 'deferred feedback') + ' preserves the current owner launch grant', async t => {
   const started = deferred(), release = deferred(), dir = directory(t);
   const state = new State(join(dir, 'state.json')), outcomes: string[] = [];
-  let decision = deferred(), prompts = 0;
-  const runs = new DetachedRuns(join(dir, 'runs'), dir, { notify() {}, processTable: () => [] }, { owner, prefixes: [[process.execPath]] });
-  const jobs = createRunApprovalJobs(join(dir, 'jobs.json'), {
-    valid: () => true, authorize: async () => {}, notify: () => decision.resolve(), timeoutMs: 2000,
-    send: async () => { prompts++; decision.resolve(); }, report: error => { throw error; },
-  }, runs);
+  let decision = deferred(), prompts = 0, updates = 0;
+  const { jobs, request } = detachedApproval(t, owner, {
+    notify: () => decision.resolve(), send: async () => { prompts++; decision.resolve(); },
+  });
   const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state, detachedJobs: jobs,
     isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, reactionTarget: options().read,
-    detached: async () => assert.fail('Expected durable preparation'), steer: async () => false,
+    detached: async () => assert.fail('Expected durable preparation'), steer: async () => { updates++; return accepted; },
     run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
       state.update(key, { claude: 'session' }); started.resolve(); await release.promise;
       decision = deferred();
-      const operation = JSON.parse(await hooks!.detached!({ action: 'start', cwd: dir, label: 'Check', argv: [process.execPath, '--version'] }, signal));
+      const operation = JSON.parse(await hooks!.detached!(request(), signal));
       await decision.promise;
       outcomes.push(JSON.parse(jobs.status({ room, sender: owner, key, session: 'session' }, operation.operation_id)).state);
       return 'Done';
     }, reply: async () => {}, report: error => { throw error; } });
-  t.after(() => { jobs.stop(); bridge.stop(); });
   const task = bridge.handle(room, message()); await started.promise;
-  try { await bridge.handle(room, reaction('👎')); } finally { release.resolve(); await task; }
-  assert.deepEqual(outcomes, ['prepared', 'awaiting_approval']);
-  assert.equal(prompts, 1);
+  const input = accepted ? { ...message('Include the version'), event_id: '$update' } : reaction('👎');
+  try { await bridge.handle(room, input); } finally { release.resolve(); await task; }
+  assert.equal(updates, 1);
+  assert.deepEqual(outcomes, accepted ? ['prepared'] : ['prepared', 'awaiting_approval']);
+  assert.equal(prompts, accepted ? 0 : 1);
 });
 
 test('thumbs on an unrelated message cannot approve a pending confirmation', async t => {

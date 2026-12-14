@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Host-approved detached launches
+
+Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes. A matching owner request can prepare a launch directly. Environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
+
 ## Executor receipts and capacity
 
 The originating native session can inspect a retired job's archived disposition with `status` or `log`. Archived request IDs remain reserved across restarts and session resets. Run receipts show the effective timeout, and capacity warnings identify journals nearing their limits.
@@ -27,10 +31,6 @@ If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. 
 ## Restart while bots are busy
 
 The initial owner can send `!restart force` from Matrix to interrupt active turns and restart the connector. Use `!recover` in the original conversation to inspect unfinished human messages after startup.
-
-## Host-approved detached launches
-
-Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes. A matching owner request can prepare a launch directly. Environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
 
 ## Claude messages during a turn
 
