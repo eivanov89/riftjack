@@ -677,6 +677,9 @@ async function main() {
       requestConfirmation: (account.kind === 'codex' || account.kind === 'claude') ? requestConfirmation : undefined,
       publish: (account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi') && botConfig.sandbox !== 'read-only'
         ? (input, signal, interact, authorize) => {
+          if (input && typeof input === 'object' && 'pull_request' in input) {
+            throw new PublicError('Opening a pull request requires a saved owner session and a standing grant. Start the session in the bot’s home room first.');
+          }
           return requestPublish(input, botConfig.workspace, botConfig.dataDir, botConfig.maxMediaBytes, signal, interact, authorize,
             publicationForRequest(publication, access.owner));
         } : undefined,

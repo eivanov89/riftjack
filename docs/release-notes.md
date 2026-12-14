@@ -73,6 +73,10 @@ An operator can install a standing grant and restart the connector to let an eli
 
 After publishing a branch, the owner can use the same tool to open a [GitHub pull request](configuration.md#opening-a-github-pull-request) against the permitted base repository. Supply the published commit. If the result is uncertain, check GitHub for the existing pull request before submitting again.
 
+Before enabling this version, review nonexclusive grants with `upstreamUrl`. For matching GitHub branches these also let the owner open PRs against any valid base branch in the permitted repository. The PR audit receives the published commit twice. Check the commit itself, since a range between identical IDs is empty.
+
+To decline PRs and retain upstream review bases, have each matching auditor reject equal commit arguments. Removing `upstreamUrl` from a grant disables PRs under that grant and also removes coverage for review bases on the separate upstream remote.
+
 Interactive publication and the report-only CLI now require the reviewed URL to remain the effective destination for both reads and pushes. If chained Git URL rewrites change that destination, configure the remote with a stable URL before preparing a report.
 
 ## GitHub polling and reminder counts

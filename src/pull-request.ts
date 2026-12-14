@@ -1,9 +1,10 @@
-import { validPublicationBranch } from './publication-ref.js';
+import { isFullObjectId, validPublicationBranch } from './publication-ref.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { PublicError } from './errors.js';
+import { githubCliEnvironment } from './github-cli.js';
 import { auditGrantedPublication, grantsDestination, type PublicationGrant } from './publication-grant.js';
-import { checkPublicationClone, exactPublicationHead, fetchPublicationTips, git, publicationDestination, publicationLocation, publicationRepository, publishInput, remoteHead, requirePublicationCommit } from './publish.js';
+import { checkPublicationBranch, checkPublicationClone, exactPublicationHead, fetchPublicationTips, publicationDestination, publicationLocation, publicationRepository, publishInput, remoteHead, requirePublicationCommit } from './publish.js';
 
 export const createdPullRequestPrefix = 'Created pull request ';
 
@@ -78,8 +79,8 @@ export async function requestPullRequest(input: PullRequest, workspace: string, 
   if (!fork || !grant) throw new PublicError('Pull request creation requires a standing grant for this fork and base repository in the owner’s direct chat.');
   await checkPublicationClone(repository, signal, true);
   const ref = 'refs/heads/' + pr.branch;
-  await git(repository, ['check-ref-format', ref], signal);
-  await git(repository, ['check-ref-format', 'refs/heads/' + pr.base], signal);
+  await checkPublicationBranch(repository, pr.branch, signal);
+  await checkPublicationBranch(repository, pr.base, signal);
   if (await remoteHead(repository, url, ref, signal) !== pr.head) throw new PublicError('The requested SHA must be the published branch tip.');
   await fetchPublicationTips(repository, url, [pr.head], signal);
   await requirePublicationCommit(repository, pr.head, signal);
@@ -101,7 +102,7 @@ export async function requestPullRequest(input: PullRequest, workspace: string, 
   let result: GitHubPull;
   try {
     const child = exec('gh', ['api', '--hostname', 'github.com', '--method', 'POST', `repos/${baseRepo}/pulls`, '--input', '-'],
-      { cwd, signal, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 ** 2 });
+      { cwd, env: githubCliEnvironment(), signal, encoding: 'utf8', timeout: 120_000, maxBuffer: 1024 ** 2 });
     child.child.once('spawn', () => { started = true; });
     child.child.stdin?.on('error', () => {});
     child.child.stdin?.end(body);
@@ -123,11 +124,15 @@ export function verifiedPullRequestUrl(result: GitHubPull, fork: string, pr: Pul
   if (typeof link !== 'string' || !sameRepository(urlRepository, baseRepo)) {
     throw new PublicError('GitHub returned an unexpected PR response. ' + pullRequestInspection(pr));
   }
-  if (result.head?.sha !== pr.head) {
-    throw new PublicError(`GitHub opened ${link}, but its head did not match the requested SHA. Check the branch and PR.`);
+  if (!isFullObjectId(result.head?.sha) ||
+      ![result.head, result.base].every(side => validPublicationBranch(side?.ref) && validRepositoryName(side.repo?.full_name))) {
+    throw new PublicError('GitHub returned incomplete commit, branch or repository details. ' + pullRequestInspection(pr));
+  }
+  if (result.head.sha !== pr.head) {
+    throw new PublicError(`GitHub returned ${link}, but its head did not match the requested SHA. Check the branch and PR.`);
   }
   if (!matchesBranch(result.head, fork, pr.branch) || !matchesBranch(result.base, baseRepo, pr.base)) {
-    throw new PublicError(`GitHub opened ${link} with a different or unverified branch or repository. Inspect the PR before retrying.`);
+    throw new PublicError(`GitHub returned ${link} with a different branch or repository. Inspect the PR before retrying.`);
   }
   return link;
 }

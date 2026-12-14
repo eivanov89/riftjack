@@ -9,7 +9,7 @@ import { realpathSync, mkdtempSync, renameSync, rmSync, writeFileSync, readFileS
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PublicationJobs } from '../src/publication-jobs.js';
-import type { PublicationGrant } from '../src/publication-grant.js';
+import { publicationForRequest, publicationMode, type PublicationGrant } from '../src/publication-grant.js';
 import { publicationRequest, requestPullRequest, verifiedPullRequestUrl } from '../src/pull-request.js';
 
 const upstream = 'https://github.com/project/demo.git';
@@ -59,6 +59,9 @@ exec '${realGit}' "$@"
   const reply = githubReply(fullName, head);
   writeFileSync(replyFile, JSON.stringify(reply));
   writeFileSync(join(bin, 'gh'), `#!/bin/sh
+if [ "$GH_PROMPT_DISABLED" != 1 ] || [ -n "$GH_HOST$GH_CONFIG_DIR$GH_REPO$GH_TOKEN$GITHUB_TOKEN" ]; then
+  echo unexpected-environment > '${root}/unexpected-environment'
+fi
 printf '%s\\n' "$@" > '${ghArgs}'
 cat > '${params}'
 echo submitted >> '${calls}'
@@ -74,16 +77,16 @@ cat '${replyFile}'
   writeFileSync(auditor, auditScript, { mode: 0o700 });
   const grant = { workspace: repo, remote: 'origin', url: fork, branchPrefix: '', auditor, upstreamUrl: upstream };
   const pr = { branch, head, base_repository: 'project/demo', base: 'main', title: 'Update the demo', body: 'Details', draft: true };
-  return { fork, root, repo, params, git, published, gitShim, steps, replyFile, reply, ghArgs, auditor, auditScript, grant, pr, callCount };
-}
-
-test('PR creation uses the published SHA and only the configured fork or upstream', async t => {
-  const { fork, repo, params, git, steps, replyFile, reply, ghArgs, auditor, auditScript, grant, pr, callCount } = prFixture(t);
   const submit = (updates: Partial<typeof pr> = {}, authorize = async () => {}, selectedGrant: PublicationGrant = grant) => {
     const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: { ...pr, ...updates } });
     assert.ok('pull_request' in request);
     return requestPullRequest(request, repo, AbortSignal.timeout(10000), authorize, [selectedGrant]);
   };
+  return { fork, root, repo, params, git, published, gitShim, steps, replyFile, reply, ghArgs, auditor, auditScript, grant, pr, callCount, submit };
+}
+
+test('PR creation uses the published SHA and only the configured fork or upstream', async t => {
+  const { fork, repo, params, git, steps, replyFile, reply, ghArgs, auditor, auditScript, grant, pr, callCount, submit } = prFixture(t);
   const assertEndpoint = (repository: string) => assert.deepEqual(readFileSync(ghArgs, 'utf8').trim().split('\n'),
     ['api', '--hostname', 'github.com', '--method', 'POST', 'repos/' + repository + '/pulls', '--input', '-']);
   await assert.rejects(submit({ base_repository: 'other/demo' }), /grant/);
@@ -147,6 +150,17 @@ test('a PR response must identify the requested URL, number, commit and both bra
     { html_url: 'https://github.com/other/demo/pull/42' }, { html_url: 'https://github.com/project/demo/pull/invalid' },
     { html_url: 'https://github.com/project/demo/PULL/42' }, { number: 43 }, { number: 0 }, { number: undefined },
   ]) assert.throws(() => verify(fields), /unexpected PR response/);
+  for (const fields of [
+    { head: undefined }, { base: undefined }, { head: { ...reply.head, sha: undefined } },
+    { head: { ...reply.head, sha: 'short' } }, { base: { ...reply.base, repo: null } },
+    { head: { ...reply.head, ref: '' } }, { base: { ...reply.base, ref: undefined } },
+    { head: { ...reply.head, repo: {} } }, { base: { ...reply.base, repo: { full_name: 'demo' } } },
+  ]) assert.throws(() => verifiedPullRequestUrl({ ...reply, ...fields }, fork, pr), (error: Error) => {
+    assert.match(error.message, /project\/demo\/pulls/);
+    assert.ok(error.message.includes(head));
+    assert.ok(!error.message.includes(reply.html_url));
+    return true;
+  });
   assert.throws(() => verify({ head: { ...reply.head, sha: 'b'.repeat(40) } }), /pull\/42.*head did not match/);
   for (const fields of [
     { head: { ...reply.head, ref: 'other-topic' } }, { head: { ...reply.head, repo: { full_name: 'other/demo' } } },
@@ -174,13 +188,24 @@ test('GitHub response repository identities use ASCII case equivalence', () => {
 });
 
 test('PR creation preserves a nonbreaking space at the end of a published branch', async t => {
-  const { repo, published, git, grant, pr, reply, replyFile } = prFixture(t);
+  const { published, git, submit, reply, replyFile } = prFixture(t);
   const branch = 'topic\u00a0';
   git('push', '-q', published, 'HEAD:refs/heads/' + branch);
   writeFileSync(replyFile, JSON.stringify({ ...reply, head: { ...reply.head, ref: branch } }));
-  const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: { ...pr, branch } });
+  assert.equal(await submit({ branch }), 'Created pull request ' + reply.html_url);
+});
+
+test('PR creation requires an eligible owner turn even with a matching destination', async t => {
+  const { repo, grant, pr, callCount } = prFixture(t);
+  const owner = '@owner:example.com', room = '!home:example.com';
+  const mode = publicationMode([grant]);
+  const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: pr });
   assert.ok('pull_request' in request);
-  assert.equal(await requestPullRequest(request, repo, AbortSignal.timeout(10000), async () => {}, [grant]), 'Created pull request ' + reply.html_url);
+  for (const origin of [undefined, { sender: '@other:example.com', room }]) {
+    const policy = publicationForRequest(mode, owner, room, { sender: owner, room }, origin);
+    await assert.rejects(requestPullRequest(request, repo, AbortSignal.timeout(10000), async () => {}, policy.grants), /grant/);
+  }
+  assert.equal(callCount(), 0);
 });
 
 test('the connector persists a PR created from a saved owner session', t => {
@@ -197,6 +222,8 @@ test('the connector persists a PR created from a saved owner session', t => {
     new URL('./fixtures/publication-defaults.ts', import.meta.url).href, fileURLToPath(new URL('../src/main.ts', import.meta.url))], {
     cwd: root, env: { PATH: process.env.PATH, HOME: root, DATA_DIR: data, RIFTJACK_WORKSPACE: repo,
       MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: '@alice:example.com',
+      GH_HOST: 'other.example.com', GH_CONFIG_DIR: join(root, 'other'), GH_REPO: 'other/demo',
+      GH_TOKEN: 'fixture-only', GITHUB_TOKEN: 'fixture-only',
       TEST_PUBLICATION_REQUEST: JSON.stringify({ repository: '.', remote: 'origin', pull_request: pr }) },
     timeout: 15000, encoding: 'utf8',
   });
@@ -206,38 +233,36 @@ test('the connector persists a PR created from a saved owner session', t => {
   const jobs = JSON.parse(readFileSync(join(botDir, 'publications.json'), 'utf8')).jobs;
   assert.ok(jobs.some((job: { state: string; result: string }) => job.state === 'succeeded' && job.result.includes(reply.html_url)));
   assert.equal(callCount(), 1);
+  assert.deepEqual({
+    defaultEnvironment: !existsSync(join(root, 'unexpected-environment')),
+    explainsSession: /session/i.test(readFileSync(join(root, 'builder-reply'), 'utf8')),
+  }, { defaultEnvironment: true, explainsSession: true });
 });
 
 test('a managed-user fork can open a PR against the upstream or its own repository', async t => {
-  const { repo, grant, pr, reply, replyFile, params } = prFixture(t, 'alice_demo');
+  const { submit, reply, replyFile, params } = prFixture(t, 'alice_demo');
   for (const [destination, head] of [['project/demo', 'alice_demo:topic'], ['alice_demo/demo', 'topic']]) {
     const url = 'https://github.com/' + destination + '/pull/9';
     writeFileSync(replyFile, JSON.stringify({ ...reply, number: 9, html_url: url, base: { ...reply.base, repo: { full_name: destination } } }));
-    const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: { ...pr, base_repository: destination } });
-    assert.ok('pull_request' in request);
-    assert.equal(await requestPullRequest(request, repo, AbortSignal.timeout(10000), async () => {}, [grant]), 'Created pull request ' + url);
+    assert.equal(await submit({ base_repository: destination }), 'Created pull request ' + url);
     assert.equal(JSON.parse(readFileSync(params, 'utf8')).head, head);
   }
 });
 
 test('a change to the advertised branch tip during audit stops PR creation before submission', async t => {
-  const { repo, published, git, grant, pr, callCount } = prFixture(t);
+  const { published, git, grant, submit, callCount } = prFixture(t);
   const replacement = git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'Advance topic');
   writeFileSync(grant.auditor, `#!/bin/sh\ngit push -q '${published}' '${replacement}:refs/heads/topic'\n`);
-  const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: pr });
-  assert.ok('pull_request' in request);
-  await assert.rejects(requestPullRequest(request, repo, AbortSignal.timeout(10000), async () => {}, [grant]), /branch changed/);
+  await assert.rejects(submit(), /branch changed/);
   assert.equal(callCount(), 0);
 });
 
 test('a missing GitHub CLI reports a local launch failure before submission', async t => {
-  const { root, repo, grant, pr, callCount } = prFixture(t);
+  const { root, submit, callCount } = prFixture(t);
   const emptyBin = join(root, 'empty-bin');
   mkdirSync(emptyBin);
-  const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: pr });
-  assert.ok('pull_request' in request);
   const authorize = async () => { process.env.PATH = emptyBin; };
-  await assert.rejects(requestPullRequest(request, repo, AbortSignal.timeout(10000), authorize, [grant]), (error: Error) => {
+  await assert.rejects(submit({}, authorize), (error: Error) => {
     assert.match(error.message, /GitHub CLI could not start/);
     assert.ok(!error.message.includes('/pulls'));
     return true;
@@ -246,7 +271,7 @@ test('a missing GitHub CLI reports a local launch failure before submission', as
 });
 
 test('a commit published from another clone is readable by the PR auditor', async t => {
-  const { root, repo, git, gitShim, published, grant, pr, reply, replyFile, callCount } = prFixture(t);
+  const { root, repo, git, gitShim, published, grant, submit, reply, replyFile, callCount } = prFixture(t);
   const writer = join(root, 'writer');
   git('clone', '-q', published, writer);
   writeFileSync(join(writer, 'message.txt'), 'Reviewed content\n');
@@ -259,9 +284,7 @@ test('a commit published from another clone is readable by the PR auditor', asyn
   const readByAuditor = join(root, 'audited-content');
   writeFileSync(grant.auditor, `#!/bin/sh\ngit show "$2:message.txt" > '${readByAuditor}'\n`);
   writeFileSync(replyFile, JSON.stringify({ ...reply, head: { ...reply.head, sha: head } }));
-  const request = publicationRequest({ repository: '.', remote: 'origin', pull_request: { ...pr, head } });
-  assert.ok('pull_request' in request);
-  const run = () => requestPullRequest(request, repo, AbortSignal.timeout(10000), async () => {}, [grant]);
+  const run = () => submit({ head });
   const normalGit = readFileSync(gitShim, 'utf8');
   for (const [status, error] of [[1, /fetch/i], [0, /commit object/]] as const) {
     writeFileSync(gitShim, `#!/bin/sh\nfor arg do if [ "$arg" = fetch ]; then exit ${status}; fi; done\n` + normalGit);

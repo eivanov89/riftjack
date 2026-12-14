@@ -90,7 +90,7 @@ function checkedPath(repository: Repository) {
   return typeof repository === 'string' ? repository : repository.verify();
 }
 
-export async function git(repo: Repository, args: string[], signal: AbortSignal, input?: string): Promise<string> {
+async function git(repo: Repository, args: string[], signal: AbortSignal, input?: string): Promise<string> {
   signal.throwIfAborted();
   const cwd = checkedPath(repo);
   try {
@@ -278,9 +278,13 @@ async function publicationContext(input: PublicationInput, workspace: string, si
 
 type PublicationContext = Awaited<ReturnType<typeof publicationContext>>;
 
+export async function checkPublicationBranch(repository: Repository, branch: string, signal: AbortSignal) {
+  await git(repository, ['check-ref-format', 'refs/heads/' + branch], signal);
+}
+
 async function prepareBranch(input: PublishInput, context: PublicationContext, head: string, signal: AbortSignal): Promise<PublishReview> {
   const { repository, url, advertisedDefault, publishedReferences, upstreamReference } = context;
-  await git(repository, ['check-ref-format', 'refs/heads/' + input.branch], signal);
+  await checkPublicationBranch(repository, input.branch, signal);
   await requirePublicationCommit(repository, head, signal);
   const base = publishedReferences.find(ref => ref.ref === 'refs/heads/' + input.branch)?.head ?? null;
   if (base === head) throw new PublicError(`The destination ${input.branch} already contains this HEAD; there is nothing to publish. Omit unchanged branches.`);

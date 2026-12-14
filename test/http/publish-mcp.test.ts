@@ -84,7 +84,7 @@ test('the publication MCP registers a PR and restores its saved GitHub result', 
   const review_base = { remote: 'upstream', branch: 'main' };
   const entry = { branch: 'topic', head: proposal.pull_request.head };
   let requestId = 3;
-  for (const extra of [{ review_base }, { branch: 'topic', review_base }, { branches: [entry], review_base }]) {
+  for (const extra of [{ review_base }, { branch: 'topic' }, { branches: [entry] }]) {
     const invalid = await (await call(server, requestId++, { ...proposal, ...extra })).json();
     assert.equal(invalid.result.isError, true);
   }

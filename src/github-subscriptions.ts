@@ -1,5 +1,6 @@
 import { MAX_GITHUB_PR_SELECTIONS, MAX_GITHUB_SUBSCRIPTIONS, DEFAULT_GITHUB_POLL_SECONDS } from './github-limits.js';
 import { GitHubRateLimit } from './github-rate-limit.js';
+import { githubCliEnvironment } from './github-cli.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
@@ -77,9 +78,7 @@ export function githubReader(policy: GitHubPolicy): GitHubRead {
       signal.throwIfAborted();
       shared.notBefore = Date.now() + 1000;
       return new Promise((resolve, reject) => {
-        // Never inherit an agent's repository, host, token override or shell configuration.
-        const env = { ...process.env, GH_CONFIG_DIR: policy.ghConfigDir, GH_PROMPT_DISABLED: '1' };
-        for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST', 'GH_REPO']) delete env[key as keyof typeof env];
+        const env = githubCliEnvironment(policy.ghConfigDir);
         const deadline = AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_SECONDS * 1000);
         execFile('gh', ['api', '--include', '--hostname', 'github.com', '--method', 'GET', '-H', 'Accept: application/vnd.github+json', endpoint],
           { cwd: policy.ghConfigDir, env, signal: AbortSignal.any([signal, deadline]), maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {

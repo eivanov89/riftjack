@@ -28,9 +28,10 @@ MatrixClient.prototype.start = async function () {
     writeFileSync(join(process.env.DATA_DIR!, 'publication-defaults.json'), '{}');
     setImmediate(() => message(this, '$create', 'create a Codex bot called Builder in next'));
   } else if (this instanceof MessageMatrixClient) {
-    // No native session or repository exists. The live policy must retain its exclusive restriction.
+    // The first conversation has no native session. The second uses the saved thread.
     setImmediate(() => this.inbox!('!builder:example.com', { type: 'm.room.message', sender: owner, event_id: '$review',
-      origin_server_ts: Date.now(), content: { msgtype: 'm.text', body: '!publish {"repository":"missing","remote":"origin","branch":"review/fixture"}' } }));
+      origin_server_ts: Date.now(), content: { msgtype: 'm.text', body: '!publish ' +
+        (process.env.TEST_PUBLICATION_REQUEST ?? '{"repository":"missing","remote":"origin","branch":"review/fixture"}') } }));
   }
 };
 let receivedReply = false;
