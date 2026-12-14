@@ -29,7 +29,7 @@ import type { Config } from './config.js';
 import type { State } from './state.js';
 import { formatQuotaTime } from './usage-table.js';
 import { ProviderNotice, PublicError, UsageLimitError } from './errors.js';
-import { imageMime, MAX_ATTACHMENTS, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
+import { imageMime, mediaInstructions, outboxDirectory, parseMediaReply, readOutgoing, type BackendReply, type IncomingAttachment } from './media.js';
 import { approvalInstructions } from './approval-instructions.js';
 import { claudeInteraction } from './claude-interactions.js';
 import { startPublishMcp, PUBLISH_SERVER, PUBLISH_TOOL, type PublishConnection } from './publish-mcp.js';
@@ -47,13 +47,11 @@ function canStreamText(text: string): boolean {
     ['matrix-mentions', 'matrix-attachments'].includes(token.lang?.trim() ?? ''));
 }
 
-// Answers of extra turns started by updates are parsed separately and appended;
-// their attachments are merged without duplicates, within the per-reply limit.
+// Each result has already passed its own manifest limit. Deduplicate paths across results.
 function combineReplies(replies: (string | BackendReply)[]): string | BackendReply {
   if (replies.length === 1) return replies[0];
   const text = replies.map(reply => typeof reply === 'string' ? reply : reply.text).filter(Boolean).join('\n\n');
   const attachments = [...new Map(replies.flatMap(reply => typeof reply === 'string' ? [] : reply.attachments).map(file => [file.path, file])).values()];
-  if (attachments.length > MAX_ATTACHMENTS) throw new PublicError(`Send at most ${MAX_ATTACHMENTS} attachments per reply.`);
   return attachments.length ? { text, attachments } : text;
 }
 

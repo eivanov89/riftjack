@@ -212,10 +212,10 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   }
   if (prompt.includes('[late-files]')) {
     record({ waitingUpdate: true });
-    const manifest = file => String.fromCharCode(96).repeat(3) + 'matrix-attachments\\n' + JSON.stringify({ files: [{ path: file }] }) + '\\n' + String.fromCharCode(96).repeat(3);
+    const manifest = paths => String.fromCharCode(96).repeat(3) + 'matrix-attachments\\n' + JSON.stringify({ files: paths.map(path => ({ path })) }) + '\\n' + String.fromCharCode(96).repeat(3);
     onUpdate = update => {
-      finish('First answer\\n' + manifest('first.txt'));
-      setTimeout(() => { echo(update); finish('Second answer\\n' + manifest('second.txt')); }, 50);
+      finish('First answer\\n' + manifest(Array.from({ length: 10 }, (_, i) => i + '.txt')));
+      setTimeout(() => { echo(update); finish('Second answer\\n' + manifest(['./9.txt', '10.txt'])); }, 50);
     };
     return;
   }
@@ -778,13 +778,13 @@ test('a confirmed extra turn keeps input and tools open longer than the echo gra
   assert.equal(f.calls().find(call => 'endBeforeSecondResult' in call).endBeforeSecondResult, false);
 });
 
-test('attachments of an extra turn are merged with those of the first answer', async t => {
+test('Claude counts files per answer and merges repeated paths only once across updates', async t => {
   const f = setup(t, { replay: true });
   const task = f.backend('claude', '[late-files]', 'key', signal(), '@owner:test');
   await until(() => f.calls().some(call => call.waitingUpdate));
   assert.equal(await f.backend.steer('another file', 'key', signal(), '@owner:test'), true);
   const result = await task as BackendReply;
-  assert.deepEqual(result.attachments.map(file => file.path.split('/').at(-1)), ['first.txt', 'second.txt']);
+  assert.deepEqual(result.attachments.map(file => file.path.split('/').at(-1)), Array.from({ length: 11 }, (_, i) => i + '.txt'));
   assert.match(result.text, /First answer[^]*Second answer/);
 });
 

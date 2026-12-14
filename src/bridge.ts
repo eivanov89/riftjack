@@ -1,5 +1,4 @@
 import { withoutOwnerDiagnostics } from './diagnostics.js';
-import { relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DeliveryReceipts, type ScopedReceipts } from './delivery-receipts.js';
 import type { ApprovalJobs } from './approval-jobs.js';
@@ -1011,7 +1010,7 @@ export class Bridge {
               await this.authorize(room, current);
               return o.receipts!.scoped(target, 'attachments');
             });
-            const receipt = JSON.parse(await delivery.action({ id, files: files.map(file => ({ path: relative(files[0].root, file.path), ...(file.name && { name: file.name }) })) }, controller.signal));
+            const receipt = JSON.parse(await delivery.sendFinal(id, files, controller.signal));
             if (!receipt.files?.every((file: {status: string}) => file.status === 'sent')) throw new PublicError(`Final attachment delivery ${id} is incomplete or uncertain. Inspect its saved receipt before retrying.`);
           } else await send(files, controller.signal);
         };

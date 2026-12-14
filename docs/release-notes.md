@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Attachments across Claude answers
+
+When Claude answers an update during the same task, each answer can
+list up to 10 files. A combined total above 10 no longer blocks the reply.
+Riftjack sends each file in a separate Matrix message and skips repeated paths.
+
 ## Backup command executor
 
 The Linux installer accepts `--backup` to set up a second executor with

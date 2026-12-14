@@ -101,6 +101,21 @@ test('incoming EEXIST preserves the file that existed before the write attempt',
   assert.equal(readFileSync(existing, 'utf8'), 'existing content');
 });
 
+test('Matrix sends each file from combined answers as a separate event in the same thread', async t => {
+  const f = setup(t);
+  const root = await mediaDirectory(f.dir, 'outgoing', 'conversation');
+  const thread = { rel_type: 'm.thread', event_id: '$root' };
+  const names = Array.from({ length: 11 }, (_, i) => i + '.txt');
+  const files = names.map(name => {
+    const path = join(root, name);
+    writeFileSync(path, name);
+    return { root, path };
+  });
+  await f.media.send('!dm:test', files, thread, signal(), async () => {});
+  assert.deepEqual(f.messages.map(m => m.body), names);
+  for (const message of f.messages) assert.deepEqual(message['m.relates_to'], thread);
+});
+
 test('image, audio and document messages upload ciphertext and preserve threads without reply quotes', async t => {
   const f = setup(t);
   const root = await mediaDirectory(f.dir, 'outgoing', 'conversation');

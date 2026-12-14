@@ -110,6 +110,51 @@ const event = (id: string): MatrixEvent => ({ type: 'm.room.message', sender: ta
   origin_server_ts: Date.now(), content: { body: 'Deliver', msgtype: 'm.text',
     'm.relates_to': { rel_type: 'm.thread', event_id: target.thread } } });
 
+test('the tool limit applies to each call before filtering already delivered paths from combined answers', async t => {
+  const f = fixture(t), sent: string[] = [];
+  const files = Array.from({ length: 12 }, (_, i) => ({ path: i + '.txt' }));
+  const attachments = files.map(({ path }) => {
+    writeFileSync(join(f.dir, path), path);
+    return { root: f.dir, path: join(f.dir, path) };
+  });
+  const delivery = attachmentDelivery(f.dir, 1024, async batch => { sent.push(batch[0].path); },
+    () => f.store.scoped(target, 'attachments'));
+  await assert.rejects(delivery.action({ id: 'too-many', files }, signal()), /at most 10/);
+  assert.deepEqual(sent, []);
+  await delivery.action({ id: 'ready', files: files.slice(0, 10) }, signal());
+  assert.deepEqual(sent, attachments.slice(0, 10).map(file => file.path));
+  assert.deepEqual(delivery.final({ text: 'Done', attachments }), { text: 'Done', attachments: attachments.slice(10) });
+});
+
+test('combined answers keep one final receipt across restart even above ten files', async t => {
+  const f = fixture(t), sent: string[] = [];
+  const attachments = Array.from({ length: 12 }, (_, i) => {
+    const path = join(f.dir, i + '.txt');
+    writeFileSync(path, String(i));
+    return { root: f.dir, path };
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const state = new State(join(f.dir, 'state.json'));
+    state.update(target.key, { claude: target.session });
+    const bridge = new Bridge({ botId: '@bot:test', kind: 'claude', since: 0, timeoutMs: 10000, state,
+      receipts: new DeliveryReceipts(f.path), isAuthorized: () => true, isPrivateRoom: async () => true,
+      linkedSession: () => target.key, reply: async () => {}, report: error => { throw error; },
+      run: async () => ({ text: 'Ready', attachments }),
+      sendAttachments: async (_room, _event, files) => {
+        assert.equal(files.length, 1);
+        sent.push(files[0].path);
+      },
+    });
+    await bridge.handle(target.room, event('$combined'));
+    bridge.stop();
+  }
+  assert.deepEqual(sent, attachments.map(file => file.path));
+  const records = JSON.parse(new DeliveryReceipts(f.path).scoped(target, 'attachments').read());
+  assert.equal(records.length, 1);
+  assert.equal(records[0].status, 'sent');
+  assert.equal(records[0].result.files.length, attachments.length);
+});
+
 for (const outcome of ['sent', 'uncertain'] as const) test(`final-manifest ${outcome} receipt prevents redelivery after recovery of the same source event`, async t => {
   const f = fixture(t); let sends = 0;
   const file = join(f.dir, 'result.txt'); writeFileSync(file, 'result');
