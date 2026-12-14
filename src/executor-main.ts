@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { LogLevel, LogService, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import { MessageMatrixClient } from './message-matrix-client.js';
-import { ExecutorQueue, saveExecutorJson, type ExecutorTransport } from './executor-queue.js';
+import { ExecutorQueue, type ExecutorTransport } from './executor-queue.js';
+import { executorDecryptionBacklog } from './executor-decryption-backlog.js';
 import { isPrivateRoomState } from './private-room.js';
 import { executorPolicy, executorRoomAllowed } from './executor-protocol.js';
 import { lockInstance } from './instance-lock.js';
@@ -23,20 +24,6 @@ export function bindExecutorInbox(client: Pick<MessageMatrixClient, 'on' | 'inbo
   client.inbox = async (room, event) => {
     if (!decrypted.delete(event.event_id)) return;
     await queue.receive(room, event, allowed);
-  };
-}
-
-export function executorDecryptionBacklog(dir: string): NonNullable<MessageMatrixClient['decryptionBacklog']> {
-  const file = join(dir, 'decryption-backlog.json');
-  return {
-    load() {
-      try { return JSON.parse(readFileSync(file, 'utf8')); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      }
-    },
-    save(entries) { saveExecutorJson(file, entries); },
   };
 }
 

@@ -1,10 +1,9 @@
 import { EncryptedRoomEvent } from '@vector-im/matrix-bot-sdk';
 import { RateLimitedMatrixClient } from './rate-limited-matrix-client.js';
 
-type FailedDecryption = { room: string; event: string };
+export type FailedDecryption = { room: string; event: string };
 const FAILED_DECRYPTIONS = 'riftjack.worker.failed_decryptions.v1';
 const MAX_FAILED_DECRYPTIONS = 1000;
-const MAX_OVERFLOW = 10000;
 const RETRY_BATCH_SIZE = 50;
 class DecryptionJournalFull extends Error {}
 
@@ -16,7 +15,11 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
   // An executor can rule out some events from the envelope alone. This
   // filter must never confer admission or replace verified decryption.
   retryDecryption?: (room: string, event: { event_id: string; sender?: string; origin_server_ts?: number }) => boolean;
-  decryptionBacklog?: { load(): unknown; save(entries: FailedDecryption[]): void };
+  decryptionBacklog?: {
+    load(limit: number): unknown;
+    has(room: string, event: string): boolean;
+    save(entries: FailedDecryption[], processed: FailedDecryption[]): void;
+  };
   private retryBacklogNext = true;
   private decrypted = new WeakSet<object>();
   private failures?: FailedDecryption[];
@@ -104,14 +107,14 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     const emit = emitFn ?? (async (type: string, ...args: any[]) => { this.emit(type, ...args); });
     const pendingBefore = (await this.failedDecryptions()).length;
     const store = this.retryDecryption && this.decryptionBacklog;
-    const original = store ? this.validateFailures(store.load(), MAX_OVERFLOW) : [];
-    let backlog = original;
+    const backlog = store ? this.validateFailures(store.load(RETRY_BATCH_SIZE), RETRY_BATCH_SIZE) : [];
+    let processed: FailedDecryption[] = [];
+    const additions: FailedDecryption[] = [];
     const key = (room: string, event: string) => JSON.stringify([room, event]);
-    const known = new Set(backlog.map(item => key(item.room, item.event)));
+    const known = new Set<string>();
     const spill = (room: string, event: string) => {
-      if (!store || backlog.length >= MAX_OVERFLOW) return false;
-      if (backlog === original) backlog = original.slice();
-      backlog.push({ room, event });
+      if (!store) return false;
+      additions.push({ room, event });
       known.add(key(room, event));
       return true;
     };
@@ -122,7 +125,8 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       // Share the existing request budget between both rotating lists.
       if (backlog.length && (this.retryBacklogNext || !pendingBefore)) {
         this.retryBacklogNext = false;
-        backlog = await this.retryFailedDecryptions(backlog, emit);
+        additions.push(...await this.retryFailedDecryptions(backlog, emit));
+        processed = backlog;
       } else {
         this.retryBacklogNext = true;
         const failures = await this.failedDecryptions();
@@ -132,7 +136,9 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     };
     let overflow: DecryptionJournalFull | undefined;
     await super.processSync(raw, async (type, ...args) => {
-      if (type === 'room.failed_decryption' && !overflow && !known.has(key(args[0], args[1]?.event_id))) {
+      const id = args[1]?.event_id;
+      if (type === 'room.failed_decryption' && !overflow && typeof id === 'string' &&
+          !known.has(key(args[0], id)) && !store?.has(args[0], id)) {
         try {
           await this.rememberFailedDecryption(args[0], args[1], retry, spill);
         } catch (error) {
@@ -147,9 +153,9 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     });
     // The SDK processes to-device room keys before room timelines. Also retry
     // on the first sync after restart, when the key may already be stored.
-    if (pendingBefore || original.length || raw?.to_device?.events?.length) await retry();
+    if (pendingBefore || backlog.length || raw?.to_device?.events?.length) await retry();
     // Persist before MessageMatrixClient advances the room heads or sync token.
-    if (store && backlog !== original) store.save(backlog);
+    if (store && (processed.length || additions.length)) store.save(additions, processed);
     if (overflow) throw overflow;
   }
 

@@ -252,16 +252,17 @@ The executor retries failed decryptions only for possible commands. It filters
 out its own replies, rooms and senders outside the configured policy, events
 older than the instance, and already recorded requests. It applies the same
 checks when revisiting old journal entries. When the 1000-entry journal fills
-up, the executor saves up to 10,000 additional room and event ID pairs in
-`EXECUTOR_DATA_DIR/decryption-backlog.json` before advancing sync. This lets
-it receive later room keys. Back up this file with the rest of the instance.
-Older versions leave it untouched and cannot retry its entries.
+up, the executor commits additional room and event IDs to
+`EXECUTOR_DATA_DIR/decryption-backlog.sqlite` before advancing sync. This lets
+it receive later room keys. Existing JSON overflow entries migrate on startup.
+Older versions leave the database untouched and cannot retry its entries.
+Back it up with the instance while stopped. Monitor free disk space if keys
+remain unavailable. Storage failures prevent the sync checkpoint from advancing.
 
-Retries alternate between the two lists with up to 50 requests per sync.
-If both lists fill up, the executor still processes later decryptable commands
-but keeps the previous sync token and room history positions for replay.
-It deduplicates accepted requests by event ID during replay.
-If this persists, check room keys and connectivity. Check the
+Retries alternate between the two stores with up to 50 requests per sync.
+The database reserves up to half a batch for recent arrivals and uses the
+rest for the oldest entries. Accepted requests are deduplicated by event ID.
+If messages remain unavailable, check room keys and connectivity. Check the
 existing job ID before resending a command. This mode has local automated tests. Real encrypted
 room delivery and Linux ARM64 operation need a deployment smoke test.
 
