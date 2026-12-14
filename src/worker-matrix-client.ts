@@ -4,6 +4,7 @@ import { RateLimitedMatrixClient } from './rate-limited-matrix-client.js';
 type FailedDecryption = { room: string; event: string };
 const FAILED_DECRYPTIONS = 'riftjack.worker.failed_decryptions.v1';
 const MAX_FAILED_DECRYPTIONS = 1000;
+const MAX_OVERFLOW = 10000;
 const RETRY_BATCH_SIZE = 50;
 class DecryptionJournalFull extends Error {}
 
@@ -15,20 +16,25 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
   // An executor can rule out some events from the envelope alone. This
   // filter must never confer admission or replace verified decryption.
   retryDecryption?: (room: string, event: { event_id: string; sender?: string; origin_server_ts?: number }) => boolean;
+  decryptionBacklog?: { load(): unknown; save(entries: FailedDecryption[]): void };
+  private retryBacklogNext = true;
   private decrypted = new WeakSet<object>();
   private failures?: FailedDecryption[];
 
   private async failedDecryptions() {
     if (this.failures) return this.failures;
     const saved = await Promise.resolve(this.storageProvider.readValue(FAILED_DECRYPTIONS));
-    const parsed: unknown = saved ? JSON.parse(saved) : [];
-    if (!Array.isArray(parsed) || parsed.length > MAX_FAILED_DECRYPTIONS ||
+    return this.failures = this.validateFailures(saved ? JSON.parse(saved) : [], MAX_FAILED_DECRYPTIONS);
+  }
+
+  private validateFailures(parsed: unknown, limit: number): FailedDecryption[] {
+    if (!Array.isArray(parsed) || parsed.length > limit ||
         parsed.some(item => !item || typeof item !== 'object' ||
           typeof item.room !== 'string' || !item.room.startsWith('!') ||
           typeof item.event !== 'string' || !item.event.startsWith('$'))) {
       throw new Error('Invalid failed-decryption journal; restore Matrix storage instead of discarding it.');
     }
-    return this.failures = parsed as FailedDecryption[];
+    return parsed;
   }
 
   private async saveFailedDecryptions(failures: FailedDecryption[]) {
@@ -36,7 +42,8 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     this.failures = failures;
   }
 
-  private async rememberFailedDecryption(room: string, event: any, retry: () => Promise<void>) {
+  private async rememberFailedDecryption(room: string, event: any, retry: () => Promise<void>,
+    spill: (room: string, event: string) => boolean) {
     if (!room.startsWith('!') || typeof event?.event_id !== 'string' || !event.event_id.startsWith('$')) return;
     if (this.retryDecryption && !this.retryDecryption(room, event)) return;
     let failures = await this.failedDecryptions();
@@ -47,14 +54,14 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       await retry();
       failures = await this.failedDecryptions();
       if (failures.length === MAX_FAILED_DECRYPTIONS) {
+        if (spill(room, event.event_id)) return;
         throw new DecryptionJournalFull('Failed-decryption journal is full; restore room keys before resuming sync.');
       }
     }
     await this.saveFailedDecryptions([...failures, { room, event: event.event_id }]);
   }
 
-  private async retryFailedDecryptions(emit: (type: string, ...args: any[]) => Promise<any>) {
-    const failures = await this.failedDecryptions();
+  private async retryFailedDecryptions(failures: FailedDecryption[], emit: (type: string, ...args: any[]) => Promise<any>) {
     const pending: FailedDecryption[] = [];
     let attempted = 0;
     for (const item of failures.slice(0, RETRY_BATCH_SIZE)) {
@@ -88,24 +95,46 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
     }
     // Rotate unavailable entries so one missing key cannot starve later events.
     if (pending.length !== attempted || failures.length > attempted) {
-      await this.saveFailedDecryptions([...failures.slice(attempted), ...pending]);
+      return [...failures.slice(attempted), ...pending];
     }
+    return failures;
   }
 
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
     const emit = emitFn ?? (async (type: string, ...args: any[]) => { this.emit(type, ...args); });
     const pendingBefore = (await this.failedDecryptions()).length;
+    const store = this.retryDecryption && this.decryptionBacklog;
+    const original = store ? this.validateFailures(store.load(), MAX_OVERFLOW) : [];
+    let backlog = original;
+    const key = (room: string, event: string) => JSON.stringify([room, event]);
+    const known = new Set(backlog.map(item => key(item.room, item.event)));
+    const spill = (room: string, event: string) => {
+      if (!store || backlog.length >= MAX_OVERFLOW) return false;
+      if (backlog === original) backlog = original.slice();
+      backlog.push({ room, event });
+      known.add(key(room, event));
+      return true;
+    };
     let retried = false;
     const retry = async () => {
       if (retried) return;
       retried = true;
-      await this.retryFailedDecryptions(emit);
+      // Share the existing request budget between both rotating lists.
+      if (backlog.length && (this.retryBacklogNext || !pendingBefore)) {
+        this.retryBacklogNext = false;
+        backlog = await this.retryFailedDecryptions(backlog, emit);
+      } else {
+        this.retryBacklogNext = true;
+        const failures = await this.failedDecryptions();
+        const next = await this.retryFailedDecryptions(failures, emit);
+        if (next !== failures) await this.saveFailedDecryptions(next);
+      }
     };
     let overflow: DecryptionJournalFull | undefined;
     await super.processSync(raw, async (type, ...args) => {
-      if (type === 'room.failed_decryption' && !overflow) {
+      if (type === 'room.failed_decryption' && !overflow && !known.has(key(args[0], args[1]?.event_id))) {
         try {
-          await this.rememberFailedDecryption(args[0], args[1], retry);
+          await this.rememberFailedDecryption(args[0], args[1], retry, spill);
         } catch (error) {
           if (!this.retryDecryption || !(error instanceof DecryptionJournalFull)) throw error;
           // Only the executor deduplicates admitted commands by event ID.
@@ -116,10 +145,12 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       }
       await emit(type, ...args);
     });
-    if (overflow) throw overflow;
     // The SDK processes to-device room keys before room timelines. Also retry
     // on the first sync after restart, when the key may already be stored.
-    if (pendingBefore || raw?.to_device?.events?.length) await retry();
+    if (pendingBefore || original.length || raw?.to_device?.events?.length) await retry();
+    // Persist before MessageMatrixClient advances the room heads or sync token.
+    if (store && backlog !== original) store.save(backlog);
+    if (overflow) throw overflow;
   }
 
   protected override async startSyncInternal() {

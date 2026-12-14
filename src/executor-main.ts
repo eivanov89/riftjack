@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { LogLevel, LogService, RustSdkCryptoStorageProvider, SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import { MessageMatrixClient } from './message-matrix-client.js';
-import { ExecutorQueue, type ExecutorTransport } from './executor-queue.js';
+import { ExecutorQueue, saveExecutorJson, type ExecutorTransport } from './executor-queue.js';
 import { isPrivateRoomState } from './private-room.js';
 import { executorPolicy, executorRoomAllowed } from './executor-protocol.js';
 import { lockInstance } from './instance-lock.js';
@@ -23,6 +23,20 @@ export function bindExecutorInbox(client: Pick<MessageMatrixClient, 'on' | 'inbo
   client.inbox = async (room, event) => {
     if (!decrypted.delete(event.event_id)) return;
     await queue.receive(room, event, allowed);
+  };
+}
+
+export function executorDecryptionBacklog(dir: string): NonNullable<MessageMatrixClient['decryptionBacklog']> {
+  const file = join(dir, 'decryption-backlog.json');
+  return {
+    load() {
+      try { return JSON.parse(readFileSync(file, 'utf8')); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
+    },
+    save(entries) { saveExecutorJson(file, entries); },
   };
 }
 
@@ -52,6 +66,7 @@ export async function executorMain() {
   client.diagnosticBot = bot; client.diagnosticReport = report;
   const queue = new ExecutorQueue(dir, bot, policy);
   client.retryDecryption = (room, event) => queue.mayNeedDecryption(room, event);
+  client.decryptionBacklog = executorDecryptionBacklog(dir);
   client.history = { since: queue.since, heads: () => queue.heads, save: heads => queue.saveHeads(heads) };
   let stopped = false;
   const allowed: ExecutorTransport['allowed'] = async (room, sender, dedicated) => {

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
-import { bindExecutorInbox } from '../src/executor-main.js';
+import { bindExecutorInbox, executorDecryptionBacklog } from '../src/executor-main.js';
 import { ExecutorQueue } from '../src/executor-queue.js';
 
 const JOURNAL = 'riftjack.worker.failed_decryptions.v1';
@@ -283,6 +283,10 @@ test('a blocked executor can receive a later command without losing the overflow
   bindExecutorInbox(client, queue, async () => true);
   const event = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
   for (const ref of pending) client.rawEvents.set(ref.event, event(ref.event));
+  const full = Array.from({ length: 10000 }, (_, i) => reference('$extra' + i));
+  client.decryptionBacklog = executorDecryptionBacklog(queue.policy.workspace);
+  client.decryptionBacklog.save(full);
+  for (const ref of full.slice(0, 50)) client.rawEvents.set(ref.event, event(ref.event));
   const command = (id: string) => ({ ...message(id), origin_server_ts: queue.since,
     content: { msgtype: 'm.text', body: '!exec @build:test ' + JSON.stringify({
       action: 'run', id: id.slice(1), argv: [process.execPath, '--version'], timeoutSeconds: 5,
@@ -298,12 +302,15 @@ test('a blocked executor can receive a later command without losing the overflow
   assert.equal(queue.mayNeedDecryption(room, event('$current')), false);
   assert.equal(queue.mayNeedDecryption(room, event('$overflow')), true);
   assert.deepEqual(queue.heads, {});
+  assert.deepEqual(client.decryptionBacklog.load(), [...full.slice(50), ...full.slice(0, 50)]);
   const reopened = new SimpleFsStorageProvider(store.filePath);
   assert.equal(reopened.getSyncToken(), 'previous');
   assert.equal(JSON.parse(reopened.readValue(JOURNAL)!).length, 1000);
 
   const resumed = new Client(reopened);
   const restored = new ExecutorQueue(queue.policy.workspace, queue.bot, queue.policy);
+  resumed.decryptionBacklog = executorDecryptionBacklog(restored.policy.workspace);
+  for (const ref of full.slice(50, 100)) resumed.rawEvents.set(ref.event, event(ref.event));
   resumed.retryDecryption = (r, e) => restored.mayNeedDecryption(r, e);
   resumed.history = { since: restored.since, heads: () => restored.heads, save: heads => restored.saveHeads(heads) };
   let admissions = 0;
@@ -318,10 +325,75 @@ test('a blocked executor can receive a later command without losing the overflow
   assert.equal(restored.heads[room], '$current');
 });
 
+test('an executor can advance to a later key delivery after persisting overflow across restart', async t => {
+  const store = storage(t);
+  const pending = Array.from({ length: 1000 }, (_, i) => reference('$' + i));
+  store.storeValue(JOURNAL, JSON.stringify(pending));
+  store.setSyncToken('previous');
+  const client = new Client(store);
+  const queue = executor(t, client);
+  const event = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
+  for (const ref of pending) client.rawEvents.set(ref.event, event(ref.event));
+  client.decryptionBacklog = executorDecryptionBacklog(queue.policy.workspace);
+  client.raw = { ...timeline([event('$late'), event('$late'), event('$missing')]), next_batch: 'keys' };
+  await client.run();
+  assert.equal(store.getSyncToken(), 'keys');
+  assert.deepEqual(client.decryptionBacklog.load(), [reference(), reference('$missing')]);
+  assert.equal(client.fetched.length, 50);
+
+  const reopened = new SimpleFsStorageProvider(store.filePath);
+  const resumed = new Client(reopened);
+  resumed.retryDecryption = client.retryDecryption;
+  resumed.decryptionBacklog = executorDecryptionBacklog(queue.policy.workspace);
+  resumed.raw = { to_device: { events: [{}] }, next_batch: 'next' };
+  resumed.crypto!.updateSyncData = async () => {
+    assert.equal(reopened.getSyncToken(), 'keys');
+    resumed.events.set('$late', message());
+  };
+  for (const id of ['$late', '$missing']) resumed.rawEvents.set(id, event(id));
+  const received: string[] = [];
+  resumed.inbox = async (_room, e) => { received.push(e.event_id); };
+  await resumed.run();
+  assert.deepEqual(received, ['$late']);
+  assert.deepEqual(resumed.decryptionBacklog.load(), [reference('$missing')]);
+  assert.equal(reopened.getSyncToken(), 'next');
+  assert.equal(JSON.parse(reopened.readValue(JOURNAL)!).length, 1000);
+  resumed.crypto!.updateSyncData = async () => {};
+  await resumed.batch({});
+  assert.equal(resumed.fetched.length, 52);
+});
+
+test('an executor keeps both checkpoints if the overflow cannot be saved', async t => {
+  const store = storage(t), client = new Client(store);
+  const queue = executor(t, client);
+  const pending = Array.from({ length: 1000 }, (_, i) => reference('$' + i));
+  store.storeValue(JOURNAL, JSON.stringify(pending));
+  store.setSyncToken('previous');
+  const event = (id: string) => ({ ...encrypted(id), origin_server_ts: queue.since });
+  for (const ref of pending) client.rawEvents.set(ref.event, event(ref.event));
+  const failure = new Error('disk full');
+  client.decryptionBacklog = { load: () => [], save: () => { throw failure; } };
+  client.history = { since: queue.since, heads: () => queue.heads, save: heads => queue.saveHeads(heads) };
+  client.raw = { ...timeline([event('$late')]), next_batch: 'next' };
+  const fatal: unknown[] = [];
+  client.on('worker.inbox_failure', e => fatal.push(e));
+  await client.run();
+  assert.deepEqual(fatal, [failure]);
+  assert.deepEqual(queue.heads, {});
+  assert.equal(store.getSyncToken(), 'previous');
+});
+
 test('a corrupt decryption journal fails closed instead of silently resetting pending events', async t => {
   const store = storage(t);
   store.storeValue(JOURNAL, JSON.stringify([{ room, event: 'invalid' }]));
   const client = new Client(store);
+  await assert.rejects(client.batch({}), /Invalid failed-decryption journal/);
+});
+
+test('an invalid executor backlog cannot be replaced by a new sync', async t => {
+  const client = new Client(storage(t));
+  executor(t, client);
+  client.decryptionBacklog = { load: () => [reference('invalid')], save: () => assert.fail() };
   await assert.rejects(client.batch({}), /Invalid failed-decryption journal/);
 });
 

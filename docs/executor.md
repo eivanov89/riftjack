@@ -251,10 +251,16 @@ room timelines after downtime, using the existing message-recovery implementatio
 The executor retries failed decryptions only for possible commands. It filters
 out its own replies, rooms and senders outside the configured policy, events
 older than the instance, and already recorded requests. It applies the same
-checks when revisiting old journal entries. If the journal of 1000 possible
-commands fills up, the executor still processes later decryptable commands.
-It keeps the previous sync token and room history positions so it can retry
-the overflow. It deduplicates accepted requests by event ID during replay.
+checks when revisiting old journal entries. When the 1000-entry journal fills
+up, the executor saves up to 10,000 additional room and event ID pairs in
+`EXECUTOR_DATA_DIR/decryption-backlog.json` before advancing sync. This lets
+it receive later room keys. Back up this file with the rest of the instance.
+Older versions leave it untouched and cannot retry its entries.
+
+Retries alternate between the two lists with up to 50 requests per sync.
+If both lists fill up, the executor still processes later decryptable commands
+but keeps the previous sync token and room history positions for replay.
+It deduplicates accepted requests by event ID during replay.
 If this persists, check room keys and connectivity. Check the
 existing job ID before resending a command. This mode has local automated tests. Real encrypted
 room delivery and Linux ARM64 operation need a deployment smoke test.
