@@ -4,6 +4,7 @@ import { realpath, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { PublicError } from './errors.js';
+import { isFullObjectId, validPublicationBranch } from './publication-ref.js';
 import { renderPublishReview, renderPublishBatchReview } from './publish-html.js';
 import { confirmationDetails } from './confirmation-format.js';
 import type { Interact } from './interactions.js';
@@ -38,12 +39,11 @@ export function publishInput(value: unknown): PublicationInput {
       typeof v.remote !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(v.remote)) {
     throw new PublicError('Supply repository, remote, branch or branches, and optionally review_base.');
   }
-  const validBranch = (branch: unknown): branch is string => typeof branch === 'string' && !!branch && branch.length <= 255 && !branch.startsWith('-') && !/[\x00-\x20\x7f]/.test(branch);
   let review_base: ReviewBaseInput | undefined;
   if ('review_base' in v) {
     const base = v.review_base as Record<string, unknown> | null;
     if (!base || typeof base !== 'object' || Array.isArray(base) || Object.keys(base).some(k => !['remote', 'branch'].includes(k)) ||
-        typeof base.remote !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(base.remote) || !validBranch(base.branch)) {
+        typeof base.remote !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(base.remote) || !validPublicationBranch(base.branch)) {
       throw new PublicError('review_base requires a configured remote name and a published branch name.');
     }
     review_base = Object.freeze({ remote: base.remote, branch: base.branch });
@@ -56,7 +56,7 @@ export function publishInput(value: unknown): PublicationInput {
     const names = new Set<string>();
     const branches = v.branches.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['branch', 'head'].includes(k)) ||
-          !validBranch(item.branch) || typeof item.head !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.head)) {
+          !validPublicationBranch(item.branch) || !isFullObjectId(item.head)) {
         throw new PublicError('Each publication entry requires a branch name and a full lowercase commit SHA in head.');
       }
       if (names.has(item.branch)) throw new PublicError('Duplicate destination branch in publication batch.');
@@ -65,7 +65,7 @@ export function publishInput(value: unknown): PublicationInput {
     });
     return { ...common, branches: Object.freeze(branches) };
   }
-  if (!validBranch(v.branch)) throw new PublicError('Supply a destination branch name.');
+  if (!validPublicationBranch(v.branch)) throw new PublicError('Supply a destination branch name.');
   return { ...common, branch: v.branch };
 }
 

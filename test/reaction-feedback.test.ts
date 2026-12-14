@@ -110,9 +110,11 @@ for (const accepted of [true, false]) test(`active feedback is ${accepted ? 'ste
   assert.equal(prompts.length, accepted ? 1 : 2);
 });
 
-for (const accepted of [true, false]) test('reaction feedback and task branch permission (accepted=' + accepted + ')', async t => {
+for (const update of ['accepted feedback', 'deferred feedback', 'uncertain feedback', 'owner message']) test('task branch permission during steering: ' + update, async t => {
   const started = deferred(), release = deferred(), updates: string[] = [];
   const state = new State(join(directory(t), 'state.json'));
+  const lost = new Error('Steering acknowledgement lost');
+  const sameOwner = update === 'owner message';
   let publish!: () => Promise<string>, calls = 0, turns = 0;
   const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state,
     taskBranch: async () => { calls++; return 'published'; }, executorJobs: { permitted: () => true, call: () => '' },
@@ -127,19 +129,21 @@ for (const accepted of [true, false]) test('reaction feedback and task branch pe
     },
     steer: async prompt => {
       updates.push(prompt);
-      await assert.rejects(publish(), /fresh owner/);
-      return accepted;
+      if (sameOwner) assert.equal(await publish(), 'published');
+      else await assert.rejects(publish(), /fresh owner/);
+      if (update === 'uncertain feedback') throw lost;
+      return update !== 'deferred feedback';
     },
-    reply: async () => {}, report: error => { throw error; } });
+    reply: async () => {}, report: error => { if (error !== lost) throw error; } });
   const task = bridge.handle(room, message()); await started.promise;
   try {
-    await bridge.handle(room, reaction('👎'));
+    await bridge.handle(room, sameOwner ? { ...message('Include the version'), event_id: '$update' } : reaction('👎'));
     assert.equal(updates.length, 1);
-    assert.match(updates[0], /negative feedback/);
-    if (accepted) await assert.rejects(publish(), /fresh owner/);
-    else assert.equal(await publish(), 'published');
-    assert.equal(calls, accepted ? 1 : 2);
+    if (sameOwner || update === 'deferred feedback') assert.equal(await publish(), 'published');
+    else await assert.rejects(publish(), /fresh owner/);
   } finally { release.resolve(); await task; }
+  assert.equal(turns, update === 'deferred feedback' ? 2 : 1);
+  assert.equal(calls, sameOwner ? 3 : update === 'deferred feedback' ? 2 : 1);
 });
 
 for (const stage of ['during', 'accepted', 'uncertain', 'pending admission'] as const) test('matching launch asks for confirmation after reaction feedback: ' + stage, async t => {

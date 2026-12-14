@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Session-bound task branches
+
+Operators can set `TASK_BRANCH_HELPER` for eligible writable bots. A direct owner turn can publish or finish a branch bound to its native session. The host helper checks the destination and lease. A resumed, previously attempted input requires a new owner turn for these actions.
+
 ## Host-approved detached launches
 
 Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes. A matching owner request can prepare a launch directly. Environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
@@ -27,10 +31,6 @@ the publication result includes both names.
 ## Retry offline bots
 
 If a Matrix bot fails to start, Riftjack retries that account after 30 seconds. Other bots stay online. A Grok worker uses the same token and saved queue when its bot reconnects.
-
-## Session-bound task branches
-
-Operators can set `TASK_BRANCH_HELPER` for eligible writable bots. A direct owner turn can publish or finish a branch bound to its native session. The host helper checks the destination and lease. A resumed, previously attempted input requires a new owner turn for these actions.
 
 ## Restart while bots are busy
 

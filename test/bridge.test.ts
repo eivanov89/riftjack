@@ -435,19 +435,24 @@ test('a human check requested while the previous turn is finishing runs as soon 
   assert.equal(turns[3], 'Second');
 });
 
-for (const replay of ['explicit', 'quota']) test(replay + ' replay gets no task branch grant until the next fresh owner message', async t => {
-  const available: boolean[] = [];
+function taskBranchFixture(t: Parameters<typeof fixture>[0]) {
+  const results: string[] = [];
   const f = fixture(t, 'codex', async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
     f.state.update(key, { codex: 'native-session' });
     assert.ok(hooks?.executorJobs);
-    try { available.push(await hooks.executorJobs({ action: 'publish_task_branch' }, signal) === 'published'); }
+    try { results.push(await hooks.executorJobs({ action: 'finish_task_branch' }, signal)); }
     catch (error) {
       assert.ok(error instanceof PublicError);
       assert.match(error.message, /fresh owner/);
-      available.push(false);
+      results.push('denied');
     }
     return 'Done';
-  }, true, { recoverMessages: true, executorJobs: { permitted: () => true, call: () => 'ordinary' }, taskBranch: async () => 'published' });
+  }, true, { recoverMessages: true, executorJobs: { permitted: () => true, call: () => 'ordinary' }, taskBranch: async () => 'finished' });
+  return { ...f, results };
+}
+
+for (const replay of ['explicit', 'quota']) test(replay + ' replay gets no task branch grant until the next fresh owner message', async t => {
+  const f = taskBranchFixture(t);
   const room = '!home:test', first = event('Check status', '$first');
   const bot = '@bot:test';
   if (replay === 'explicit') {
@@ -463,29 +468,18 @@ for (const replay of ['explicit', 'quota']) test(replay + ' replay gets no task 
     await f.bridge.drainQueued();
   }
   await f.bridge.handle(room, event('New request', '$new'));
-  assert.deepEqual(available, [false, true]);
+  assert.deepEqual(f.results, ['denied', 'finished']);
 });
 
 test('queued service and owner inputs keep independent task branch eligibility', async t => {
-  const available: boolean[] = [];
-  const f = fixture(t, 'codex', async (_kind, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
-    f.state.update(key, { codex: 'native-session' });
-    assert.ok(hooks?.executorJobs);
-    try { available.push(await hooks.executorJobs({ action: 'publish_task_branch' }, signal) === 'published'); }
-    catch (error) {
-      assert.ok(error instanceof PublicError);
-      assert.match(error.message, /fresh owner/);
-      available.push(false);
-    }
-    return 'Done';
-  }, true, { recoverMessages: true, executorJobs: { permitted: () => true, call: () => 'ordinary' }, taskBranch: async () => 'published' });
+  const f = taskBranchFixture(t);
   const room = '!home:test', service = event('Connector status', '$service');
   service.content!['riftjack.service'] = 'status';
   for (const msg of [event('Read the update', '$owner'), service]) {
     f.state.enqueue('@bot:test', { room, event: msg, feedback: false });
   }
   await f.bridge.drainQueued();
-  assert.deepEqual(available, [true, false]);
+  assert.deepEqual(f.results, ['finished', 'denied']);
 });
 
 test('quota recovery honors a replaced session and a cancelled message', async t => {

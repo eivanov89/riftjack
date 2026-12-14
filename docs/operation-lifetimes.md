@@ -105,6 +105,7 @@ protects the active index. Archiving does not authorize another launch.
 | `run_detached`, after preparation or launch | Saved run records, independent supervision and durable completion notifications survive. A prepared launch expires; a lost supervisor requires process inspection, not relaunch. |
 | [`background_tasks`](../src/background-tasks.ts) | Watches, timers, notification attempts and restart recovery survive admission. Inspect the list after a lost registration response. |
 | [`executor-queue`](../src/executor-queue.ts) | Saved states and completion notifications survive submission. Uncertain execution is not replayed. |
+| [Task branch helper](executor.md#host-managed-task-branches) | The turn waits for the helper, which can outlive a connector crash. Before retrying, make sure it has stopped and check its durable record and the remote ref. |
 | [`github_subscriptions`](../src/github-subscriptions.ts) | Saved subscriptions and notifications survive registration. Inspect the list before duplicating registration. |
 | Backend shell and sandbox approvals | Approval belongs to the current backend request. A new turn must not execute an old approved command merely because the previous request disappeared. |
 | Read-only tools | Cancellation may waste work but does not create an approved external mutation. They remain turn-bound. |

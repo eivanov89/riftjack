@@ -694,24 +694,13 @@ test('offline executor config tolerates a missing bot workspace and rejects poli
   assert.equal(missing.status, 0, missing.stderr);
   const other = join(f.dir, 'other');
   mkdirSync(other);
-  const outside = join(f.dir, 'outside-link'), workspaceLink = join(other, 'helper-link');
-  symlinkSync(helper, outside);
-  const linked = check(other, outside);
-  assert.equal(linked.status, 0, linked.stderr);
-  symlinkSync(helper, workspaceLink);
-  const throughWorkspace = join(f.dir, 'workspace-link');
-  symlinkSync(workspaceLink, throughWorkspace);
-  assert.notEqual(check(other, throughWorkspace).status, 0);
   const localHelper = join(other, 'helper');
   writeFileSync(localHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
   const denied = check(other, localHelper);
-  assert.notEqual(denied.status, 0); assert.match(denied.stderr, /TASK_BRANCH_HELPER/);
-  linkSync(helper, join(other, 'alias'));
-  const hardLinked = check(other);
-  assert.notEqual(hardLinked.status, 0); assert.match(hardLinked.stderr, /single-link/);
-  rmSync(join(other, 'alias'));
+  assert.equal(denied.status, CONFIG_EXIT_CODE, denied.stderr);
+  assert.match(denied.stderr, /TASK_BRANCH_HELPER.*outside every agent workspace/);
   const exposed = check(f.dir, '');
-  assert.notEqual(exposed.status, 0); assert.match(exposed.stderr, /outside every agent workspace/);
+  assert.equal(exposed.status, CONFIG_EXIT_CODE, exposed.stderr); assert.match(exposed.stderr, /outside every agent workspace/);
 });
 
 test('a relocated executor journal keeps its link and uses the original ledger across rotation', t => {

@@ -357,6 +357,7 @@ A connector operator may set `TASK_BRANCH_HELPER` to a trusted absolute executab
 An owner turn of an independent writable bot with an executor grant can then
 use `executor_jobs` actions `publish_task_branch` and `finish_task_branch`,
 with a short destination `branch`, full commit `head` and original `base`.
+Use full lowercase commit IDs of the same length for both commits.
 The connector runs the helper in the bot workspace with five positional
 arguments: action, a digest of the bot and native conversation, branch, head,
 and base. The helper owns fork policy, validation, durable branch binding,
@@ -367,14 +368,21 @@ The scope digest identifies the conversation. The helper must authenticate its
 caller independently before using publication credentials. Treat workspace-controlled Git
 configuration and hooks as untrusted when operating with those credentials.
 The owner can discover these actions on the executor tool. Calls require a fresh owner turn.
-A replay, a merged restart notice or steering from another source withdraws this permission.
-Same-owner steering preserves it. Existing session history and backend continuity instructions
-remain available. The helper must stay in the foreground until its operation finishes.
-On success, the connector returns stdout. The combined stdout and stderr limit is 16 KiB.
-On cancellation or excess output, the connector sends SIGKILL to the running helper’s
-process group on POSIX. After the helper exits, the connector closes remaining output
-pipes after a short drain interval. The helper
-must use crash-consistent records and manage its descendants and deadline. An abrupt
-connector exit can leave a submission in progress. Inspect its durable helper
-record and the remote ref before retrying an interrupted operation.
+Same-owner steering preserves this permission. A merged restart notice, steering
+from another source or replay of input marked as attempted withdraws it.
+After a turn timeout the connector marks pending follow-ups as attempted,
+even if they were still waiting for delivery. Existing session history and
+backend continuity instructions remain available.
+
+The helper must stay in the foreground until its operation finishes.
+Exit zero only after confirming the operation. The connector returns stdout on
+success and discards both streams on failure. Record refusal details on the host.
+Keep Git commands quiet because stdout and stderr share a 16 KiB limit.
+On cancellation or excess output, the connector immediately sends SIGKILL to the
+running helper’s process group on POSIX. After the helper exits, the connector
+closes remaining output pipes after a short drain interval. The helper must use
+crash-consistent records and manage its descendants and deadline. An interruption
+or nonzero exit can occur after the remote ref changes. After an abrupt connector
+exit, the helper may still be running. Wait for it to finish or stop it, then
+check the durable helper record and the remote ref before retrying.
 Ordinary publication continues to use the connector's approval workflow.

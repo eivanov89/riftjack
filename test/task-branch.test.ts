@@ -1,14 +1,32 @@
 import { test, type TestContext } from 'node:test';
-import type { ChildProcess } from 'node:child_process';
+import childProcess, { type ChildProcess } from 'node:child_process';
 import { channel } from 'node:diagnostics_channel';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { taskBranchAction } from '../src/task-branch.js';
+import { checkTaskBranchHelper, taskBranchAction } from '../src/task-branch.js';
 
 const origin = { room: '!room:example.org', sender: '@owner:example.org', key: 'key', session: 'native', event: '$event' };
 const request = { action: 'publish_task_branch', branch: 'demo', head: 'a'.repeat(40), base: 'b'.repeat(40) };
+
+test('helper links stay outside the workspace and point to a single-link executable', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'task-helper-links-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace'), helper = join(dir, 'helper');
+  mkdirSync(workspace);
+  writeFileSync(helper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const outside = join(dir, 'outside'), inside = join(workspace, 'inside'), via = join(dir, 'via');
+  symlinkSync(helper, outside);
+  assert.doesNotThrow(() => checkTaskBranchHelper(outside, workspace));
+  symlinkSync(helper, inside);
+  symlinkSync(inside, via);
+  assert.throws(() => checkTaskBranchHelper(via, workspace), /TASK_BRANCH_HELPER.*outside/);
+  linkSync(helper, join(workspace, 'alias'));
+  assert.throws(() => checkTaskBranchHelper(helper, workspace), /TASK_BRANCH_HELPER.*single-link/);
+});
 
 test('task publication binds an owner request to its native session', async () => {
   const calls: string[][] = [];
@@ -20,7 +38,9 @@ test('task publication binds an owner request to its native session', async () =
   await publish(request, { ...origin, session: 'reset' });
   assert.notEqual(calls[0][1], calls[2][1]);
   await assert.rejects(publish(request, { ...origin, sender: '@other:example.org' }));
-  await assert.rejects(publish({ ...request, remote: 'another' }, origin));
+  await assert.rejects(publish({ ...request, remote: 'another' }, origin), /only action, branch, head and base/i);
+  for (const branch of ['', '-demo', 'a b', 'a\n', 'x'.repeat(256)]) await assert.rejects(publish({ ...request, branch }, origin));
+  for (const head of ['a'.repeat(39), 'A'.repeat(40), 'a'.repeat(41)]) await assert.rejects(publish({ ...request, head }, origin));
   assert.equal(calls.length, 3);
   const unicodeBranch = 'demo/étape\u00a0deux';
   await publish({ ...request, branch: unicodeBranch }, origin);
@@ -71,19 +91,18 @@ test('task branches accept full SHA-256 object names from the same Git repositor
   await assert.rejects(publish({ ...sha256, base: request.base }, origin));
 });
 
-test('cancelling the helper stops its pending child process', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'task-helper-cancel-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const file = join(root, 'helper');
-  writeFileSync(file, '#!/bin/sh\n(sleep 0.6 && touch finished) &\ntouch ready\nwait\n', { mode: 0o700 });
-  const action = taskBranchAction(file, root, '@bot:example.org', origin.sender), controller = new AbortController();
-  const running = action(request, origin, controller.signal);
-  for (let i = 0; i < 100 && !existsSync(join(root, 'ready')); i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(existsSync(join(root, 'ready')));
-  controller.abort();
-  await assert.rejects(running);
-  await new Promise(resolve => setTimeout(resolve, 700));
-  assert.equal(existsSync(join(root, 'finished')), false);
+test('a failed helper spawn without output pipes reports the original error', async t => {
+  // Node can return a child without stdio before reporting EMFILE asynchronously.
+  const child = new EventEmitter();
+  const spawn = t.mock.method(childProcess, 'spawn', () => child);
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const publish = taskBranchAction('/trusted/helper', '/workspace', '@bot:example.org', origin.sender);
+  const failure = Object.assign(new Error('Too many open files'), { code: 'EMFILE' });
+  const outcome = publish(request, origin).catch(error => error);
+  child.emit('error', failure);
+  child.emit('close', -1);
+  assert.equal(await outcome, failure);
 });
 
 // Observe the actual child without polling process IDs or adding a hook to the runner.
@@ -106,6 +125,42 @@ function executableFixture(t: TestContext, program: string) {
   };
 }
 
+test('cancelling the helper stops its pending child process', { skip: process.platform === 'win32' }, async t => {
+  // The descendant itself signals readiness. Its deadline only bounds a broken runner.
+  const run = executableFixture(t, `
+require('node:child_process').spawn(process.execPath, ['-e', "console.log('ready'); setTimeout(() => {}, 15000)"],
+  { stdio: 'inherit' });
+`);
+  const controller = new AbortController();
+  const { child, result } = run('cancel', controller.signal);
+  child.stdout!.once('data', () => controller.abort());
+  await assert.rejects(result, /interrupted/);
+  assert.equal(child.signalCode, 'SIGKILL');
+  assert.ok(child.pid);
+  // Reaping the descendant can lag behind the helper's exit.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    try { process.kill(-child.pid, 0); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('The helper process group survived cancellation');
+});
+
+test('the connector passes only the selected host environment to spawn', async t => {
+  const spawn = t.mock.method(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+  const run = executableFixture(t, "console.log('done')");
+  await run('demo').result;
+  const names = Object.keys(spawn.mock.calls[0].arguments[2]?.env ?? {});
+  const expected = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SYSTEMROOT', 'SSH_AUTH_SOCK'];
+  assert.deepEqual(names.sort(), expected.filter(key => process.env[key] !== undefined).sort());
+});
+
 test('helper output is capped across stdout and stderr together', async t => {
   const run = executableFixture(t, `
 const overflow = process.argv[4] === 'overflow';
@@ -115,8 +170,17 @@ if (overflow) setTimeout(() => process.exit(0), 10000);
 `);
   assert.equal(await run('at-limit').result, 'o'.repeat(8192));
   const { result, child } = run('overflow');
-  await assert.rejects(result, /exceeded its output limit/);
+  await assert.rejects(result, /exceeded its output limit.*remote ref.*helper record.*before retrying/i);
   assert.equal(child.signalCode, 'SIGKILL');
+});
+
+test('a nonzero exit reports an uncertain result without forwarding partial helper output', async t => {
+  const run = executableFixture(t, "console.log('partial result'); console.error('diagnostic'); process.exitCode = 1;");
+  await assert.rejects(run('demo').result, (error: Error) => {
+    assert.match(error.message, /remote ref.*helper record.*before retrying/i);
+    assert.doesNotMatch(error.message, /partial result|diagnostic/);
+    return true;
+  });
 });
 
 for (const when of ['running', 'exited', 'success']) test('helper completes with inherited output pipes: ' + when,
