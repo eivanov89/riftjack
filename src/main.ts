@@ -1,6 +1,6 @@
 import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from './linked-handoffs.js';
-import { ExecutorJobs } from './executor-jobs.js';
-import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
+import { ExecutorJobs, readExecutorJournal } from './executor-jobs.js';
+import { checkExecutorFiles, executorFileOutsideWorkspace, executorJournalFile, isExecutorBot, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics, diagnosticOperation, reportDiagnostic, transportConfiguration } from './diagnostics.js';
 import { linkedToolConversation } from './tool-conversation.js';
@@ -85,13 +85,20 @@ function diagnostics(error: unknown, operation = 'connector', bot?: string) {
   reportDiagnostic(error, { operation, bot });
 }
 
+function botDirectory(dataDir: string, userId: string) {
+  return join(dataDir, 'bots', createHash('sha256').update(userId).digest('hex'));
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length > 1 || args.some(arg => !['--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
+  if (args.length > 1 || args.some(arg => !['--prepare-start', '--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
     console.error('Use no arguments to start, or one of: --check-config, --check-claude, --bootstrap-codex, --bootstrap-claude, --bootstrap-grok, --bootstrap-pi.');
     process.exitCode = CONFIG_EXIT_CODE;
     return;
   }
+  // Internal launcher preflight leaves each journal to its own login.
+  // An explicit offline check also verifies saved journal/ledger pairs.
+  const preflight = args[0] === '--prepare-start';
   let config: Config;
   let handoffs: LinkedHandoffs | undefined;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
@@ -101,9 +108,13 @@ async function main() {
     const accountFile = join(config.dataDir, 'accounts.json');
     handoffs = LinkedHandoffs.load(config.dataDir);
     handoffs?.assertOutsideWorkspace(config.workspace);
-    if ((config.executorClientsFile || handoffs) && existsSync(accountFile)) {
+    if (args[0] === '--check-config' || config.executorClientsFile || handoffs) {
       for (const account of new Accounts(accountFile).list()) {
-        if (!account.workspace) continue;
+        if (args[0] === '--check-config' && isExecutorBot(account.kind)) {
+          const dir = botDirectory(config.dataDir, account.userId);
+          readExecutorJournal(executorJournalFile(dir), account.userId, account.kind);
+        }
+        if (!account.workspace || (!config.executorClientsFile && !handoffs)) continue;
         let workspace: string;
         try { workspace = resolveWorkspace(account.workspace, config.workspace); }
         catch (error) {
@@ -118,7 +129,7 @@ async function main() {
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
-  if (process.argv.includes('--check-config')) {
+  if (preflight || args[0] === '--check-config') {
     if (config.audioTranscriptionWarning) console.warn(config.audioTranscriptionWarning);
     console.log('Configuration is valid. No network requests were made.'); return;
   }
@@ -331,6 +342,7 @@ async function main() {
   }
 
   async function connectAccount(account: Account, resources: StartupResources) {
+    const dir = botDirectory(config.dataDir, account.userId);
     // Startup phase durations, logged once the bot is online.
     const startedAt = performance.now(), phases: Record<string, number> = {};
     let phaseStart = startedAt;
@@ -340,8 +352,8 @@ async function main() {
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
-    const dir = join(config.dataDir, 'bots', createHash('sha256').update(account.userId).digest('hex'));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (isExecutorBot(account.kind)) checkExecutorFiles(dir);
     const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
@@ -390,9 +402,9 @@ async function main() {
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
     const policy = executorPolicies.get(account.userId);
-    const executorFile = join(dir, 'executor-jobs.json');
-    const executor = !linkedAgent && (account.kind === 'claude' || account.kind === 'codex') && background && (policy || existsSync(executorFile))
-      ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
+    const executorFile = executorJournalFile(dir);
+    const executor = isExecutorBot(account.kind) && background
+      ? ExecutorJobs.open(linkedAgent ? 'linked' : 'independent', executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
         dmAllowed: target => strictDM(target.room, target.sender),

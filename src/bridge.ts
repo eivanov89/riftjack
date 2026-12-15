@@ -133,9 +133,13 @@ type Active = {
   interactions: Interactions; publication?: boolean; typing?: ReturnType<typeof taskTyping>;
 };
 
+export function conversationKey(room: string, sender: string | undefined, thread?: string) {
+  return JSON.stringify([room, sender, thread ?? null]);
+}
+
 export function sessionKey(room: string, event: MatrixEvent) {
   const relation = event.content?.['m.relates_to'];
-  return JSON.stringify([room, event.sender, relation?.rel_type === 'm.thread' ? relation.event_id : null]);
+  return conversationKey(room, event.sender, relation?.rel_type === 'm.thread' ? relation.event_id : undefined);
 }
 
 const RECOVERY_PAGE_SIZE = 25;

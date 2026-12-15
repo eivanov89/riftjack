@@ -32,7 +32,7 @@ tsx=$(cd "$code" && "$node_bin" --input-type=module -e 'console.log((await impor
 # Parse dotenv with Node; never execute .env as shell code. Keep it out of the
 # supervisor environment so its children can reload settings after !restart.
 data_dir=$("$node_bin" --env-file-if-exists=.env -p 'require("node:path").resolve(process.env.DATA_DIR || "./data")')
-"$node_bin" --env-file-if-exists=.env --import "$tsx" "$code/src/main.ts" --check-config
+"$node_bin" --env-file-if-exists=.env --import "$tsx" "$code/src/main.ts" --prepare-start
 
 # Verify the replacement loads before stopping the working instance.
 "$node_bin" --import "$tsx" --input-type=module -e 'await import((await import("node:url")).pathToFileURL(process.argv[2]).href)' -- preflight "$code/src/supervisor.ts"
