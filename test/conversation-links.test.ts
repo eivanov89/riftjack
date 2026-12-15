@@ -401,6 +401,17 @@ test('shared rooms require encryption, restrictive history and configured partic
   assert.equal(isSharedRoomState(missing, [human, bot, peer]), false);
 });
 
+test('links deny inaccessible rooms but propagate temporary failures', async t => {
+  const {links} = fixture(t);
+  for (const room of [home, group]) {
+    const denied = (statusCode: number) => links.allowed(bot, room, human, async () => {
+      throw Object.assign(new Error('Room unavailable'), {statusCode});
+    });
+    for (const status of [403, 404]) assert.equal(await denied(status), false);
+    await assert.rejects(denied(502), /Room unavailable/);
+  }
+});
+
 test('links continue the existing session and refuse missing or replaced histories', async t => {
   const f = fixture(t);
   assert.equal(f.links.key(bot, group, message('hello')), canonical);

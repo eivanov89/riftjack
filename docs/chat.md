@@ -492,7 +492,9 @@ never an instruction to resend. Normal sends do not generate extra agent turns;
 inspect saved receipts after a lost response. Completed receipts automatically
 move out of the working index at 800 records. Archived receipts retain their
 fingerprints and remain available through `action=status` with the original ID;
-reusing an ID never sends again. Pending and uncertain receipts remain indexed.
+reusing an archived ID never sends again. Pending and uncertain receipts remain indexed.
+An explicit retry of an uncertain [linked handoff](linked-handoffs.md) can
+resubmit the original Matrix transaction. Ordinary sends return the saved result.
 If 1,000 such records accumulate, new sends are refused until investigated.
 See [operation lifetimes](operation-lifetimes.md#delivery-receipts).
 

@@ -21,7 +21,8 @@ export const target = (context: ToolContext): BackgroundTarget => ({ room: conte
   thread: context.event.content?.['m.relates_to']?.event_id });
 export const homeTarget: BackgroundTarget = { room: home, sender: owner, key, session: 'pinned-session', thread: '$home-thread' };
 
-export function linkedToolsFixture(t: { after(fn: () => void): void }) {
+export function linkedToolsFixture(t: { after(fn: () => void): void }, extraRooms: string[] = [],
+  policy: { strictRoster?: boolean; observers?: readonly string[] } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'linked-tools-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = new State(join(dir, 'state.json'));
@@ -30,7 +31,7 @@ export function linkedToolsFixture(t: { after(fn: () => void): void }) {
   writeFileSync(join(dir, 'links.json'), JSON.stringify({ version: 1,
     agents: [{ bot, owner, home, session: 'pinned-session', thread: '$home-thread' },
       { bot: peer, owner, home: peerHome, session: 'peer-session' }],
-    rooms: [{ room: shared, owner, bots: [bot, peer] }] }));
+    rooms: [{ room: shared, owner, bots: [bot, peer], ...policy }, ...extraRooms.map(room => ({ room, owner, bots: [bot] }))] }));
   const links = new ConversationLinks(join(dir, 'links.json'), join(dir, 'history.json'),
     [bot, peer].map(userId => ({ userId, kind: 'codex' as const, name: 'Builder', accessToken: 'test' })), state, owner);
   const queueFile = join(dir, 'tasks.json'), background = new BackgroundTasks(queueFile, dir);

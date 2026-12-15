@@ -428,6 +428,31 @@ test('existing Codex histories without an instruction hash receive an update', a
   assert.equal(f.calls().filter(c => c.method === 'thread/inject_items').length, 1);
 });
 
+test('withholding a handoff after a Codex instruction update preserves that update across restart', async t => {
+  const f = setup(t);
+  f.state.update('key', { codex: 'thread_1', codexInstructionsHash: 'previous' });
+  const withheld = new Error('Handoff withdrawn');
+  await assert.rejects(f.backend('codex', 'Report', 'key', signal(), '@owner:test', [], undefined, undefined,
+    { submittingInput: () => { throw withheld; } }), error => error === withheld);
+  assert.equal(f.calls().filter(c => c.method === 'thread/inject_items').length, 1);
+  assert.equal(f.calls().some(c => c.method === 'turn/start'), false);
+
+  const reloaded = createBackend(f.config, new State(join(f.dir, 'sessions.json')));
+  await reloaded('codex', 'Next task', 'key', signal(), '@owner:test');
+  assert.equal(f.calls().filter(c => c.method === 'thread/inject_items').length, 1);
+  assert.deepEqual(f.calls().filter(c => c.method === 'turn/start').map(c => c.params.input[0].text), ['Next task']);
+});
+
+test('Codex quota checks leave changed connector instructions for the next task', async t => {
+  const f = setup(t);
+  f.state.update('key', { codex: 'thread_1', codexInstructionsHash: 'previous' });
+  await f.backend('codex', 'check', 'key', signal(), '@owner:test', [], undefined, undefined, { quotaCheck: true });
+  assert.equal(f.calls().some(c => c.method === 'thread/inject_items'), false);
+  assert.equal(f.state.session('key').codexInstructionsHash, 'previous');
+  await f.backend('codex', 'Next task', 'key', signal(), '@owner:test');
+  assert.equal(f.calls().filter(c => c.method === 'thread/inject_items').length, 1);
+});
+
 test('failed instruction updates do not start a turn or mark instructions as current', async t => {
   const f = setup(t);
   f.state.update('key', { codex: 'thread_1', codexInstructionsHash: 'previous' });

@@ -215,8 +215,9 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       else if (code === null || !allowedExitCodes.includes(code) || killed) reject(new PublicError('Claude Code exited unsuccessfully. Check its login, installed version and permissions on the host.' + diagnostic.hint(), { cause: { code, signal: killed } }));
       else resolve({ code, diagnostic: diagnostic.hint() });
     });
-    if (signal.aborted) abort();
-    if (child.pid) submittingInput?.();
+    if (signal.aborted) return abort();
+    try { if (child.pid) submittingInput?.(); }
+    catch (error) { failure = error; stop(); return; }
     if (keepOpen) child.stdin.write(input ?? ''); else child.stdin.end(input);
     started?.(stdin);
   });

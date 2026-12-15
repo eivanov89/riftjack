@@ -12,9 +12,22 @@ export function isPrivateRoomState(state: StateEvent[], bot: string, sender: str
   return [bot, sender].every(id => members.find(e => e.state_key === id)?.content?.membership === 'join');
 }
 
+// An empty state denies access and clears discovered peers. Transient errors
+// must reach the sync retry loop before it advances the inbox checkpoint.
+export async function roomRead(read: () => Promise<StateEvent[]>): Promise<StateEvent[]> {
+  try {
+    return await read();
+  } catch (error) {
+    const response = error as { statusCode?: number; status?: number } | undefined;
+    const status = response?.statusCode ?? response?.status;
+    if (status !== 403 && status !== 404) throw error;
+    return [];
+  }
+}
+
 export async function isPrivateRoom(client: { getRoomState: (room: string) => Promise<StateEvent[]> }, room: string,
   bot: string, sender: string, authorized: (sender: string) => boolean): Promise<boolean> {
   if (!authorized(sender)) return false;
-  const state = await client.getRoomState(room);
+  const state = await roomRead(() => client.getRoomState(room));
   return authorized(sender) && isPrivateRoomState(state, bot, sender);
 }

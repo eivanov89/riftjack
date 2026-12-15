@@ -103,6 +103,20 @@ test('an announcing message is learned before Grok admission and peer exchanges 
   assert.equal(from.links.reserveMentions(from.bot, room, [to.bot]), undefined);
 });
 
+test('denied or missing shared rooms forget peers even if the same members later return', async t => {
+  for (const statusCode of [403, 404]) {
+    const f = fixture(t);
+    await f.introduce();
+    assert.deepEqual(f.left.links.bots(a, room), [a, b]);
+    const fail = async () => { throw Object.assign(new Error('Room unavailable'), { statusCode }); };
+    assert.equal(await f.left.links.allowed(a, room, owner, fail), false);
+    assert.deepEqual(f.left.links.bots(a, room), [a]);
+    f.left.restart();
+    assert.equal(await f.left.allowed(room, owner), true);
+    assert.deepEqual(f.left.links.bots(a, room), [a]);
+  }
+});
+
 test('leaving, rejoining and changed privacy invalidate discovered identities', async t => {
   const f = fixture(t); await f.introduce();
   const old = { type: PEER_EVENT, sender: b, event_id: '$old', origin_server_ts: f.now, content: f.right.links.announcement(b, room)! };
