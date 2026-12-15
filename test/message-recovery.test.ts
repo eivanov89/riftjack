@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Bridge, type MatrixEvent } from '../src/bridge.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
+import { Bridge, SERVICE, sessionKey, type MatrixEvent } from '../src/bridge.js';
 import { State } from '../src/state.js';
 import { MessageMatrixClient, fillTimeline } from '../src/message-matrix-client.js';
 
@@ -37,6 +38,59 @@ function fixture(t: { after(fn: () => void): void }) {
   };
   return { create, file };
 }
+
+for (const replay of ['explicit', 'quota', 'startup', 'saved queue', 'saved quota', 'live quota']) test(
+  replay + ' owner input uses the expected launch policy', async t => {
+  const { create } = fixture(t), original = event('$launch', 'Check the runtime');
+  const input = { room, event: original, feedback: false }, key = sessionKey(room, original);
+  if (replay === 'startup') create().bridge.capture(room, original);
+  if (replay === 'saved queue') assert.ok(create().state.enqueue(bot, input));
+  if (replay === 'saved quota') create().state.queueForQuota(bot, { key }, [input]);
+
+  let disposition: string | undefined;
+  const { jobs, launchState } = detachedApproval(t, owner);
+  const f = create({ liveInput: () => true, detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      f.state.update(key, { codex: 'session' });
+      disposition = await launchState(room, key, signal, hooks);
+      return 'Done';
+    } });
+  if (replay === 'startup') await f.bridge.recoverMessages();
+  else if (replay === 'explicit') {
+    f.bridge.capture(room, original); f.state.setAttempted(bot, [original.event_id!], true);
+    await f.bridge.handle(room, retry(original.event_id!));
+  } else {
+    if (replay === 'quota') {
+      f.state.holdForQuota(bot, { key }, [original.event_id!], input);
+      f.state.clearQuota(bot);
+    }
+    if (replay === 'live quota') f.state.queueForQuota(bot, { key }, [input]);
+    await f.bridge.drainQueued();
+  }
+  assert.equal(disposition, replay === 'live quota' ? 'prepared' : 'awaiting_approval');
+});
+
+test('queued owner messages share a launch grant while a following service message stays separate', async t => {
+  const outcomes: string[] = [], prompts: string[] = [];
+  const { jobs, launchState } = detachedApproval(t, owner);
+  const f = fixture(t).create({ liveInput: () => true, detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    run: async (_mode, prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      prompts.push(prompt);
+      f.state.update(key, { codex: 'session' });
+      outcomes.push(await launchState(room, key, signal, hooks));
+      return 'Done';
+    } });
+  const service = event('$service', 'Status update');
+  service.content![SERVICE] = true;
+  for (const input of [event('$one', 'First request'), event('$two', 'Second request'), service]) {
+    assert.ok(f.state.enqueue(bot, { room, event: input, feedback: false }));
+  }
+  await f.bridge.drainQueued();
+  assert.deepEqual(outcomes, ['prepared', 'awaiting_approval']);
+  assert.match(prompts[0], /First request.*Second request/s);
+  assert.ok(!prompts[0].includes('Status update'));
+  assert.match(prompts[1], /Status update/);
+});
 
 test('failed turn survives a fresh State and Bridge, waits for explicit retry in the original thread', async t => {
   const { create } = fixture(t);

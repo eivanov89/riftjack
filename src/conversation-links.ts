@@ -544,15 +544,15 @@ export class ConversationLinks {
     return recipients.size === 0 || recipients.has(bot);
   }
   // The readiness check and prompt use the same packing rules and exclusions.
-  private observations(bot: string, room: string, event: MatrixEvent, budget: number) {
+  private observations(bot: string, room: string, event: MatrixEvent, budget: number, quoted: string[] = []) {
     const log = this.log(room)!;
-    const trigger = event.content?.[AGENT_TRIGGER];
     const unread: (Entry & { room: string; offset: number; continues: boolean })[] = [];
     let cursor = { ...(log.readers[bot] ?? { seq: 1, offset: 0 }) };
+    // A paid mention or a queued human batch already includes its quoted messages.
+    const excluded = (entry: Entry) => entry.id === event.event_id || entry.sender === bot ||
+      quoted.includes(entry.id) || log.quoted?.[bot]?.includes(entry.id);
     for (const entry of log.messages.filter(m => m.seq >= cursor.seq)) {
-      // The agent's own messages are already part of its session; a mention's
-      // reply is quoted in its notice.
-      if (entry.id === event.event_id || entry.sender === bot || trigger?.events?.includes(entry.id) || log.quoted?.[bot]?.includes(entry.id)) {
+      if (excluded(entry)) {
         cursor = { seq: entry.seq + 1, offset: 0 }; continue;
       }
       const start = entry.seq === cursor.seq ? cursor.offset : 0;
@@ -566,8 +566,7 @@ export class ConversationLinks {
       cursor = continues ? { seq: entry.seq, offset: start + part.length } : { seq: entry.seq + 1, offset: 0 };
       if (continues) break;
     }
-    const remaining = log.messages.filter(m => m.seq >= cursor.seq && m.sender !== bot && m.id !== event.event_id &&
-      !trigger?.events?.includes(m.id) && !log.quoted?.[bot]?.includes(m.id)).length;
+    const remaining = log.messages.filter(m => m.seq >= cursor.seq && !excluded(m)).length;
     return { unread, cursor, budget, remaining };
   }
   // A full batch can start an observation turn without another human message or
@@ -608,7 +607,7 @@ export class ConversationLinks {
     delete log.backlog[bot];
     this.saveHistory();
   }
-  prompt(bot: string, room: string, event: MatrixEvent, prompt: string, steering = false): string {
+  prompt(bot: string, room: string, event: MatrixEvent, prompt: string, steering = false, supplemental?: () => void, batchIds?: string[]): string {
     const trigger = event.content?.[AGENT_TRIGGER], notice = event.content?.[NOTICE];
     const shared = this.room(bot, room);
     const shownBefore = !!trigger && !!shared && this.shownBefore(bot, room, trigger.events?.length ? trigger.events : [trigger.event]);
@@ -620,17 +619,19 @@ export class ConversationLinks {
       const members = membershipKey(r);
       const log = this.history[r.room];
       if (log?.members !== members) continue;
-      const batch = this.observations(bot, r.room, event, budget);
+      const quoted = trigger?.events ?? (r.room === room ? batchIds : undefined) ?? [];
+      const batch = this.observations(bot, r.room, event, budget, quoted);
       const cursor = batch.cursor;
       unread.push(...batch.unread);
       budget = batch.budget;
       const notes = log.notes?.[bot] ?? [];
       connectorNotes.push(...notes);
       // Quoted parts beyond this turn's observation budget must not arrive again later.
-      delivery[r.room] = { members, cursor, notes: notes.length, quoted: r.room === room ? trigger?.events ?? [] : [] };
+      delivery[r.room] = { members, cursor, notes: notes.length, quoted: r.room === room && (trigger || batch.remaining) ? quoted : [] };
       remainingMessages += batch.remaining;
     }
     if (!steering) this.deliveries.set(bot, delivery);
+    if (unread.length || connectorNotes.length) supplemental?.();
     return 'Matrix message context:\n'
       // A background result or timer is written by the connector; reaction feedback describes the human's reaction.
       + JSON.stringify({ room, visibility: shared ? 'shared' : 'private',

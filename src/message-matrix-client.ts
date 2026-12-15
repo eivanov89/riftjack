@@ -1,6 +1,8 @@
 import { WorkerMatrixClient } from './worker-matrix-client.js';
 import type { RoomState, RoomView } from './conversation-links.js';
 
+// Match the maximum number of recently seen messages kept by State.
+const MAX_UNCOMMITTED_INPUTS = 10_000;
 const roomRequest = /^\/_matrix\/client\/v\d+\/(?:rooms|join)\/([^/]+)(?:\/(.*))?$/;
 const roomSettings = new Set(['m.room.join_rules', 'm.room.history_visibility', 'm.room.encryption']);
 
@@ -78,6 +80,23 @@ export class MessageMatrixClient extends WorkerMatrixClient {
     return joined;
   }
 
+  private liveSince = Infinity;
+  private readonly liveInputs = new WeakSet<object>();
+  private committing: object[] = [];
+  private uncommitted?: Set<string>;
+  private overflow = false;
+
+  trackLiveInputs() {
+    this.uncommitted ??= new Set();
+    return (event: object) => this.liveInputs.has(event);
+  }
+
+  protected override async startSyncInternal() {
+    // The durable history cursor can predate this connection by several restarts.
+    this.liveSince = Date.now();
+    return super.startSyncInternal();
+  }
+
   protected override async processSync(raw: any, emitFn?: (type: string, ...args: any[]) => Promise<any>) {
     // Invalidate pending checks before the first await. The SDK can omit
     // room.leave on a short timeline and does not emit state-only changes.
@@ -90,6 +109,29 @@ export class MessageMatrixClient extends WorkerMatrixClient {
       }
     }
     const heads = this.history?.heads() ?? {};
+    // Only the original timeline of this sync can supply a live owner request.
+    // The SDK replaces encrypted events, so correlate before history pagination.
+    const direct = new Set<string>();
+    const key = (room: string, id: string) => JSON.stringify([room, id]);
+    if (this.uncommitted && !this.overflow) {
+      rooms: for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
+        if (!Array.isArray(data.timeline?.events)) continue;
+        for (const event of data.timeline.events) {
+          if (typeof event?.event_id !== 'string' || !Number.isFinite(event.origin_server_ts) ||
+              event.origin_server_ts < this.liveSince) continue;
+          const id = key(room, event.event_id);
+          if (this.uncommitted.has(id)) continue;
+          if (this.uncommitted.size >= MAX_UNCOMMITTED_INPUTS) {
+            // Do not forget individual retries while the old sync token is still active.
+            this.overflow = true;
+            direct.clear();
+            break rooms;
+          }
+          direct.add(id);
+          this.uncommitted.add(id);
+        }
+      }
+    }
     for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
       const timeline = data.timeline;
       if (!Array.isArray(timeline?.events)) continue;
@@ -102,12 +144,29 @@ export class MessageMatrixClient extends WorkerMatrixClient {
         });
       }
     }
-    await super.processSync(raw, emitFn);
+    const admitted: object[] = [];
+    await super.processSync(raw, !direct.size || !emitFn ? emitFn : async (type, ...args) => {
+      const [room, event] = args;
+      if ((type === 'room.message' || (type === 'room.event' && event?.type === 'm.reaction')) &&
+          direct.delete(key(room, event.event_id)) && event.origin_server_ts >= this.liveSince &&
+          !this.awaitingDecryption(room, event.event_id)) admitted.push(event);
+      return emitFn(type, ...args);
+    });
     for (const [room, data] of Object.entries<any>(raw.rooms?.join ?? {})) {
       const id = data.timeline?.events?.at(-1)?.event_id;
       if (typeof id === 'string') heads[room] = id;
     }
     this.history?.save(heads);
+    this.committing = admitted;
+  }
+
+  protected override syncCommitted() {
+    // A turn can run before the rest of the batch reaches the inbox. Only the
+    // committed event objects count, never a copy restored from storage.
+    for (const event of this.committing) this.liveInputs.add(event);
+    this.committing = [];
+    this.uncommitted?.clear();
+    this.overflow = false;
   }
 }
 

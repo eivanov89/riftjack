@@ -4,8 +4,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { saveJson } from '../scripts/executor-storage.mjs';
 import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
 import { conversationKey, type MatrixEvent } from './bridge.js';
+import { validCommandArgv } from './command-argv.js';
 import { executorFileExists, retiredExecutorFile, type ExecutorClientPolicy, type ExecutorRoute } from './executor-clients.js';
-import { executorDetailLimit, executorObservation, executorTerminal, validExecutorArgv, validId, type ExecutorObservation, type ExecutorOperation } from './executor-protocol.js';
+import { executorDetailLimit, executorObservation, executorTerminal, validId, type ExecutorObservation, type ExecutorOperation } from './executor-protocol.js';
 import { PublicError } from './errors.js';
 
 type Origin = BackgroundTarget & { event: string };
@@ -62,7 +63,7 @@ function runInput(v: Record<string, unknown>): Run {
     if (!validId(v.sudo_action) || v.argv !== undefined || v.sudo !== undefined) throw new PublicError('Use sudo_action alone for a fixed privileged command.');
     return { cwd, timeoutSeconds, sudoAction: v.sudo_action };
   }
-  if (!validExecutorArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new PublicError('Supply argv starting with an absolute executable and optional boolean sudo.');
+  if (!validCommandArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new PublicError('Supply argv starting with an absolute executable and optional boolean sudo.');
   return { cwd, timeoutSeconds, argv: [...v.argv], ...(v.sudo === true && { sudo: true }) };
 }
 function capacityWarning(retained: number) {

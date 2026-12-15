@@ -195,7 +195,7 @@ test('automatic reviewer is explicit on process, thread and turn; changing it re
   }
   const start = f.calls().find(c => c.method === 'thread/start').params.developerInstructions;
   assert.match(start, /automatic approval review rejects/);
-  assert.match(start, /publication, detached-run, and explicit confirmation tools retain/);
+  assert.match(start, /Detached launches require Matrix confirmation unless the owner’s host policy covers the request/);
   const injection = f.calls().find(c => c.method === 'thread/inject_items');
   assert.ok(injection.params.items[0].content[0].text.includes(approvalInstructions('codex', 'user')));
 });

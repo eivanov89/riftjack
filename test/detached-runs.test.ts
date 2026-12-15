@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, utimesSync, rmSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { loadConfig } from '../src/config.js';
 import { DetachedRuns } from '../src/detached-runs.js';
 import { save } from '../scripts/detached-runner.mjs';
 import type { Interact } from '../src/interactions.js';
@@ -47,6 +48,7 @@ test('start stages one reviewed command and script snapshot, but executes nothin
     proposal = JSON.stringify(r); writeFileSync(script, 'throw new Error("after")'); return r.approve!;
   });
   assert.equal(run.status, 'prepared'); assert.equal(run.launch_argv[0], process.execPath);
+  assert.equal(run.approval_source, 'matrix');
   assert.match(proposal, /survive this turn/);
   const spec = JSON.parse(readFileSync(join(f.directory, run.id, 'command.json'), 'utf8'));
   assert.equal(readFileSync(spec.argv[1], 'utf8'), 'console.log("before")');
@@ -303,4 +305,65 @@ for (const failure of ['write', 'rename']) test(`failed run preparation preserve
   const runs = JSON.parse(await restored.action({ action: 'list' }, target, signal, approve, async () => {}));
   assert.deepEqual(runs.map((run: { id: string }) => run.id), [first.id, second.id]);
   await assert.rejects(f.action(f.request), /Two runs/);
+});
+
+test('owner can prepare a matching host-configured argv without a Matrix question', async t => {
+  const f = setup();
+  t.after(() => rmSync(f.workspace, { recursive: true, force: true }));
+  const executable = '/opt/review/bin/check';
+  const review = [executable, 'changes', ''];
+  const manager = new DetachedRuns(f.directory, f.workspace, f.hooks, { owner: target.sender, prefixes: [review] });
+  const start = { ...f.request, argv: [...review, 'example'] };
+  const noQuestion: Interact = async () => { throw new Error('unexpected Matrix question'); };
+  let authorized = 0;
+  const result = JSON.parse(await manager.action(start, target, signal, noQuestion, async () => { authorized++; }, target.sender));
+  assert.equal(authorized, 1);
+  assert.equal(result.status, 'prepared');
+  assert.equal(result.approval_source, 'host_policy');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.directory, result.id, 'command.json'), 'utf8')).argv, start.argv);
+  await assert.rejects(manager.action(start, target, signal, noQuestion, async () => { throw new Error('revoked'); }, target.sender), /revoked/);
+
+  const decline: Interact = async request => request.deny;
+  for (const change of [{ argv: [executable + '-extra', 'changes', ''] }, { argv: [executable, 'changes-extra', ''] },
+    { argv: [executable] }, { argv: [executable, 'changes', 'example'] }, { argv: ['/bin/sh', '-c', review.join(' ')] }, { env: { PATH: '/tmp' } }]) {
+    const reply = await manager.action({ ...start, ...change }, target, signal, decline, async () => {}, target.sender);
+    assert.equal(JSON.parse(reply).status, 'declined');
+  }
+  const bob = '@bob:example.com';
+  const denied = await manager.action(start, { ...target, sender: bob }, signal, decline, async () => {}, bob);
+  assert.equal(JSON.parse(denied).status, 'declined');
+  writeFileSync(join(f.workspace, 'example'), 'selected file');
+  for (const [request, sender] of [[{ ...start, snapshot_args: [3] }, target.sender], [start, '@bob:example.com']] as const) {
+    const reply = await manager.action(request, { ...target, sender }, signal, decline, async () => {}, target.sender);
+    assert.equal(JSON.parse(reply).status, 'declined');
+  }
+});
+
+const reviewBot = '@review:example.com';
+function detachedPolicies(value?: string) {
+  const env = { MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: target.sender, RIFTJACK_WORKSPACE: process.cwd() };
+  return loadConfig({ ...env, DETACHED_AUTO_APPROVE_ARGV: value }).detachedApprovalByBot;
+}
+
+test('detached host policy uses the launch argument limits', () => {
+  const policy = (prefix: string[]) => detachedPolicies(JSON.stringify({ [reviewBot]: [prefix] })).get(reviewBot);
+  const prefix = ['/opt/tools/check', 'x'.repeat(8192), ...Array<string>(126).fill('')];
+  assert.deepEqual(policy(prefix)?.prefixes, [prefix]);
+  assert.throws(() => policy([...prefix, '']), /DETACHED_AUTO_APPROVE_ARGV/);
+  assert.throws(() => policy([prefix[0], 'x'.repeat(8193)]), /DETACHED_AUTO_APPROVE_ARGV/);
+});
+
+test('detached host policy defaults to no grants and maps full bot IDs to absolute argv prefixes', () => {
+  const prefixes = [['/opt/review/check'], ['/opt/review/session', 'commit', '']];
+  for (const value of [undefined, ' ', '{}']) assert.equal(detachedPolicies(value).size, 0);
+  const policies = detachedPolicies(JSON.stringify({ [reviewBot]: prefixes, '@build:example.com': [['/opt/build']] }));
+  assert.deepEqual(policies.get(reviewBot), { owner: target.sender, prefixes });
+  assert.deepEqual(policies.get('@build:example.com')?.prefixes, [['/opt/build']]);
+  for (const value of ['invalid', 'null', '[]', JSON.stringify(prefixes), JSON.stringify({ '*': prefixes }),
+    JSON.stringify({ review: prefixes }), JSON.stringify({ '@review': prefixes })]) {
+    assert.throws(() => detachedPolicies(value), /DETACHED_AUTO_APPROVE_ARGV/);
+  }
+  for (const invalid of [null, {}, [''], [[]], [['relative']], [['/opt/check', null]]]) {
+    assert.throws(() => detachedPolicies(JSON.stringify({ [reviewBot]: prefixes, '@build:example.com': invalid })), /DETACHED_AUTO_APPROVE_ARGV/);
+  }
 });

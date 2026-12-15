@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { loadConfig } from '../src/config.js';
 import { createConfirmationJobs, createRunApprovalJobs } from '../src/decision-jobs.js';
 import type { ApprovalJobOptions } from '../src/approval-jobs.js';
 import { DetachedRuns } from '../src/detached-runs.js';
@@ -82,6 +83,48 @@ test('question deadline is independent of the submitting turn and never becomes 
   await until(() => f.notices.length === 1);
   assert.equal(JSON.parse(f.questions.status(target, receipt.request_id)).state, 'expired');
   assert.equal(await f.questions.answer(target, '!approve'), undefined);
+});
+
+test('only the configured bot prepares a matching fresh owner request without a Matrix question', async t => {
+  const f = fixture(t), owner = target.sender, bot = '@review:example.com';
+  const argv = [process.execPath, '--version'];
+  const config = loadConfig({ MATRIX_HOMESERVER: 'https://matrix.example.com', MATRIX_OWNER_ID: owner,
+    RIFTJACK_WORKSPACE: f.dir, DETACHED_AUTO_APPROVE_ARGV: JSON.stringify({ [bot]: [argv] }) });
+  const launch = async (botId: string, liveInput?: () => boolean) => {
+    const name = botId + (liveInput ? '-tracked' : '-untracked');
+    const state = new State(join(f.dir, name + '.json'));
+    state.update(target.key, { codex: target.session });
+    const runs = DetachedRuns.forBot(config, botId, { notify() {}, processTable: () => [] });
+    const jobs = createRunApprovalJobs(join(f.dir, name + '-jobs.json'), f.options, runs);
+    let id = '';
+    const bridge = new Bridge({ botId, owner, kind: 'codex', since: 0, timeoutMs: 10000, state, detachedJobs: jobs, liveInput,
+      isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, linkedSession: () => target.key,
+      detached: async () => assert.fail('Expected durable preparation'), reply: async () => {}, report: error => { throw error; },
+      run: async (_mode, _prompt, _key, signal, _sender, _files, _interact, _publish, hooks) => {
+        const request = { action: 'start', label: 'Check version', cwd: f.dir, argv };
+        id = JSON.parse(await hooks!.detached!(request, signal)).operation_id;
+        return 'Done';
+      },
+    });
+    t.after(() => { bridge.stop(); jobs.stop(); });
+    const notices = f.notices.length, requests = f.requests.length;
+    await bridge.handle(target.room, { type: 'm.room.message', sender: owner, event_id: '$check', origin_server_ts: Date.now(),
+      content: { body: 'Check the version', msgtype: 'm.text', 'm.relates_to': { rel_type: 'm.thread', event_id: target.thread } } });
+    await until(() => f.notices.length > notices || f.requests.length > requests);
+    return { jobs, status: () => JSON.parse(jobs.status(target, id)) };
+  };
+  const granted = await launch(bot, () => true);
+  assert.equal(granted.status().state, 'prepared');
+  assert.equal(JSON.parse(granted.status().result).approval_source, 'host_policy');
+  assert.equal(f.requests.length, 0);
+  const other = await launch('@review:other.example.com', () => true);
+  assert.equal(other.status().state, 'awaiting_approval');
+  assert.equal(f.requests.length, 1);
+  await other.jobs.answer(target, '!approve');
+  await until(() => f.notices.length === 2);
+  assert.equal(JSON.parse(other.status().result).approval_source, 'matrix');
+  const untracked = await launch(bot);
+  assert.equal(untracked.status().state, 'awaiting_approval');
 });
 
 test('late launch approval prepares a saved launch with captured script bytes and starts nothing', async t => {

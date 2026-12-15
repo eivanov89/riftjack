@@ -1,3 +1,4 @@
+import { MAX_ARGUMENTS } from './command-argv.js';
 import { startToolMcp, type ToolAction } from './tool-mcp.js';
 
 export const EXECUTOR_SERVER = 'riftjack_executor';
@@ -9,7 +10,7 @@ export function startExecutorMcp(action: ToolAction, signal: AbortSignal) {
     inputSchema: { type: 'object', additionalProperties: false, required: ['action'], properties: {
       action: { enum: ['run', 'status', 'log', 'cancel'] }, request_id: { type: 'string', description: 'Stable caller-selected ID for run.' },
       job_id: { type: 'string', description: 'Returned job ID for status, log or cancel.' }, executor: { type: 'string', description: 'Configured alias for run.' },
-      argv: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 128 }, cwd: { type: 'string' },
+      argv: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: MAX_ARGUMENTS }, cwd: { type: 'string' },
       timeout_seconds: { type: 'integer', minimum: 1, maximum: 86400 }, sudo: { type: 'boolean' },
       sudo_action: { type: 'string', description: 'Owner-configured privileged action, used without argv or sudo.' },
     } }, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },

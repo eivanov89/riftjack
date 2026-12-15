@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reactionFeedback, feedbackMeaning } from '../src/reaction-feedback.js';
 import { Bridge, sessionKey, type MatrixEvent, type Backend } from '../src/bridge.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { State } from '../src/state.js';
 import { WorkerBridge } from '../src/worker-bridge.js';
 import { WorkerQueue } from '../src/worker-queue.js';
@@ -107,6 +108,74 @@ for (const accepted of [true, false]) test(`active feedback is ${accepted ? 'ste
     assert.deepEqual(replies, []);
   } finally { release.resolve(); await task; }
   assert.equal(prompts.length, accepted ? 1 : 2);
+});
+
+for (const stage of ['during', 'accepted', 'uncertain', 'pending admission'] as const) test('matching launch asks for confirmation after reaction feedback: ' + stage, async t => {
+  const started = deferred(), release = deferred(), question = deferred(), prepared = deferred();
+  const authorizing = deferred(), proceed = deferred();
+  let pauseAdmission = false;
+  const dir = directory(t), state = new State(join(dir, 'state.json'));
+  const { jobs, request } = detachedApproval(t, owner, {
+    notify: () => prepared.resolve(),
+    authorize: async () => {
+      if (pauseAdmission) { authorizing.resolve(); await proceed.promise; }
+    },
+    send: async () => { question.resolve(); },
+  });
+  let launch!: () => Promise<string>, updates = 0, operation = '';
+  const lost = new Error('Steering acknowledgement lost');
+  const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state, liveInput: () => true, detachedJobs: jobs,
+    isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, reactionTarget: options().read,
+    detached: async () => assert.fail('Expected a durable preparation'),
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { claude: 'session' });
+      launch = () => hooks!.detached!(request(), signal);
+      await launch(); await prepared.promise; started.resolve();
+      await release.promise; return 'Done';
+    },
+    steer: async () => {
+      updates++;
+      if (stage === 'during') operation = JSON.parse(await launch()).operation_id;
+      if (stage === 'uncertain') throw lost;
+      return true;
+    },
+    reply: async () => {}, report: error => { if (error !== lost) throw error; } });
+  const task = bridge.handle(room, message()); await started.promise;
+  try {
+    pauseAdmission = stage === 'pending admission';
+    const pending = pauseAdmission ? launch() : undefined;
+    if (pending) await authorizing.promise;
+    await bridge.handle(room, reaction('👎'));
+    assert.equal(updates, 1);
+    proceed.resolve();
+    if (stage !== 'during') operation = JSON.parse(await (pending ?? launch())).operation_id;
+    await Promise.race([question.promise, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(Error('No Matrix confirmation')), 1000); timer.unref();
+    })]);
+    const origin = { room, sender: owner, key: sessionKey(room, message()), session: 'session' };
+    assert.equal(JSON.parse(jobs.status(origin, operation)).state, 'awaiting_approval');
+  } finally { proceed.resolve(); release.resolve(); await task; }
+});
+
+for (const accepted of [true, false]) test((accepted ? 'accepted owner message' : 'deferred feedback') + ' preserves the current owner launch grant', async t => {
+  const started = deferred(), release = deferred(), dir = directory(t);
+  const state = new State(join(dir, 'state.json')), outcomes: string[] = [];
+  let prompts = 0, updates = 0;
+  const { jobs, launchState } = detachedApproval(t, owner, { send: async () => { prompts++; } });
+  const bridge = new Bridge({ botId: bot, owner, kind: 'claude', since: 0, timeoutMs: 2000, state, liveInput: () => true, detachedJobs: jobs,
+    isAuthorized: sender => sender === owner, isPrivateRoom: async () => true, reactionTarget: options().read,
+    detached: async () => assert.fail('Expected durable preparation'), steer: async () => { updates++; return accepted; },
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { claude: 'session' }); started.resolve(); await release.promise;
+      outcomes.push(await launchState(room, key, signal, hooks));
+      return 'Done';
+    }, reply: async () => {}, report: error => { throw error; } });
+  const task = bridge.handle(room, message()); await started.promise;
+  const input = accepted ? { ...message('Include the version'), event_id: '$update' } : reaction('👎');
+  try { await bridge.handle(room, input); } finally { release.resolve(); await task; }
+  assert.equal(updates, 1);
+  assert.deepEqual(outcomes, accepted ? ['prepared'] : ['prepared', 'awaiting_approval']);
+  assert.equal(prompts, accepted ? 0 : 1);
 });
 
 test('thumbs on an unrelated message cannot approve a pending confirmation', async t => {

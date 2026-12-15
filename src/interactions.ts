@@ -83,18 +83,18 @@ export class Interactions {
     return [...this.pending.values()].some(pending => pending.eventId === eventId);
   }
 
-  react(eventId: string, key: string): string | undefined {
+  react(eventId: string, key: string, accepted?: () => void): string | undefined {
     const verb = key === '✅' || key === '✅\uFE0F' ? 'approve' : key === '❌' || key === '❌\uFE0F' ? 'deny' : undefined;
     const entry = [...this.pending.entries()].find(([, pending]) => pending.eventId === eventId);
     if (!entry) return;
-    if (verb) return this.answer(`!${verb} ${entry[0]}`);
+    if (verb) return this.answer(`!${verb} ${entry[0]}`, accepted);
     const reaction = entry[1].request.answerReaction;
     if (reaction && (key === reaction.key || key === reaction.key + '\uFE0F')) {
-      return this.answer(`!answer ${entry[0]} ${reaction.answer}`);
+      return this.answer(`!answer ${entry[0]} ${reaction.answer}`, accepted);
     }
   }
 
-  answer(text: string): string {
+  answer(text: string, accepted?: () => void): string {
     if (text.length > 16_000) return 'Confirmation answers must be at most 16,000 characters.';
     const match = /^!(approve|deny|answer)(?:\s+([\s\S]*?))?\s*$/.exec(text);
     if (!match) return 'Use !approve [ID], !deny [ID], or !answer [ID] <answer> from the confirmation message.';
@@ -127,6 +127,7 @@ export class Interactions {
     }
     if (this.outcomes.size >= 40) this.outcomes.delete(this.outcomes.keys().next().value!);
     this.outcomes.set(id, verb === 'deny' ? 'declined' : verb === 'approve' ? 'approved' : 'answered');
+    accepted?.();
     pending.finish(result);
     return verb === 'deny' ? `Declined ${id}.` : `Answer sent for ${id}. This does not yet mean the action succeeded.`;
   }

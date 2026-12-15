@@ -350,7 +350,7 @@ async function main() {
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
     const githubPolicy = githubPolicies[account.userId];
-    const detached = background && ['darwin', 'linux'].includes(process.platform) && botConfig.sandbox !== 'read-only' ? new DetachedRuns(join(botConfig.workspace, '.riftjack', 'runs', createHash('sha256').update(account.userId).digest('hex')), botConfig.workspace, {
+    const detached = background && ['darwin', 'linux'].includes(process.platform) && botConfig.sandbox !== 'read-only' ? DetachedRuns.forBot(botConfig, account.userId, {
       notify: (id, target, message) => background.notify(id, target, message, { group: id, progress: false }, 'Detached process result'),
     }) : undefined;
     const github = background ? new GitHubSubscriptions(join(dir, 'github-subscriptions.json'), githubPolicy, background,
@@ -562,6 +562,8 @@ async function main() {
       client.on('worker.inbox_failure', error => { diagnostics(error, 'message.inbox', account.userId); shutdown(1); });
       console.log(account.userId + ' worker token file: ' + tokenFile);
     } else bridge = new Bridge({
+      liveInput: client instanceof MessageMatrixClient && detached?.hasApprovalPolicy
+        ? client.trackLiveInputs() : undefined,
       executorJobs: executor, journal, publications, confirmationJobs, detachedJobs, maxMediaBytes: botConfig.maxMediaBytes, receipts: background ? new DeliveryReceipts(join(dir, 'delivery-receipts.json')) : undefined,
       botId: me.user_id, isAuthorized: authorized, kind: account.kind, isPrivateRoom: privateRoom, reactionTarget,
       owner: access.owner, isStopping: () => stopping || restart.pending, restart: (reply, target, mode) => restart.request(reply, target, mode),
@@ -591,7 +593,7 @@ async function main() {
         allowed: privateRoom, stopping: () => stopping || restart.pending,
       }) : undefined,
       linkedSession: linkedAgent ? (room, event) => links.key(account.userId, room, event) : undefined,
-      decoratePrompt: linkedAgent ? (room, event, prompt, steering) => links.prompt(account.userId, room, event, prompt, steering) : undefined,
+      decoratePrompt: linkedAgent ? (...args) => links.prompt(account.userId, ...args) : undefined,
       promptDelivered: linkedAgent ? () => links.acknowledge(account.userId) : undefined,
       // Scoped exactly as the run_detached and background_tasks tools of that room would see them.
       restartContext: background ? (room, event, key, session) => {

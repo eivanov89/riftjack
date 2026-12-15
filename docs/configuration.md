@@ -99,6 +99,7 @@ These are host settings, not per-bot model commands.
 | Option | Accepted values | Default / blank |
 | --- | --- | --- |
 | `CODEX_SANDBOX` | `workspace-write`, `read-only`; shared access intent, applied by each backend's own permission mechanism | `workspace-write` |
+| `DETACHED_AUTO_APPROVE_ARGV` | JSON object mapping full Matrix bot IDs to lists of argv prefixes for owner-requested detached launches | `{}` |
 | `CODEX_APPROVAL_POLICY` | `on-request` (permit escalation requests), `never` (deny escalations) | `on-request` |
 | `CODEX_APPROVALS_REVIEWER` | `user` (Matrix review), `auto_review` (Codex automatic review / “Approve for me”) | `user` |
 | `CLAUDE_PERMISSION_MODE` | `acceptEdits` (default edits + Matrix permissions), `auto` (Claude classifier) | `acceptEdits` |
@@ -114,7 +115,7 @@ operations. [Network setup](setup.md#optional-codex-command-network-access)
 explains limits. Pi does not provide an OS sandbox.
 
 `auto_review` uses Codex's own reviewer and requires CLI/policy support.
-`never` still denies escalations. Connector-owned publication, detached-run and
+`never` still denies escalations. By default, connector-owned publication, detached-run and
 explicit confirmation tools retain their human approval. Questions and login
 prompts remain interactive. [Automatic approval setup](setup.md#configuration-values-and-automatic-approval)
 explains how to select it. `CLAUDE_PERMISSION_MODE=auto` requests Claude Code's classifier with writable
@@ -206,3 +207,52 @@ inbox processing, the affected bot resumes from its last committed sync token.
 Other bots continue polling. A failed inbox or checkpoint write still stops the
 connector so its supervisor can recover the durable state. Riftjack does not
 automatically repeat a Matrix write after a lost response.
+
+### Detached launch approval
+
+Automatic preparation is disabled by default. To grant it to a bot, set
+`DETACHED_AUTO_APPROVE_ARGV` in the instance environment using the bot's full
+Matrix user ID.
+
+```dotenv
+DETACHED_AUTO_APPROVE_ARGV='{"@review:example.com":[["/opt/tools/review","check"]]}'
+```
+
+Only `@review:example.com` can prepare matching owner requests automatically
+in this example. Other bots still ask for Matrix confirmation, even when they
+share the same owner or workspace. Each prefix matches complete argv entries
+starting with the absolute executable. Here the second entry must be `check`,
+and additional arguments are allowed. **An executable-only prefix such as
+`["/opt/tools/review"]` permits every argument list**, including no arguments.
+A prefix can contain up to 128 entries, each at most 8192 characters long.
+Each grant covers every working directory within that bot's workspace and
+all supported run timeouts.
+
+The operator is responsible for placing the wrapper and its dependencies
+outside every agent-writable directory. Recheck placement when adding or
+changing a bot workspace. The connector matches paths and arguments without
+pinning file contents. The launcher inherits selected environment variables
+from the command tool, including `PATH` and `HOME`. A wrapper that relies on
+these variables should set its own trusted values.
+
+The connector tracks Matrix inputs delivered to the turn. Fresh linked-room
+observations, connector notes, reaction feedback, a merged restart notice
+and recovered messages require ordinary confirmation. This includes messages
+from history, failed decryption retries, interrupted sync batches and messages
+saved before restart, even if they had not reached the model. Only messages
+in the current connection's live timeline with a Matrix timestamp at or after
+the start of sync are eligible. This includes accepted interactive answers
+and confirmation reactions. If the connector has not saved the sync token
+for every contributing input when it accepts the launch, it asks for
+confirmation. Keep the host clock synchronized.
+If more than 10,000 distinct timeline events arrive before a sync completes,
+the connector requires confirmation until the next successful sync.
+An owner's live follow-up keeps the request eligible whether it reaches the
+running turn or waits in the queue during the same connection. Reaction feedback queued for a later
+turn also leaves the current request eligible. Content obtained through
+tools, session history and operator-selected compaction files does not
+change this decision.
+
+Requests with environment overrides or script snapshots require Matrix
+confirmation. Launching a prepared command still uses the ordinary command
+tool and its sandbox. The saved result records the approval source.
