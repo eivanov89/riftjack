@@ -71,11 +71,16 @@ Text is literal, limited to 8000 UTF-8 bytes, and carries no private thread
 references. With `mentions: ["@reviewer:example.com", "@tester:example.com"]` it also starts the selected agents of that room,
 paid with one unit of [peer credit](#peer-mentions) per distinct recipient; such text is limited to
 6000 bytes so that the started turn can quote it whole. This lets an agent
-that received a task in its private chat hand it to its peer. Reusing an ID with identical content during the same
-turn returns the earlier result, including a failure, without sending again.
-IDs and receipts persist within the conversation and session; never automatically retry an uncertain delivery with
-a new ID or in a later turn. Inspect the destination first. The tool expires when
-the turn ends and permits at most 32 distinct message attempts per turn.
+that received a task in its private chat hand it to its peer.
+
+Ordinary sends return the earlier result, including a failure, when the same
+ID and content are used again. IDs and receipts persist within the conversation
+and session. A configured [authenticated handoff](linked-handoffs.md) uses a
+dispatch instead of peer credit and can reconcile an uncertain delivery with
+the original ID. Inspect the destination before retrying.
+Never automatically retry an uncertain delivery with a new ID or in a later
+turn. The tool expires when the turn ends and permits at most 32 distinct
+message attempts per turn.
 
 For a room with exactly two agents, `mention: true` selects the sole peer.
 In larger rooms, supply `mentions` with explicit Matrix IDs; do not combine the
@@ -475,4 +480,4 @@ Back up `sessions.json`, `conversation-links.json` and `shared-room-history.json
 The latter stores shared observations and read positions with private filesystem
 permissions. A changed group does not reuse another membership's observation log.
 
-[Chat commands](chat.md) · [Back to Riftjack](../README.md)
+[Authenticated handoffs](linked-handoffs.md) · [Chat commands](chat.md) · [Back to Riftjack](../README.md)

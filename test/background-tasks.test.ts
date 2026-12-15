@@ -1,3 +1,5 @@
+import { syncBuiltinESMExports } from 'node:module';
+import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { test } from 'node:test';
@@ -23,6 +25,53 @@ function setup(t: { after(fn: () => void): void }) {
   return { root, file, status, queue: new BackgroundTasks(file, root) };
 }
 const report = (error: unknown) => { throw error; };
+
+test('a relocated background journal persists notifications at the configured target', t => {
+  const f = setup(t), file = join(f.root, 'background-alias.json');
+  const volume = join(f.root, 'volume'), relocated = join(volume, 'journal.json');
+  fs.mkdirSync(join(volume, 'current'), { recursive: true });
+  symlinkSync(join(volume, 'current'), join(f.root, 'link'));
+  symlinkSync('link/../journal.json', file);
+  const empty = JSON.stringify({ version: 1, watches: [] });
+  const sibling = join(f.root, 'journal.json');
+  writeFileSync(sibling, empty);
+  writeFileSync(relocated, empty);
+  const queue = new BackgroundTasks(file, f.root);
+  queue.notify('receipt', target, 'Build complete', { group: 'compile', progress: false });
+  assert.equal(realpathSync.native(file), relocated);
+  assert.equal(readFileSync(sibling, 'utf8'), empty);
+  assert.deepEqual(JSON.parse(readFileSync(relocated, 'utf8')).notified, ['receipt']);
+  const reopened = new BackgroundTasks(file, f.root);
+  reopened.notify('receipt', target, 'Build complete', { group: 'compile', progress: false });
+  assert.equal(JSON.parse(readFileSync(relocated, 'utf8')).watches.length, 1);
+});
+
+test('a completion notice is retryable until the receiving journal is flushed', t => {
+  const f = setup(t), id = 'notice:fixture';
+  const notice = () => f.queue.notify(id, target, 'Task stopped.', {group:id, progress:false});
+  const original = fs.fsyncSync;
+  const flushed: string[] = [];
+  let fail = true;
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    const file = fs.fstatSync(fd).isFile();
+    flushed.push(file ? 'file' : 'directory');
+    if (file && fail) throw Error('fixture flush failure');
+    return original(fd);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(notice, /fixture flush failure/);
+    assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')).notified, []);
+    fail = false;
+    notice();
+    notice();
+    assert.deepEqual(flushed, ['file', 'file', 'directory']);
+    assert.deepEqual(JSON.parse(readFileSync(f.file, 'utf8')).notified, [id]);
+  } finally {
+    flush.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test('task overview is read-only and isolates delivery scopes even with a shared session key', t => {
   const f = setup(t);
@@ -321,6 +370,52 @@ test('a user turn admitted during the privacy check defers the background turn',
   await new Promise(r => setImmediate(r));
   unblock(); assert.equal(await background, false);
   finish(); await user; assert.equal(turns, 1);
+});
+
+test('a linked-room drain keeps deferred notifications in their background watch', async t => {
+  const f = setup(t), state = new State(join(f.root, 'sessions.json')), bot = '@bot:test';
+  state.update(target.key, { codex: target.session });
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => { resolve = r; });
+    return { resolve, promise };
+  }
+  const gates = [gate(), gate()], entered = [gate(), gate()];
+  const replies: string[] = [];
+  let checks = 0, admissions = 0, authorized = true;
+  const prompts: string[] = [];
+  const bridge = new Bridge({ botId: bot, kind: 'codex', since: 0, timeoutMs: 10_000, state,
+    linkedSession: () => target.key, isAuthorized: () => true,
+    isPrivateRoom: async () => {
+      const i = checks++;
+      if (i < gates.length) { entered[i].resolve(); await gates[i].promise; }
+      return true;
+    },
+    reply: async (_room, _event, body) => { replies.push(body); }, report,
+    run: async (_kind, prompt) => { prompts.push(prompt); return 'Done'; },
+  });
+  const resume = () => bridge.resumeBackground(target.room, event, target.session, () => admissions++, () => authorized);
+  const notice = resume();
+  await entered[0].promise;
+  const human = { ...event, event_id: '$human', content: { ...event.content, body: 'Human request' } };
+  state.enqueue(bot, { room: target.room, event: human, feedback: false });
+  const drain = bridge.drainQueued();
+  await entered[1].promise;
+  gates[0].resolve();
+  assert.equal(await notice, false);
+  assert.equal(state.queued(bot), 0);
+  assert.deepEqual(replies, []);
+  assert.equal(admissions, 0);
+  authorized = false;
+  gates[1].resolve();
+  await drain;
+  assert.equal(await resume(), false);
+  assert.deepEqual(prompts, ['Human request']);
+  assert.equal(admissions, 0);
+  authorized = true;
+  assert.equal(await resume(), true);
+  assert.equal(admissions, 1);
+  assert.equal(prompts.length, 2);
 });
 
 test('timers wait until due, survive restart and deliver once as a reminder or a room message', async t => {

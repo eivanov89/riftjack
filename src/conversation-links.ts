@@ -6,7 +6,7 @@ import { PublicError } from './errors.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { AGENT_TRIGGER, GRANT, NOTICE, REPLY, SERVICE, type MatrixEvent, type Mentions } from './bridge.js';
 import type { State } from './state.js';
-import { isPrivateRoomState } from './private-room.js';
+import { isPrivateRoomState, roomRead } from './private-room.js';
 import { PEER_CREDIT, MENTION_REPLY_LIMIT, peerMentionReminder } from './routing-instructions.js';
 export { PEER_CREDIT, MENTION_REPLY_LIMIT } from './routing-instructions.js';
 
@@ -41,7 +41,8 @@ type PeerState = Record<string, { members: string; agents: Record<string, Peer> 
 const PEER_LIMIT = 64;
 const roomMembers = (room: Room) => [room.owner, ...room.bots, ...(room.observers ?? [])];
 const membershipKey = (room: Room) => JSON.stringify([room.owner, ...roomMembers(room).slice(1).sort()]);
-type RoomState = Parameters<typeof isPrivateRoomState>[0];
+export type RoomState = Parameters<typeof isPrivateRoomState>[0];
+export type RoomView = 'state' | 'joined' | 'partial';
 const matrixUser = (s: unknown): s is string => typeof s === 'string' && /^@[^\s:]+:[^\s]+$/.test(s);
 const matrixRoom = (s: unknown): s is string => typeof s === 'string' && /^![^\s:]+:[^\s]+$/.test(s);
 // Peer credit: a human message to an agent restores its reserve to the cap
@@ -65,16 +66,25 @@ export function mentionText(text: string, mentions: string[], name: (id: string)
 
 // Configured participants must be present. Strict rooms also require every active member to be listed.
 export function isSharedRoomState(state: RoomState, members: string[], strictRoster = false): boolean {
-  const content = (type: string) => state.find(e => e.type === type && e.state_key === '')?.content;
-  if (content('m.room.encryption')?.algorithm !== 'm.megolm.v1.aes-sha2' ||
-      content('m.room.join_rules')?.join_rule !== 'invite' ||
-      content('m.room.history_visibility')?.history_visibility !== 'joined') return false;
+  return matchesRoom(state, members, strictRoster, 'state');
+}
+
+// A filtered read can contradict an earlier check, but absence only tells us
+// something when the response covers the setting or the entire joined roster.
+function matchesRoom(state: RoomState, members: string[], strictRoster: boolean, view: RoomView): boolean {
+  const matches = (type: string, field: string, expected: string) => {
+    const event = state.find(e => e.type === type && e.state_key === '');
+    return event ? event.content?.[field] === expected : view !== 'state';
+  };
+  if (!matches('m.room.encryption', 'algorithm', 'm.megolm.v1.aes-sha2') ||
+      !matches('m.room.join_rules', 'join_rule', 'invite') ||
+      !matches('m.room.history_visibility', 'history_visibility', 'joined')) return false;
   const users = state.filter(e => e.type === 'm.room.member');
-  if (!members.every(id => users.find(e => e.state_key === id)?.content?.membership === 'join')) return false;
-  if (!strictRoster) return true;
-  return !users.some(e => {
+  if (view !== 'partial' && !members.every(id => users.some(e => e.state_key === id))) return false;
+  return users.every(e => {
     const membership = e.content?.membership;
-    return (membership === 'join' || membership === 'invite' || membership === 'knock') && !members.includes(e.state_key!);
+    if (members.includes(e.state_key!)) return membership === 'join';
+    return !strictRoster || (membership !== 'join' && membership !== 'invite' && membership !== 'knock');
   });
 }
 
@@ -235,14 +245,21 @@ export class ConversationLinks {
     this.assertSession(a);
     return this.anchor(a);
   }
+  roomPermitted(bot: string, room: string, state: RoomState, view: RoomView = 'state') {
+    const agent = this.agent(bot), shared = this.room(bot, room);
+    if (shared) return matchesRoom(state, roomMembers(shared), !!shared.strictRoster, view);
+    if (!agent || room !== agent.home) return false;
+    return view === 'state' ? isPrivateRoomState(state, bot, agent.owner)
+      : matchesRoom(state, [bot, agent.owner], true, view);
+  }
   async allowed(bot: string, room: string, sender: string, getState: () => Promise<RoomState>): Promise<boolean> {
     const a = this.agent(bot);
     if (!a || sender !== a.owner) return false;
     const shared = this.room(bot, room);
     if (room !== a.home && !shared) return false;
-    const state = await getState();
-    if (!shared) return isPrivateRoomState(state, bot, sender);
-    const permitted = isSharedRoomState(state, roomMembers(shared), shared.strictRoster);
+    const state = await roomRead(getState);
+    const permitted = this.roomPermitted(bot, room, state);
+    if (!shared) return permitted;
     const joined = new Map<string, { id: string; at: number }>();
     if (permitted) for (const member of state) {
       if (member.type !== 'm.room.member' || member.content?.membership !== 'join' || !member.state_key) continue;

@@ -1,3 +1,4 @@
+import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from './linked-handoffs.js';
 import { ExecutorJobs } from './executor-jobs.js';
 import { executorFileOutsideWorkspace, loadExecutorClients } from './executor-clients.js';
 import { matrixSdkLogger } from './matrix-sdk-logger.js';
@@ -21,7 +22,7 @@ import { DiagnosticDelivery } from './diagnostic-delivery.js';
 import { OwnerDiagnosticDelivery } from './owner-diagnostics.js';
 import { withEngineSettings } from './engine-settings.js';
 import { parseBotSettingsRequest, manageBotSettings, showBotOptions } from './bot-settings.js';
-import { BackgroundTasks } from './background-tasks.js';
+import { BackgroundTasks, handoffNotice } from './background-tasks.js';
 import { RunJournal } from './run-journal.js';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { InstanceBusyError, lockInstance } from './instance-lock.js';
@@ -92,12 +93,15 @@ async function main() {
     return;
   }
   let config: Config;
+  let handoffs: LinkedHandoffs | undefined;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
-    if (config.executorClientsFile && existsSync(accountFile)) {
+    handoffs = LinkedHandoffs.load(config.dataDir);
+    handoffs?.assertOutsideWorkspace(config.workspace);
+    if ((config.executorClientsFile || handoffs) && existsSync(accountFile)) {
       for (const account of new Accounts(accountFile).list()) {
         if (!account.workspace) continue;
         let workspace: string;
@@ -106,7 +110,8 @@ async function main() {
           if (!(error instanceof PublicError)) throw error;
           continue; // An unavailable workspace is reported when this account starts.
         }
-        executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        handoffs?.assertOutsideWorkspace(workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
@@ -179,8 +184,17 @@ async function main() {
   const state = new State(join(config.dataDir, 'sessions.json'));
   const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
+  if (handoffs) handoffs.validateParticipants((id, room) => {
+    const account = accounts.list().find(a => a.userId === id);
+    const agent = links.agent(id);
+    if (!account || !['codex', 'claude', 'pi'].includes(account.kind) || !agent || !links.room(id, room)) return;
+    return {
+      room: agent.home, sender: agent.owner, session: agent.session,
+      key: links.key(id, agent.home, { sender: agent.owner }), ...(agent.thread && { thread: agent.thread }),
+    };
+  });
   const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
-  const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
+  const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
   const discoveries = new Map<string, PeerDiscovery>();
@@ -224,9 +238,7 @@ async function main() {
         const started = clients.get(account.userId);
         const room = links.agent(account.userId)?.home ?? account.roomId;
         if (!started || !room) continue;
-        const allowed = (target: string) => isPrivateRoom(started.client, target, account.userId, access.owner,
-          sender => sender === access.owner && access.has(sender, account.kind === 'manager' ? undefined : account.userId));
-        try { if (!await allowed(room)) continue; }
+        try { if (!await started.strictDM(room, access.owner)) continue; }
         catch (error) { diagnostics(error, 'diagnostics.access', account.userId); continue; }
         await started.ownerDiagnostics.send(report, room);
         return true;
@@ -324,6 +336,7 @@ async function main() {
     let phaseStart = startedAt;
     const phase = (name: string) => { const now = performance.now(); phases[name] = Math.round(now - phaseStart); phaseStart = now; };
     const botConfig = configForWorkspace(config, account.workspace);
+    handoffs?.assertOutsideWorkspace(botConfig.workspace);
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
@@ -360,9 +373,11 @@ async function main() {
     if (me.user_id !== account.userId || !me.device_id) throw new PublicError('Bot ' + account.userId + ' needs its own device-bound Matrix access token.');
     const authorized = (sender: string) => access.has(sender, account.kind === 'manager' ? undefined : account.userId);
     const linkedAgent = links.agent(account.userId);
+    const roomDenied = linkedAgent && handoffs ? (room: string) => handoffs.invalidateRoom(room, linkedAgent.owner) : undefined;
+    const checkDM = (room: string, sender: string) => isPrivateRoom(client, room, account.userId, sender, authorized);
+    const strictDM = handoffs?.observeHome(account.userId, checkDM) ?? checkDM;
     const ownerDiagnostics = new OwnerDiagnosticDelivery({
-      allowed: target => isPrivateRoom(client, target, account.userId, access.owner,
-        sender => sender === access.owner && authorized(sender)),
+      allowed: target => strictDM(target, access.owner),
       stopping: () => stopping || restart.pending,
       prepare: (text, name, authorize) => media.prepareText(text, name, authorize),
       send: (target, content) => client.sendMessage(target, content),
@@ -380,7 +395,7 @@ async function main() {
       ? new ExecutorJobs(executorFile, account.userId, account.kind, policy, access.owner, {
         authorized: sender => botConfig.sandbox !== 'read-only' && authorized(sender),
         stopping: () => stopping || restart.pending,
-        dmAllowed: target => isPrivateRoom(client, target.room, account.userId, target.sender, authorized),
+        dmAllowed: target => strictDM(target.room, target.sender),
         roomAllowed: route => isPrivateRoom(client, route.room, account.userId, route.recipient, () => true),
         encrypt: (room, content) => client.crypto.encryptRoomEvent(room, 'm.room.message', content),
         send: async (room, txn, ciphertext) => (await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(room)
@@ -388,9 +403,14 @@ async function main() {
         notify: (id, target, text) => background.notify(id, target, text, { group: id, progress: false }),
       }) : undefined;
     const executionRoom = (room: string) => executionRooms.has(room) || !!executor?.executionRoom(room);
-    const privateRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
+    const checkRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
       ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
-      : isPrivateRoom(client, room, account.userId, sender, authorized));
+      : strictDM(room, sender));
+    const handoffTarget = handoffs?.target(account.userId);
+    const notices = handoffTarget && handoffs && background ? linkedNotices(handoffs, account.userId, handoffTarget, checkRoom,
+      (id, text) => background.notify(id, handoffTarget, text, { group: id, progress: false }, 'Linked handoff'),
+      () => !bridge.busy && state.quotaRetryReady(account.userId)) : undefined;
+    const privateRoom = notices?.privateRoom ?? (linkedAgent && handoffs ? handoffs.observeAccess(checkRoom) : checkRoom);
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -450,7 +470,7 @@ async function main() {
       turnReaction.completed(room, eventId, async target => {
         if (!config.turnCompletionReactions || stopping || restart.pending || !idle()) return false;
         const permitted = target === room ? await privateRoom(target, sender)
-          : !!linkedAgent && await isPrivateRoom(client, target, account.userId, linkedAgent.owner, authorized);
+          : !!linkedAgent && await strictDM(target, linkedAgent.owner);
         return permitted && !stopping && !restart.pending && idle();
       });
     let bridge: Bridge | WorkerBridge;
@@ -552,14 +572,15 @@ async function main() {
       compaction: (phase, { room, sender }) => sendCompactionNotice(phase, room, {
           // Use the strict two-person check here, not privateRoom which also
           // authorizes linked shared rooms. No fallback to a shared destination.
-          allowed: target => isPrivateRoom(client, target, account.userId, sender, authorized),
+          allowed: target => strictDM(target, sender),
           stopping: () => stopping,
           send: (target, content) => client.sendMessage(target, content),
         }),
       queuedUpdateMessage: account.kind === 'pi' ? 'Your update is queued for Pi after the current task.' : account.kind === 'claude' ? 'Your update is queued for Claude Code in this conversation. It will run after the current step.' : undefined,
       since, recoverMessages, timeoutMs: config.timeoutMs, state, report,
       releaseNotes: () => startupVersion.releaseNotes,
-      typing: matrixTyping({ homeserver: config.homeserver, userId: account.userId, accessToken: account.accessToken }, transport.fetch),
+      typing: matrixTyping({ homeserver: config.homeserver, userId: account.userId, accessToken: account.accessToken,
+        onDenied: roomDenied }, transport.fetch),
       typingMeasurement: (room, measurement) => console.log(JSON.stringify({ time: new Date().toISOString(),
         bot: account.userId, room, ...measurement })),
       toolConversation: linkedAgent ? (selection, source, signal) => linkedToolConversation(links, account.userId, source, selection, signal, {
@@ -574,7 +595,7 @@ async function main() {
         const target = { room, sender: event.sender!, key, session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined };
         return restartContext(detached?.unfinished(target) ?? [], background.unfinished(target));
       } : undefined,
-      roomMessages: linkedAgent ? (request, context, signal) => linkedRoomMessages(links, account.userId, context, {
+      roomMessages: linkedAgent ? (request, context, signal, store) => linkedRoomMessages(links, account.userId, context, {
         allowed: privateRoom, stopping: () => stopping || restart.pending,
         continuePrivate: background ? (id, target, message) => {
           background.notify(id, target, message, { group: id, progress: false }, 'Private task continuation');
@@ -586,11 +607,19 @@ async function main() {
           context.sent(room, eventId);
           return eventId;
         },
+        handoffs,
+        sendHandoff: async (room, content, id, authorize, stillPending) => {
+          const eventId = await client.sendHandoffTransaction(room, content, id, authorize, stillPending);
+          if (eventId === undefined) return;
+          turnReaction.rememberReply(room, eventId);
+          context.sent(room, eventId);
+          return eventId;
+        },
         read: reactionTarget,
         receive: (event, key, signal, authorize) => media.receive(event.content!, key, signal, authorize),
         maxBytes: botConfig.maxMediaBytes,
         sendFiles: (room, files, signal, authorize) => media.send(room, files, undefined, signal, authorize, eventId => { turnReaction.rememberReply(room, eventId); context.sent(room, eventId); }),
-      })(request, signal) : undefined,
+      })(request, signal, store) : undefined,
       mentions: linkedAgent ? (room, text) => links.mentions(account.userId, room, text) : undefined,
       shared: linkedAgent ? room => !!links.room(account.userId, room) : undefined,
       // A newly accepted human message to this agent restores its peer credit.
@@ -687,6 +716,7 @@ async function main() {
           if (workspace === null) return 'Bot creation cancelled. You can retry with a different folder.';
           signal.throwIfAborted();
           const requestedConfig = configForWorkspace(config, workspace);
+          handoffs?.assertOutsideWorkspace(requestedConfig.workspace);
           if (request.kind === 'pi') await checkPi(requestedConfig, signal);
           if (request.kind === 'claude') await checkClaude(requestedConfig, signal);
           await tunnel?.waitUntilReady(signal);
@@ -795,12 +825,20 @@ async function main() {
     } else if (account.kind !== 'grok') client.on('room.message', (room, event) => { void inbox(room, event).catch(report); });
     if (executor && client instanceof MessageMatrixClient) client.protocol = (room, event) => executor.receive(room, event);
     if (linkedAgent && client instanceof MessageMatrixClient) {
+      if (roomDenied) client.roomAccess = {
+        rooms: [linkedAgent.home, ...links.sharedRooms(account.userId)],
+        allowed: (room, state, view) => links.roomPermitted(account.userId, room, state, view),
+        invalidate: roomDenied,
+      };
       const discovery = new PeerDiscovery(links, account.userId, {
         allowed: privateRoom, stopping: () => stopping || restart.pending || !clients.has(account.userId),
         send: (room, type, content) => client.sendEvent(room, type, content), report,
       });
       discoveries.set(account.userId, discovery);
-      client.protocol = (room, event) => discovery.receive(room, event);
+      client.protocol = async (room, event) => {
+        if (notices && event.content?.[LINKED_HANDOFF] !== undefined) notices.receive(room, event);
+        else await discovery.receive(room, event);
+      };
     }
     client.on('room.event', (room: string, event: MatrixEvent) => {
       if (event.type === 'm.room.member') discoveries.get(account.userId)?.changed(room);
@@ -834,11 +872,19 @@ async function main() {
         publications?.pump(); confirmationJobs?.pump(); detachedJobs?.pump();
         github?.reconcile(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session);
         detached?.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude'] === target.session);
+        if (notices) void notices.flush(background).catch(report);
         await background.pump({
           quotaRetryReady: () => state.quotaRetryReady(account.userId),
           quotaExhausted: () => state.quotaExhausted(account.userId),
-          valid: target => (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
-          deliver: (target, event, admitted, ready, completed) => codingBridge.resumeBackground(target.room, event, target.session, admitted, ready, completed),
+          valid: target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session &&
+            (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) &&
+            (!handoffNotice(target) || (notices?.valid(target.id) ?? false)),
+          deliver: async (target, event, admitted, ready, completed) => {
+            const handoff = handoffNotice(target);
+            const canAdmit = handoff ? await notices?.guardAdmission(ready) : ready;
+            return !!canAdmit && codingBridge.resumeBackground(target.room, event, target.session, admitted, canAdmit, completed,
+              handoff ? 'start' : 'reservation');
+          },
           // A room timer is the bot's own message: no turn, mentions or human origin.
           post: async (target, text, admitted, ready) => {
             if (stopping || !(await privateRoom(target.room, target.sender))) return false;
@@ -901,7 +947,7 @@ async function main() {
     phase('clientStart');
     if (stopping) throw new PublicError('Connector is shutting down.');
     online = true;
-    clients.set(account.userId, { client, bridge, privateRoom, ownerDiagnostics });
+    clients.set(account.userId, { client, bridge, privateRoom, strictDM, ownerDiagnostics });
     if (worker) {
       workers.set(account.userId, worker.service);
       workerServer.add(account.userId, worker.token, worker.service);
@@ -932,11 +978,9 @@ async function main() {
         const started = clients.get(account.userId);
         const room = links.agent(account.userId)?.home ?? account.roomId;
         if (!started || !room) return [];
-        const { client } = started;
         return [{
           allowed: async () => !stopping && !restart.pending &&
-            await isPrivateRoom(client, room, account.userId, access.owner,
-              sender => sender === access.owner && access.has(sender, account.kind === 'manager' ? undefined : account.userId)) &&
+            await started.strictDM(room, access.owner) &&
             !stopping && !restart.pending,
           send: (body: string) => started.ownerDiagnostics.text(body, room),
         }];

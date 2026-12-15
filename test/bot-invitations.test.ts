@@ -109,3 +109,34 @@ test('revocation or cancellation during discovery prevents invitations', async t
   await assert.rejects(f.ensure());
   assert.equal(f.creates.length, 0); assert.equal(f.invites.length, 0);
 });
+
+test('invitation scans invalidate pending checks under the linked room policy', async t => {
+  const {MessageMatrixClient} = await import('../src/message-matrix-client.js');
+  const {linkedToolsFixture,bot,owner,peer,shared,home} = await import('./fixtures/linked-tools.js');
+  const {SimpleFsStorageProvider} = await import('@vector-im/matrix-bot-sdk');
+  const {dir,links} = linkedToolsFixture(t);
+  let mode = '';
+  class Client extends MessageMatrixClient {
+    protected override async requestOnce(_method:string, path:string) {
+      if (path.endsWith('/joined_rooms')) return {joined_rooms:mode === 'absent' ? [shared,'!guest:test'] : [shared,home,'!guest:test']};
+      if (path.includes(encodeURIComponent(home)) && mode === 'denied') throw Object.assign(new Error('Denied'), {statusCode:403});
+      const events = room(path.includes(encodeURIComponent('!guest:test')) ? '@other:test' : owner,'join');
+      events[3].state_key = bot;
+      if (path.includes(encodeURIComponent(shared))) events.push({...events[3],state_key:peer});
+      else if (mode === 'public' && path.includes(encodeURIComponent(home))) events[1].content.join_rule = 'public';
+      return events;
+    }
+  }
+  const client = new Client('https://matrix.example.com','fixture',new SimpleFsStorageProvider(join(dir,'sync.json')));
+  const invalidated:string[] = [];
+  client.roomAccess = {rooms:[home,shared], allowed:(id,state,view) => links.roomPermitted(bot,id,state,view),
+    invalidate:id => invalidated.push(id)};
+  for (mode of ['valid','public','denied','absent']) {
+    invalidated.length = 0;
+    const service = new BotInvitations(join(dir,mode+'.json'));
+    const ensure = service.ensure(bot,'@other:test',client,() => true,new AbortController().signal);
+    if (mode === 'denied') await assert.rejects(ensure,/Denied/);
+    else assert.equal(await ensure,'joined');
+    assert.deepEqual(invalidated,mode === 'valid' ? [] : [home],mode);
+  }
+});

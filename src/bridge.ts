@@ -33,12 +33,18 @@ import { splitToolConversation, type ToolConversation, type ToolContext } from '
 export const AGENT_TRIGGER = 'riftjack.trigger', SERVICE = 'riftjack.service', REPLY = 'riftjack.reply', GRANT = 'riftjack.grant',
   NOTICE = 'riftjack.notice';
 export type BackgroundCompletion = (cancelled?: boolean, failure?: 'cyberPolicy' | 'usageLimit') => void;
+type BackgroundTurn = {
+  ready: () => boolean;
+  admitAt: 'reservation' | 'start';
+  admitted: () => void;
+  completed: BackgroundCompletion;
+};
 export type Notice = 'background' | 'timer' | 'reaction' | 'restart' | 'shared-backlog';
 export const RESTART_PROMPT = 'Riftjack restarted. Check current work and background tasks; continue if there is work to do.';
 export type MatrixEvent = {
   type?: string; event_id?: string; sender?: string; origin_server_ts?: number; room_id?: string;
-  content?: MediaContent & { 'm.mentions'?: { user_ids?: string[] }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
-    'riftjack.peer'?: unknown;
+  content?: MediaContent & { 'm.mentions'?: { user_ids?: string[]; room?: boolean }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
+    'riftjack.peer'?: unknown; 'riftjack.linked_handoff'?: unknown;
     'riftjack.executor_observation'?: unknown;
     'riftjack.executor_result'?: { jobId?: string; reason?: string; request?: string };
     [AGENT_TRIGGER]?: { agent: string; event: string; events?: string[] }; [SERVICE]?: unknown; [REPLY]?: unknown; [GRANT]?: unknown; [NOTICE]?: Notice };
@@ -91,7 +97,7 @@ type Options = {
   github?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   background?: (input: unknown, context: { room: string; event: MatrixEvent; key: string }, signal: AbortSignal) => Promise<string>;
   executorJobs?: { permitted(sender: string): boolean; call(input: unknown, origin: BackgroundTarget & { event: string }): string };
-  roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal) => Promise<string>;
+  roomMessages?: (request: MessageRequest, context: { room: string; event: MatrixEvent; key: string; sent: (room: string, eventId: string) => void; onCancel: (cancel: () => void) => void }, signal: AbortSignal, store?: ScopedReceipts) => Promise<string>;
   // Account usage and limits of the engine.
   usage?: (signal: AbortSignal) => Promise<string>;
   report: (error: unknown) => void;
@@ -319,11 +325,18 @@ export class Bridge {
     await this.handleMessage(room, event, true);
   }
 
-  // `ready` is rechecked synchronously right before admission, after the privacy check.
-  async resumeBackground(room: string, event: MatrixEvent, session: string, admitted: () => void, ready?: () => boolean, completed?: BackgroundCompletion): Promise<boolean> {
-    if (this.busy || this.stopped || this.options.isStopping?.() || !this.options.state.quotaRetryReady(this.options.botId)) return false;
+  async resumeBackground(room: string, event: MatrixEvent, session: string, admitted: () => void, ready?: () => boolean,
+    completed?: BackgroundCompletion, admitAt: BackgroundTurn['admitAt'] = 'reservation'): Promise<boolean> {
+    const o = this.options;
+    if (this.busy || this.stopped || o.isStopping?.() || !o.state.quotaRetryReady(o.botId)) return false;
     let finished = false;
-    await this.handleMessage(room, event, true, { session, ready, admitted, completed: (cancelled, failure) => { completed?.(cancelled, failure); finished = !failure; } });
+    await this.handleMessage(room, event, true, {
+      admitAt, admitted,
+      ready: () => !this.stopped && !o.isStopping?.() && o.state.quotaRetryReady(o.botId) &&
+        (o.kind === 'codex' || o.kind === 'claude' || o.kind === 'pi') &&
+        o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] === session && ready?.() !== false,
+      completed: (cancelled, failure) => { completed?.(cancelled, failure); finished = !failure; },
+    });
     return finished;
   }
 
@@ -406,7 +419,7 @@ export class Bridge {
     return { previous, admitted };
   }
 
-  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion }): Promise<void | 'duplicate'> {
+  private async handleMessage(room: string, event: MatrixEvent, feedback = false, background?: BackgroundTurn): Promise<void | 'duplicate'> {
     // A watch is lower priority than a human message arriving during its
     // privacy check. It must not reserve the human admission queue.
     if (background) return this.acceptMessage(room, event, feedback, background, false, [], () => {});
@@ -416,7 +429,7 @@ export class Bridge {
     finally { admitted(); }
   }
 
-  private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: { session: string; admitted: () => void; ready?: () => boolean; completed?: BackgroundCompletion } | undefined,
+  private async acceptMessage(room: string, event: MatrixEvent, feedback: boolean, background: BackgroundTurn | undefined,
     fromQueue: boolean | QuotaScope, batch: MatrixEvent[], admitted: () => void, retryMode?: 'attempted' | 'unrouted'): Promise<void | 'duplicate'> {
     const o = this.options;
     const quotaReplay = typeof fromQueue === 'object' ? fromQueue : undefined;
@@ -457,8 +470,7 @@ export class Bridge {
       }
     }
     if (background) {
-      if (this.active || this.quotaCheck || this.stopped || o.isStopping?.() || (o.kind !== 'codex' && o.kind !== 'claude' && o.kind !== 'pi') ||
-        o.state.session(o.linkedSession?.(room, event) ?? sessionKey(room, event))[o.kind] !== background.session || background.ready?.() === false) return;
+      if (this.busy || !background.ready()) return;
     } else if (!fromQueue) {
       if (!o.state.claimMessage(o.botId, event.event_id)) return 'duplicate';
       if (!feedback && !event.content?.[AGENT_TRIGGER] && !prompt.startsWith('!')) o.accepted?.(room, event);
@@ -765,9 +777,8 @@ export class Bridge {
       controller.abort();
     }, o.timeoutMs);
     try {
-      // Commit the reserved background turn before any asynchronous startup work.
       // Shared backlog readiness includes an idle check that becomes false once reserved.
-      background?.admitted();
+      if (background?.admitAt === 'reservation') background.admitted();
       try { await o.turnStarted?.(); } catch (error) { o.report(error); }
       runId = o.journal?.begin(key, event.event_id);
       if (verb === 'publish') await reply('Preparing the complete publication review…');
@@ -781,11 +792,20 @@ export class Bridge {
         : initialPrompt, event, attachments };
       while (next) {
         if (next.event !== event) {
+          runStage = 'preparing';
+          runId = o.journal?.begin(key, next.event.event_id!);
           if (o.recoverMessages) o.state.setAttempted(o.botId, [next.event.event_id!], true);
           try { await o.turnStarted?.(); } catch (error) { o.report(error); }
         }
         controller.signal.throwIfAborted();
         await this.authorize(room, current);
+        const handoff = next.event === event && background?.admitAt === 'start' ? background : undefined;
+        const withheld = handoff && new PublicError('Handoff no longer ready for delivery.');
+        const checkHandoff = () => {
+          if (!handoff) return;
+          controller.signal.throwIfAborted();
+          if (!o.isAuthorized(current.sender) || !handoff.ready()) throw withheld;
+        };
         runStage = 'running';
         if (runId) o.journal!.update(runId, runStage);
         current.running = true;
@@ -851,16 +871,27 @@ export class Bridge {
           if (!target) throw new PublicError('The agent session is not ready for persistent delivery.');
           return o.receipts!.scoped(target, kind);
         } : undefined;
-        const messages = o.roomMessages && roomMessageDelivery((request, signal) =>
+        const messages = o.roomMessages && roomMessageDelivery((request, signal, store) =>
           o.roomMessages!(request, { room, event: requestEvent, key: backendKey, sent,
-            onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
-        let submitted = false;
+            onCancel: cancel => { (current.cancelContinuations ??= []).push(cancel); } }, signal, store), receipts ? () => receipts('rooms') : undefined, o.maxMediaBytes);
+        let submitted = false, startingHandoff = false, includeRestart = false;
         const attemptedAttachments = new Set<string>();
         const hooks: BackendHooks = {
           attemptedAttachments,
-          submittingInput: () => { submitted = true; },
+          // Each adapter can await startup, even on a retry. Commit a handoff
+          // synchronously with the first write of the prompt to the provider.
+          submittingInput: () => {
+            if (handoff && !submitted) {
+              startingHandoff = false;
+              checkHandoff();
+              handoff.admitted();
+              if (includeRestart && this.restartNotice === restart) this.restartNotice = undefined;
+              current.markReady();
+            }
+            submitted = true;
+          },
           accountUsageInReply: event.sender === o.owner && !o.shared?.(room),
-          beforeInputRetry: () => this.authorize(room, current),
+          beforeInputRetry: async () => { await this.authorize(room, current); checkHandoff(); },
           releaseNotes: o.releaseNotes,
           deliveryReceipts: receipts ? () => receipts('attachments') : undefined,
           executorJobs: o.executorJobs?.permitted(current.sender) && !o.linkedSession ? async (input, callSignal) => {
@@ -965,18 +996,41 @@ export class Bridge {
           if (unfinished) modelPrompt += '\n' + unfinished;
           // Consume only when a model turn actually begins, not at privacy
           // checks or admission. A backend failure gets no immediate retry.
-          this.restartNotice = undefined;
+          if (handoff) includeRestart = true;
+          else this.restartNotice = undefined;
         }
         const manualTarget = verb === 'publish' ? this.publicationTarget(room, requestEvent, backendKey) : undefined;
-        const task = verb === 'publish' ? (o.publications && manualTarget
-          ? o.publications.start(publication, manualTarget, controller.signal)
-          : o.publish!(publication, controller.signal, interact, () => this.authorize(room, current)))
-          : o.run(verb as Mode, modelPrompt,
-            backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);
-        current.markReady();
         let result: string | BackendReply;
-        try { result = await task; }
+        try {
+          checkHandoff();
+          startingHandoff = !!handoff;
+          const task = verb === 'publish' ? (o.publications && manualTarget
+            ? o.publications.start(publication, manualTarget, controller.signal)
+            : o.publish!(publication, controller.signal, interact, () => this.authorize(room, current)))
+            : o.run(verb as Mode, modelPrompt,
+              backendKey, controller.signal, event.sender, next.attachments, interact, publish, hooks);
+          if (!handoff) current.markReady();
+          result = await task;
+          if (handoff && !submitted) throw new Error('Backend did not mark handoff input submission.');
+        }
         catch (error) {
+          if (withheld && error === withheld) {
+            if (runId) o.journal!.update(runId, runStage, 'cancelled');
+            runId = undefined;
+            this.retained.delete(event.event_id);
+            current.inputIds = current.inputIds.filter(id => id !== event.event_id);
+            // Cancelling a buffered human update must leave the held notice
+            // available for a later attempt.
+            background = undefined;
+            current.running = false;
+            current.markReady();
+            while (current.buffered) await current.steering;
+            next = current.followups.shift();
+            continue;
+          }
+          // Preserve the usual interrupted attempt on a genuine backend
+          // startup failure. Otherwise every queue scan relaunches the CLI.
+          if (startingHandoff && !current.cancelled && o.isAuthorized(current.sender) && handoff?.ready()) handoff.admitted();
           if (!controller.signal.aborted && o.isAuthorized(current.sender)) {
             if (error instanceof UsageLimitError && verb !== 'publish' && verb !== 'manager') {
               repeatedQuotaNotice = o.state.quotaExhausted(o.botId) && (!!background || !!quotaReplay);
@@ -1097,10 +1151,6 @@ export class Bridge {
         if (runId) o.journal!.update(runId, runStage, 'completed');
         runId = undefined;
         next = current.followups.shift();
-        if (next) {
-          runStage = 'preparing';
-          runId = o.journal?.begin(key, next.event.event_id!);
-        }
       }
     } catch (error) {
       if (runId) {

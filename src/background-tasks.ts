@@ -1,6 +1,7 @@
+import { saveJson } from '../scripts/executor-storage.mjs';
 import type { ExecutorRoute } from './executor-clients.js';
 import { describeConditions, prepareConditions, validWatchConditions, observeConditions, watchInterval, conditionKey, probeProcess, type WatchConditions, type ProcessProbe, type Observation } from './watch-conditions.js';
-import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync, existsSync } from 'node:fs';
+import { constants, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, lstatSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { PublicError, errorMessage } from './errors.js';
@@ -25,11 +26,21 @@ type Watch = BackgroundTarget & { id: string; label: string; file: string; field
   stale?: { minutes: number; updated: number };
   timer?: { review?: AstraReview; message: string; deliver: 'agent' | 'room'; schedule?: ReminderSchedule; exhausted?: boolean;
     lastRun?: { due: number; state: 'waiting' | 'skipped' | 'dispatching' | 'delivered' | 'interrupted' | 'cancelled' } } };
+// The durable notification ID and group identify both newly queued and restored handoffs.
+type NoticeIdentity = { readonly id: string; readonly notification?: { readonly group: string } };
+type DeliveryTarget = Readonly<BackgroundTarget> & NoticeIdentity;
+const handoffId = (id: unknown): id is string => typeof id === 'string' && /^handoff-[0-9a-f]{64}$/.test(id);
+const handoffGroup = (id: unknown, notification: unknown) =>
+  handoffId(id) && record(notification) && notification.group === id;
+export function handoffNotice(watch: NoticeIdentity) {
+  return handoffGroup(watch.id, watch.notification);
+}
+
 // Uncertain notifications remain visible even when there is no replayable delivery.
 const current = (w: Watch) => w.state === 'waiting' || w.state === 'dispatching' || w.state === 'interrupted' || !!w.delivery;
 const hasFuture = (w: Watch) => !!w.timer?.schedule && !w.timer.exhausted;
 const describe = (w: Watch) => w.timer
-  ? { id: w.id, label: w.label, kind: 'timer', deliver: w.timer.deliver, room: w.room, ...(w.timer.review && { review: reviewStatus(w.timer.review, w.label) }), due: w.timer.exhausted ? null : new Date(w.expires).toISOString(), message: w.timer.message, state: w.state, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
+  ? { id: w.id, label: w.label, kind: 'timer', deliver: w.timer.deliver, room: w.room, ...(w.timer.review && { review: reviewStatus(w.timer.review, w.label) }), due: w.timer.exhausted ? null : new Date(w.expires).toISOString(), message: handoffNotice(w) ? undefined : w.timer.message, state: w.state, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
     ...(w.timer.schedule && { schedule: w.timer.schedule, lastRun: w.timer.lastRun, exhausted: !!w.timer.exhausted,
       remaining: remainingOccurrences(w.timer.schedule, w.expires, w.timer.exhausted), result: w.result }) }
   : { id: w.id, label: w.label, kind: 'watch', ...(w.conditions ? { ...describeConditions(w.conditions), observation: w.observation } : { status_file: w.file }), state: w.state, result: w.result, last_error: w.last_error, last_error_at: w.last_error_at, last_error_stage: w.last_error_stage,
@@ -50,7 +61,10 @@ const pidState = (pid: number): 'exists' | 'missing' | 'unknown' => {
 };
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const short = (value: unknown, max = 160): value is string => typeof value === 'string' && value.length > 0 && value.length <= max && !/[\x00-\x1f]/.test(value);
-const timerMessage = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 4000 && !/[\x00-\x08\x0b-\x1f]/.test(value);
+// JSON quoting can double a 2500-byte handoff before the verified metadata
+// is added. Only handoffs need that space, both on enqueue and on reload.
+const timerMessage = (value: unknown, handoff = false): value is string => typeof value === 'string' && !!value.trim() &&
+  value.length <= (handoff ? 8192 : 4000) && !/[\x00-\x08\x0b-\x1f]/.test(value);
 
 export class NotificationQueueFullError extends Error {
   constructor() { super('Completion notification queue full.'); }
@@ -65,16 +79,19 @@ export class BackgroundTasks {
   private observationSavePending = false;
   private inFlight = new Set<string>();
   private notified: string[];
+  private unacknowledgedHandoffs: string[];
   private nextCheck = new Map<string, number>();
   constructor(private path: string, private workspace: string, private processProbe: ProcessProbe = probeProcess) {
     this.workspace = realpathSync(workspace);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { version: 1, watches: [] };
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    if (existing) this.path = realpathSync.native(path);
+    const data = existing ? JSON.parse(readFileSync(this.path, 'utf8')) : { version: 1, watches: [] };
     if (data.version !== 1 || !Array.isArray(data.watches) || data.watches.length > 200 || data.watches.some((w: any) =>
       !record(w) || !short(w.id) || !short(w.key, 4096) || !short(w.room, 1024) || !short(w.sender, 1024) ||
       !short(w.session, 1024) || !short(w.label) || !short(w.workspace, 4096) || !Number.isFinite(w.expires) ||
       (w.timer === undefined ? w.conditions !== undefined ? !validWatchConditions(w.conditions) : !short(w.file, 4096) || !short(w.field, 80) || !Array.isArray(w.terminal) || !w.terminal.length || !w.terminal.every(x => short(x, 80))
-        : !record(w.timer) || !timerMessage(w.timer.message) || !['agent', 'room'].includes(w.timer.deliver as string) ||
+        : !record(w.timer) || !timerMessage(w.timer.message, handoffGroup(w.id, w.notification)) || !['agent', 'room'].includes(w.timer.deliver as string) ||
           (w.timer.review !== undefined && (!validReview(w.timer.review) || w.timer.deliver !== 'agent' ||
             !record(w.timer.schedule) || w.timer.schedule.frequency !== 'interval' || w.timer.schedule.interval_seconds !== 1 ||
             w.timer.schedule.count !== undefined || !!w.timer.exhausted !== (w.timer.review.cursor === w.timer.review.units.length))) ||
@@ -96,6 +113,9 @@ export class BackgroundTasks {
     }
     if (data.notified !== undefined && (!Array.isArray(data.notified) || data.notified.length > 10000 || !data.notified.every((id: unknown) => short(id)))) throw new Error('Invalid notification receipts.');
     this.notified = data.notified ?? [];
+    if (data.unacknowledgedHandoffs !== undefined && (!Array.isArray(data.unacknowledgedHandoffs)
+      || !data.unacknowledgedHandoffs.every(handoffId))) throw new Error('Invalid handoff receipts.');
+    this.unacknowledgedHandoffs = data.unacknowledgedHandoffs ?? [];
     this.watches = data.watches;
     // Only persisted agent notifications can be recovered safely with their
     // original occurrence and result. Direct room posts retain uncertain status.
@@ -112,16 +132,24 @@ export class BackgroundTasks {
     }
     this.save();
   }
-  private save(watches = this.watches, notified = this.notified) {
-    writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, watches, notified }), { mode: 0o600 });
-    renameSync(this.path + '.tmp', this.path);
+  private journal(watches = this.watches, notified = this.notified, unacknowledgedHandoffs = this.unacknowledgedHandoffs) {
+    return { version: 1, watches, notified, unacknowledgedHandoffs };
+  }
+  private save(watches?: Watch[], notified?: string[], unacknowledgedHandoffs?: string[]) {
+    // A staged queue replaces the live one only after the directory flush.
+    // Ordinary checkpoints, including delivery completion, cannot roll back.
+    saveJson(this.path, this.journal(watches, notified, unacknowledgedHandoffs), watches && this.journal());
   }
   // Admission callbacks run before execution or sending. If their durable write
   // fails, restore the same object held by readiness/cancellation callbacks so
   // this occurrence can be retried without consuming a series slot.
   private admit(watch: Watch, update: () => void) {
     const before = structuredClone(watch);
-    try { update(); this.save(); }
+    try {
+      update();
+      const previous = this.watches.map(w => w === watch ? before : w);
+      saveJson(this.path, this.journal(), this.journal(previous));
+    }
     catch (error) {
       for (const key of Object.keys(watch)) Reflect.deleteProperty(watch, key);
       Object.assign(watch, before);
@@ -157,11 +185,17 @@ export class BackgroundTasks {
       return { file: path, value, modified: stat.mtimeMs };
     } finally { closeSync(fd); }
   }
+  // The ledger acknowledgment is already durable. Persist cleanup with the
+  // next queue write. A restart can safely repeat it.
+  releaseHandoffs(acknowledged: (id: string) => boolean) {
+    this.unacknowledgedHandoffs = this.unacknowledgedHandoffs.filter(id => !acknowledged(id));
+  }
   // Only the local connector calls this after authenticating and correlating a
   // remote result. Reuses the durable agent-notification completion protocol.
   notify(id: string, target: BackgroundTarget, message: string, notification: { group: string; progress: boolean }, label = 'Remote executor result'): void {
-    if (this.notified.includes(id)) return;
-    if (!short(id) || !timerMessage(message) || !short(notification.group, 4096)) throw new Error('Invalid completion notification.');
+    if (this.unacknowledgedHandoffs.includes(id) || this.notified.includes(id)) return;
+    const handoff = handoffGroup(id, notification);
+    if (!short(id) || !timerMessage(message, handoff) || !short(notification.group, 4096)) throw new Error('Invalid completion notification.');
     // Keep only the latest pending progress for a job; its completion supersedes
     // progress too. Never replace a notification whose model turn already began.
     const pending = this.watches.filter(w => w.notification?.group === notification.group && w.notification.progress &&
@@ -176,10 +210,15 @@ export class BackgroundTasks {
     watches.push({ ...target, id, workspace: this.workspace, label, file: '', field: '', terminal: [],
       expires: Date.now(), state: 'waiting', timer: { message, deliver: 'agent' }, notification });
     const notified = [...this.notified, id].slice(-10000);
-    this.save(watches, notified);
+    // A restart can repeat the ledger-to-queue transfer after both bounded
+    // histories have rolled over. Keep its ID in the same commit as the watch.
+    const pendingHandoffs = handoff
+      ? [...this.unacknowledgedHandoffs, id] : this.unacknowledgedHandoffs;
+    this.save(watches, notified, pendingHandoffs);
     for (const w of pending) w.state = 'cancelled';
     this.watches = watches;
     this.notified = notified;
+    this.unacknowledgedHandoffs = pendingHandoffs;
   }
   // Cancel undelivered notices when a subscription is removed or loses access.
   cancelNotifications(group: string, target: BackgroundTarget): void {
@@ -399,12 +438,12 @@ export class BackgroundTasks {
       (options.history ? '' : '\n\nRetained history: !tasks history') + '\n\nDelivery is not proof of task success. Interrupted delivery is uncertain; inspect before retrying. Cancellation stops monitoring, not the process.';
   }
   async pump(options: {
-    valid: (target: BackgroundTarget) => boolean;
+    valid: (target: DeliveryTarget) => boolean | 'hold';
     quotaRetryReady?: () => boolean;
     quotaExhausted?: () => boolean;
     // `ready` must be checked synchronously right before `admitted`: a watch may
     // be cancelled, reset or revoked while room access is being checked.
-    deliver: (target: BackgroundTarget, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
+    deliver: (target: DeliveryTarget, event: MatrixEvent, admitted: () => void, ready: () => boolean, completed: BackgroundCompletion) => Promise<boolean>;
     // Sends a due room timer's message as the bot in its conversation.
     post?: (target: BackgroundTarget, text: string, admitted: () => void, ready: () => boolean) => Promise<boolean>;
     report: (error: unknown) => void;
@@ -423,8 +462,14 @@ export class BackgroundTasks {
       if (this.observationSavePending) this.saveObservation();
       for (const watch of this.watches) {
         const quotaRetry = watch.delivery?.quotaExhausted && options.quotaRetryReady;
-        if ((watch.state !== 'waiting' && !(quotaRetry && watch.state === 'interrupted')) || this.inFlight.has(watch.id)) continue;
-        if (watch.workspace !== this.workspace || !options.valid(watch)) { watch.state = 'cancelled'; delete watch.delivery; this.saveObservation(); continue; }
+        if (watch.state !== 'waiting' && !(quotaRetry && watch.state === 'interrupted')) continue;
+        // A handoff can be withdrawn while its room check is still in flight.
+        const checking = this.inFlight.has(watch.id);
+        if (checking && !handoffNotice(watch)) continue;
+        const valid = watch.workspace === this.workspace && options.valid(watch);
+        if (valid === 'hold') continue;
+        if (!valid) { watch.state = 'cancelled'; delete watch.delivery; this.saveObservation(); continue; }
+        if (checking) continue;
         if (watch.delivery) {
           if (!quotaRetry || quotaRetry()) dispatch(watch, () => this.deliverAgent(watch, options));
           continue;
@@ -518,6 +563,12 @@ export class BackgroundTasks {
         body: (previous && previous.attempts > 0 ? (previous.quotaExhausted ? 'Connector recovery after a provider quota limit: ' : 'Connector recovery after restart: ') + 'the previous notification turn did not finish successfully. It may have performed actions or sent replies already. Inspect existing results before continuing; do not blindly repeat external actions or reuse expired confirmations. Original notification follows:\n\n' : '') + snapshot.body,
         ...(watch.thread && { 'm.relates_to': { rel_type: 'm.thread', event_id: watch.thread } }) } };
     const completed: BackgroundCompletion = (cancelled = false, failure) => {
+      // An explicit cancellation can arrive while a handoff is preparing,
+      // before the first attempt has created a delivery snapshot.
+      if (cancelled && handoffNotice(watch) && watch.state === 'waiting' && !watch.delivery) {
+        this.cancelWatches([watch]);
+        return;
+      }
       if (watch.delivery?.id !== snapshot.id || watch.state === 'cancelled') return;
       const review = watch.timer?.review;
       if (failure === 'usageLimit') {
@@ -551,7 +602,7 @@ export class BackgroundTasks {
           if (watch.timer?.lastRun) watch.timer.lastRun.state = 'dispatching';
         });
       }, () => (watch.state === 'waiting' || (watch.state === 'interrupted' && !!previous?.quotaExhausted)) &&
-        (!previous?.quotaExhausted || (options.quotaRetryReady?.() ?? true)) && eligible() && options.valid(watch), completed);
+        (!previous?.quotaExhausted || (options.quotaRetryReady?.() ?? true)) && eligible() && options.valid(watch) === true, completed);
       if (finished) completed();
     } catch (error) {
       watch.last_error = errorMessage(error, 'Background agent delivery failed').slice(0, 1200);
@@ -613,7 +664,7 @@ export class BackgroundTasks {
     try {
       const sent = await options.post(timer, message, () => {
         this.admit(timer, () => { admitOccurrence(); timer.state = 'dispatching'; });
-      }, () => timer.state === 'waiting' && eligible() && options.valid(timer));
+      }, () => timer.state === 'waiting' && eligible() && options.valid(timer) === true);
       if (sent) {
         delete timer.last_error; delete timer.last_error_at; delete timer.last_error_stage;
         if (timer.timer!.lastRun) timer.timer!.lastRun.state = 'delivered';

@@ -314,6 +314,18 @@ test('Claude refuses an unexpected resumed session without overwriting the saved
   const args = f.calls().find(call => call.args?.includes('--resume')).args;
   assert.equal(args[args.indexOf('--resume') + 1], 'expected-session');
 });
+test('a withdrawn input closes the Claude process before releasing the task', async t => {
+  const f = setup(t), controller = new AbortController();
+  t.after(() => controller.abort());
+  const blocked = new Error('Input withdrawn');
+  await assert.rejects(f.backend('claude', 'Report', 'pinned', controller.signal, '@owner:test', [], undefined, undefined,
+    { submittingInput: () => { throw blocked; } }), error => error === blocked || (error as Error).cause === blocked);
+  const records = readFileSync(join(f.config.dataDir, 'diagnostics/claude/stderr.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const task = records.find(r => r.operation === 'task');
+  assert.ok(records.some(r => r.run === task.run && r.event === 'exit'));
+  assert.equal(f.state.session('pinned').claude, undefined);
+});
+
 test('Claude tasks work when the Codex executable is unavailable', async t => {
   const f = setup(t);
   const backend = createBackend({ ...f.config, codexPath: join(f.dir, 'codex-not-installed') }, f.state);

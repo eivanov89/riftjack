@@ -240,6 +240,8 @@ export function createCodexBackend(configuration: Config | (() => Config), state
           items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text',
             text: 'Updated Matrix connector instructions. These supersede earlier Matrix connector instructions.\n' + instructions }] }],
         });
+        // The thread now contains the update even if a pending handoff is withdrawn before turn/start.
+        state.update(key, { codexInstructionsHash: instructionsHash });
         signal.throwIfAborted();
       }
       const initialCheckpoint = hooks?.quotaCheck ? undefined : checkpoint.notice();
@@ -252,7 +254,7 @@ export function createCodexBackend(configuration: Config | (() => Config), state
         approvalsReviewer: reviewer,
       });
       if (initialCheckpoint) checkpoint.delivered(initialCheckpoint.id);
-      if (!hooks?.quotaCheck) state.update(key, { codexInstructionsHash: instructionsHash });
+      if (!saved && !hooks?.quotaCheck) state.update(key, { codexInstructionsHash: instructionsHash });
       current.turnId = started.turn.id;
       if (started.turn.status !== 'inProgress') { current.ended = true; current.done.resolve(started.turn); }
       current.ready.resolve();

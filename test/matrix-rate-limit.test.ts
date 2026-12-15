@@ -1,10 +1,16 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { mkdirSync, rmdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { MatrixError, type MatrixClient } from '@vector-im/matrix-bot-sdk';
 import { RateLimitedMatrixClient, matrixRetryDelay } from '../src/rate-limited-matrix-client.js';
 import { sendConfirmation } from '../src/confirmation-message.js';
 import { Interactions } from '../src/interactions.js';
 import { diagnosticOperation, diagnosticRecord } from '../src/diagnostics.js';
+import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from '../src/linked-handoffs.js';
+import { DeliveryReceipts } from '../src/delivery-receipts.js';
+import { linkedRoomMessages, roomMessageDelivery } from '../src/room-messages.js';
+import { bot, event, home, homeTarget, key, linkedToolsFixture, owner, peer, peerHome, shared, signal } from './fixtures/linked-tools.js';
 
 type Args = Parameters<MatrixClient['doRequest']>;
 const limited = (ms = 1000) => new MatrixError({ errcode: 'M_LIMIT_EXCEEDED', error: 'Slow down', retry_after_ms: ms }, 429, {});
@@ -108,6 +114,227 @@ test('event cooldown queues other sends but allows authorization reads', async (
   release.resolve();
   await Promise.all([first, second]);
   assert.equal(sends, 3);
+});
+
+function handoffFixture(t: TestContext, extraRooms: string[] = []) {
+  const { dir, links } = linkedToolsFixture(t, extraRooms), client = new Client();
+  const ledger = join(dir, 'ledger.json'), state = join(dir, 'active.json');
+  const handoff = { dispatch: 'demo-dispatch' };
+  writeFileSync(state, JSON.stringify({ active: { ...handoff, from: bot } }));
+  writeFileSync(ledger, '{}');
+  const handoffs = new LinkedHandoffs({ participants: [bot, peer], room: shared, state }, ledger);
+  const recipient = { room: peerHome, sender: owner, key: links.key(peer, peerHome, { sender: owner }), session: 'peer-session' };
+  handoffs.validateParticipants(id => id === bot ? homeTarget : recipient);
+  const request = { action: 'send' as const, id: 'demo-send', room: shared, text: 'Ready.', mentions: [peer], handoff };
+  const accepted = handoffs.reserve(bot, shared, peer, handoff, request.text);
+  const echo = () => handoffs.receive(shared, peer, { type: 'm.room.message', sender: bot, event_id: '$accepted',
+    content: { msgtype: 'm.text', body: request.text, 'm.mentions': { user_ids: [peer] }, [LINKED_HANDOFF]: accepted.grant } }, recipient);
+  return { dir, client, links, handoffs, request, accepted, echo };
+}
+
+for (const phase of ['authorization', 'encryption', 'queued', 'retry', 'revoked', 'denial'] as const) {
+  test(`handoff checks prevent a redundant or denied encrypted PUT (${phase})`, async t => {
+    const { client, links, handoffs, request, accepted, echo } = handoffFixture(t);
+    const encrypted = gate();
+    let access = true, attempts = 0, authorizations = 0;
+    Object.defineProperty(client, 'crypto', { value: {
+      isRoomEncrypted: async () => true,
+      encryptRoomEvent: async () => {
+        if (phase === 'encryption') echo();
+        encrypted.resolve();
+        return { ciphertext: 'sealed' };
+      },
+    } });
+    client.respond = async ([, endpoint]) => {
+      if (endpoint.includes('/send/m.reaction/')) {
+        await encrypted.promise;
+        // Hold the send queue until the encrypted handoff is waiting behind us.
+        await new Promise(resolve => setImmediate(resolve));
+        echo();
+        return { event_id: '$reaction' };
+      }
+      if (++attempts === 1 && (phase === 'retry' || phase === 'revoked')) throw limited();
+      return { event_id: '$accepted' };
+    };
+    client.onWait = async () => {
+      echo();
+      if (phase === 'revoked') access = false;
+    };
+    const blocker = phase === 'queued' ? client.sendRawEvent(shared, 'm.reaction', {}) : undefined;
+    const notices = linkedNotices(handoffs, bot, homeTarget, async () => access, () => assert.fail());
+    const send = linkedRoomMessages(links, bot, { room: home, event: event('$home-thread'), key }, {
+      handoffs, stopping: () => false, send: async () => assert.fail(), allowed: notices.privateRoom,
+      sendHandoff: (room, content, id, authorize, stillPending) =>
+        client.sendHandoffTransaction(room, content, id, async () => {
+          await authorize();
+          // Resolve the echo between the last asynchronous check and the PUT.
+          if (++authorizations === 2 && phase === 'authorization') queueMicrotask(echo);
+          if (authorizations === 2 && phase === 'denial') {
+            access = false;
+            assert.equal(await notices.privateRoom(home, owner), false);
+          }
+        }, stillPending),
+    });
+    const retry = send(request, signal());
+    await blocker;
+    if (phase === 'revoked' || phase === 'denial') await assert.rejects(retry, /destination access/);
+    else {
+      const result = JSON.parse(await retry);
+      assert.equal(result.event_id, '$accepted');
+      assert.equal(result.transaction_id, accepted.grant.id);
+    }
+    assert.equal(attempts, phase === 'retry' || phase === 'revoked' ? 1 : 0);
+  });
+}
+
+const source = '!source:test';
+for (const stage of ['shared room check', 'receipt update']) for (const deniedRoom of [source, shared, home]) {
+  test(`recovering a verified handoff echo with denial in ${deniedRoom} at ${stage}`, async t => {
+    const { dir, links, handoffs, request, accepted, echo } = handoffFixture(t, [source]);
+    const scope = { ...homeTarget, room: source, thread: '$shared-thread' };
+    const load = () => new DeliveryReceipts(join(dir, 'deliveries.json')).scoped(scope, 'rooms');
+    const store = load();
+    const denied = handoffs.observeAccess(async () => false);
+    let recovering = false, checkedSource = false, sends = 0;
+    const send = roomMessageDelivery(linkedRoomMessages(links, bot, { room: source, event: event(), key }, {
+      handoffs, stopping: () => false, send: async () => assert.fail(),
+      allowed: handoffs.observeAccess(async room => {
+        if (recovering && room === source) checkedSource = true;
+        if (recovering && stage === 'shared room check' && room === shared) await denied(deniedRoom, owner);
+        return true;
+      }),
+      sendHandoff: async (_room, _content, _id, authorize, stillPending) => {
+        await authorize();
+        if (!stillPending()) return undefined;
+        sends++;
+        throw new Error('Response lost');
+      },
+    }), () => ({
+      ...store,
+      run: (id, content, deliver, ...options) => store.run(id, content, async () => {
+        const result = await deliver();
+        if (recovering && stage === 'receipt update') await denied(deniedRoom, owner);
+        return result;
+      }, ...options),
+    }));
+    const retry = async () => JSON.parse(await send(request, signal()));
+    assert.equal((await retry()).status, 'uncertain');
+    echo();
+    recovering = true;
+    if (deniedRoom !== home) {
+      assert.equal((await retry()).status, 'uncertain');
+      assert.equal(JSON.parse(load().read(request.id)).status, 'uncertain');
+      recovering = false;
+    }
+    const result = await retry();
+    assert.equal(result.status, 'sent');
+    assert.equal(result.event_id, '$accepted');
+    assert.equal(result.transaction_id, accepted.grant.id);
+    assert.equal(checkedSource, true);
+    assert.equal(sends, 1);
+  });
+}
+
+for (const confirmation of ['echo', 'PUT']) {
+  test(`an identical retry persists a failed ${confirmation} receipt without sending again`, async t => {
+    const { dir, links, handoffs, request, echo } = handoffFixture(t);
+    const file = join(dir, 'deliveries.json');
+    const open = () => new DeliveryReceipts(file).scoped(homeTarget, 'rooms');
+    const store = open();
+    let sends = 0;
+    const send = linkedRoomMessages(links, bot, { room: home, event: event('$home-thread'), key }, {
+      handoffs, stopping: () => false, send: async () => assert.fail(), allowed: async () => true,
+      sendHandoff: async (_room, _content, _id, authorize, stillPending) => {
+        await authorize();
+        assert.ok(stillPending());
+        sends++;
+        if (confirmation === 'echo') throw new Error('Response lost');
+        mkdirSync(file + '.tmp');
+        return '$accepted';
+      },
+    });
+    const submit = () => send(request, signal(), store);
+    if (confirmation === 'echo') {
+      assert.equal(JSON.parse(await submit()).status, 'uncertain');
+      echo();
+      mkdirSync(file + '.tmp');
+    }
+    await assert.rejects(submit(), { code: 'EISDIR' });
+    assert.equal(JSON.parse(open().read(request.id)).status, 'uncertain');
+    rmdirSync(file + '.tmp');
+    const result = JSON.parse(await submit());
+    assert.equal(result.event_id, '$accepted');
+    const saved = JSON.parse(open().read(request.id));
+    assert.equal(saved.status, 'sent');
+    assert.deepEqual(saved.result, result);
+    assert.equal(sends, 1);
+  });
+}
+
+test('a completed handoff PUT remains confirmed after a subsequent denial', async t => {
+  const { dir, links, handoffs, request } = handoffFixture(t);
+  const store = new DeliveryReceipts(join(dir, 'deliveries.json')).scoped(homeTarget, 'rooms');
+  const denied = handoffs.observeAccess(async () => false);
+  const send = linkedRoomMessages(links, bot, { room: home, event: event('$home-thread'), key }, {
+    handoffs, stopping: () => false, send: async () => assert.fail(), allowed: async () => true,
+    sendHandoff: async (_room, _content, _id, authorize, stillPending) => {
+      await authorize();
+      assert.ok(stillPending());
+      await denied(home, owner);
+      return '$accepted';
+    },
+  });
+  assert.equal(JSON.parse(await send(request, signal(), store)).event_id, '$accepted');
+  assert.equal(JSON.parse(store.read(request.id)).status, 'sent');
+});
+
+for (const deniedRoom of [source, home]) {
+  test(`handoff retry from a linked room with concurrent denial in ${deniedRoom}`, async t => {
+    const { client, links, handoffs, request } = handoffFixture(t, [source]);
+    Object.defineProperty(client, 'crypto', { value: {
+      isRoomEncrypted: async () => true, encryptRoomEvent: async () => ({ ciphertext: 'sealed' }),
+    } });
+    client.respond = async () => {
+      if (client.calls.length === 1) throw limited();
+      return { event_id: '$accepted' };
+    };
+    let retrying = false, denied = false;
+    client.onWait = async () => { retrying = true; };
+    const notices = linkedNotices(handoffs, bot, homeTarget, async room => !denied || room !== deniedRoom, () => assert.fail());
+    const send = linkedRoomMessages(links, bot, { room: source, event: event(), key }, {
+      handoffs, stopping: () => false, send: async () => assert.fail(), allowed: notices.privateRoom,
+      sendHandoff: (room, content, id, authorize, stillPending) =>
+        client.sendHandoffTransaction(room, content, id, async () => {
+          await authorize();
+          if (!retrying) return;
+          retrying = false;
+          denied = true;
+          assert.equal(await notices.privateRoom(deniedRoom, owner), false);
+        }, stillPending),
+    });
+    if (deniedRoom === source) {
+      await assert.rejects(send(request, signal()), /destination access/);
+      assert.equal(client.calls.length, 1);
+      denied = false;
+    }
+    assert.equal(JSON.parse(await send(request, signal())).event_id, '$accepted');
+    assert.equal(client.calls.length, 2);
+  });
+}
+
+test('an unconfirmed handoff retries the same encrypted transaction and preserves an ambiguous failure', async () => {
+  const client = new Client(), ciphertext = { ciphertext: 'sealed' }, failure = new Error('Response lost');
+  Object.defineProperty(client, 'crypto', { value: {
+    isRoomEncrypted: async () => true, encryptRoomEvent: async () => ciphertext,
+  } });
+  client.respond = async () => { throw client.calls.length === 1 ? limited() : failure; };
+  await assert.rejects(client.sendHandoffTransaction(shared, {}, 'handoff-demo', async () => {}, () => true), e => e === failure);
+  assert.equal(client.calls.length, 2);
+  for (const [method, endpoint, , body] of client.calls) {
+    assert.equal(method, 'PUT');
+    assert.match(endpoint, /\/send\/m\.room\.encrypted\/handoff-demo$/);
+    assert.equal(body, ciphertext);
+  }
 });
 
 for (const phase of ['queued', 'retry', 'authorization'] as const) {

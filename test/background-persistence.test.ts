@@ -1,7 +1,9 @@
 // Notification persistence failures must remain retryable.
 // Only temporary fixtures are modified; no Matrix, GitHub, model or real processes.
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +17,60 @@ function fixture(t: { after(fn: () => void): void }) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+
+function failDirectorySync(t: TestContext) {
+  const sync = fs.fsyncSync;
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.fstatSync(fd).isDirectory()) throw Error('directory sync failure');
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  return () => { flush.mock.restore(); syncBuiltinESMExports(); };
+}
+
+for (const operation of ['remind', 'notify', 'update', 'cancel']) test(`directory sync failure preserves the previous queue for ${operation}`, t => {
+  const root = fixture(t), file = join(root, 'background.json');
+  const queue = new BackgroundTasks(file, root);
+  const action = (input: unknown) => JSON.parse(queue.action(input, target, signal()));
+  const reminder = { action: 'remind', label: 'Check', message: 'Inspect results', deliver: 'agent', delay_minutes: 1 };
+  const { id } = action(reminder);
+  const before = action({ action: 'list' });
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  const change = () => operation === 'notify' ? queue.notify('result', target, 'Done', { group: 'job', progress: false })
+    : operation === 'cancel' ? action({ action: 'cancel', id })
+    : action({ ...reminder, action: operation, label: 'Changed', ...(operation === 'update' && { id }) });
+  const restore = failDirectorySync(t);
+  try {
+    assert.throws(change);
+    assert.deepEqual(action({ action: 'list' }), before);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), saved);
+  } finally { restore(); }
+  const reopen = () => JSON.parse(new BackgroundTasks(file, root).action({ action: 'list' }, target, signal()));
+  assert.deepEqual(reopen(), before);
+  change();
+  assert.notDeepEqual(action({ action: 'list' }), before);
+  assert.deepEqual(reopen(), action({ action: 'list' }));
+});
+
+for (const deliver of ['agent', 'room']) test(`failed ${deliver} admission restores the waiting occurrence before returning`, async t => {
+  const root = fixture(t), file = join(root, 'background.json'), queue = new BackgroundTasks(file, root);
+  const reminder = { action: 'remind', label: 'Check', message: 'Inspect results', deliver, delay_minutes: 1 };
+  const { due } = JSON.parse(queue.action(reminder, target, signal()));
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  let observed: unknown;
+  const attempt = async (_target: unknown, _message: unknown, admit: () => void) => {
+    const restore = failDirectorySync(t);
+    try { assert.throws(admit); } finally { restore(); }
+    observed = JSON.parse(readFileSync(file, 'utf8'));
+    return false;
+  };
+  await queue.pump({ valid: () => true, deliver: attempt, post: attempt, report: e => { throw e; } }, Date.parse(due));
+  assert.deepEqual(observed, saved);
+  let deliveries = 0;
+  const retry = async (_target: unknown, _message: unknown, admit: () => void) => { admit(); deliveries++; return true; };
+  await new BackgroundTasks(file, root).pump({ valid: () => true, deliver: retry, post: retry, report: e => { throw e; } }, Date.parse(due));
+  assert.equal(deliveries, 1);
+});
 
 test('notification admission retries after failed persistence and survives restart', t => {
   const root = fixture(t), file = join(root, 'background.json');

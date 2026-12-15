@@ -68,9 +68,11 @@ processes and groups. This does not prove unobserved descendants have stopped.
 
 [`DeliveryReceipts`](../src/delivery-receipts.ts) stores scoped IDs and content
 fingerprints before invoking message/file transports. Success is saved after the
-transport acknowledgement. A crash or lost response can leave `uncertain`; it
-never causes replay. An identical repeated ID returns the saved receipt, while
-changed text, destination or file content is rejected. File fingerprints cover
+transport acknowledgement. A crash or lost response can leave `uncertain`.
+The connector never retries automatically. An identical ordinary send returns
+the saved receipt. Retrying an uncertain [linked handoff](linked-handoffs.md)
+explicitly can resubmit the same Matrix transaction while its dispatch remains
+active. Changed text, destination or file content is rejected. File fingerprints cover
 relative paths, display names and byte hashes, not a transient outbox root.
 
 `send_attachments` accepts `id` with `files`. It and `room_messages` expose
