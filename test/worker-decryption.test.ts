@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
+import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from '../src/linked-handoffs.js';
+import { ConversationLinks } from '../src/conversation-links.js';
+import { linkedToolsFixture, bot, peer, shared, owner } from './fixtures/linked-tools.js';
 import { bindExecutorInbox } from '../src/executor-main.js';
 import { executorDecryptionBacklog } from '../src/executor-decryption-backlog.js';
 import { ExecutorQueue } from '../src/executor-queue.js';
@@ -57,6 +60,55 @@ class Client extends MessageMatrixClient {
     if (this.fetchFailure) throw this.fetchFailure;
     return this.rawEvents.get(id) ?? encrypted(id);
   }
+}
+
+for (const mode of ['active', 'removed', 'unlinked', 'replacement']) {
+  test('late decryption reconciles a named handoff after restart with recipient ' + mode, async t => {
+    const f = linkedToolsFixture(t), store = storage(t);
+    const recipient = '@carol:example.com', home = '!carol:example.com';
+    const accounts = [bot, peer, recipient].map(userId => ({ userId, kind: 'codex' as const, name: userId, accessToken: 'test' }));
+    const config = join(f.dir, 'links.json'), defaults = JSON.parse(readFileSync(config, 'utf8'));
+    const state = join(f.dir, 'active.json'), ledger = join(f.dir, 'linked-handoff-ledger.json');
+    const phase = { name: 'check', from: bot, to: recipient, room }, handoff = { dispatch: 'one' };
+    const reload = (status: string) => {
+      const data = structuredClone(defaults);
+      if (status !== 'unlinked') {
+        const session = status === 'replacement' ? 'new-session' : 'demo';
+        f.state.update(JSON.stringify([home, owner, null]), { codex: session });
+        data.agents.push({ bot: recipient, owner, home, session });
+        data.rooms.push({ room, owner, bots: [bot, recipient] });
+      }
+      writeFileSync(config, JSON.stringify(data));
+      const links = new ConversationLinks(config, join(f.dir, 'history.json'), accounts, f.state, owner);
+      const registry = new LinkedHandoffs({ state, participants: [bot, peer], room: shared,
+        phases: status === 'removed' || status === 'unlinked' ? [] : [phase] }, ledger);
+      registry.validateLinks(links, accounts, f.state);
+      return registry;
+    };
+    writeFileSync(ledger, '{}');
+    writeFileSync(state, JSON.stringify({ active: { ...handoff, phase: phase.name } }));
+    const body = 'Ready.', entry = reload('active').reserve(bot, room, recipient, handoff, body);
+    const first = new Client(store);
+    await first.batch(timeline([encrypted()]));
+    assert.deepEqual(JSON.parse(store.readValue(JOURNAL)!), [reference()]);
+    const resumed = new SimpleFsStorageProvider(store.filePath), client = new Client(resumed);
+    const current = reload(mode), target = current.target(recipient), ids: string[] = [];
+    const notices = target && linkedNotices(current, recipient, target, async () => true, id => ids.push(id));
+    if (notices) client.protocol = async (room, event) => notices.receive(room, event);
+    client.events.set('$late', { ...message(), sender: bot, room_id: room,
+      content: { msgtype: 'm.text', body, 'm.mentions': { user_ids: [recipient] }, [LINKED_HANDOFF]: entry.grant } });
+    await client.run();
+    assert.equal(resumed.getSyncToken(), 'next');
+    assert.deepEqual(JSON.parse(resumed.readValue(JOURNAL)!), []);
+    await notices?.flush();
+    const receipt = JSON.parse(readFileSync(ledger, 'utf8'))[entry.grant.id];
+    assert.equal(receipt.event, mode === 'unlinked' ? null : '$late');
+    assert.equal(receipt.pending, undefined);
+    assert.deepEqual(ids, mode === 'active' ? [entry.grant.id] : []);
+    const restored = reload('active');
+    if (mode === 'active') assert.equal(restored.recheck(entry), '$late');
+    else assert.throws(() => restored.recheck(entry));
+  });
 }
 
 test('failed decryptions survive restart and re-enter discovery/inbox before the sync checkpoint', async t => {

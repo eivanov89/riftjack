@@ -4,6 +4,13 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Named handoff routes
+
+Operators can select a [named route](linked-handoffs.md#add-named-routes)
+to send one handoff between linked agents in another room. The operator
+chooses when each message can go out. Removing a route cancels its pending
+notice. A matching event decrypted later can still confirm the room delivery.
+
 ## Executor receipts and capacity
 
 The originating native session can inspect a retired job's archived disposition with `status` or `log`. Archived request IDs remain reserved across restarts and session resets. Run receipts show the effective timeout, and capacity warnings identify journals nearing their limits.
