@@ -1,3 +1,6 @@
+import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
+import { State } from '../src/state.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -61,6 +64,183 @@ class Client extends MessageMatrixClient {
     return this.rawEvents.get(id) ?? encrypted(id);
   }
 }
+
+for (const source of ['history', 'decryption retry', 'timeline retry', 'offline', 'routing retry', 'interrupted batch']) test(
+  source + ' requires launch confirmation only for recovered input', async t => {
+  const store = storage(t);
+  store.setSyncToken('previous');
+  if (source === 'decryption retry' || source === 'timeline retry') store.storeValue(JOURNAL, JSON.stringify([reference()]));
+  const interrupted = source === 'interrupted batch', retry = source === 'routing retry' || interrupted;
+  const inputs = new Map<string, MatrixEvent>(), tokens: string[] = [];
+  class RoutingRetry extends Client {
+    attempts = 0;
+    protected override async requestOnce() {
+      if (this.attempts++ < 3) throw Object.assign(new Error('timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+      return [];
+    }
+    protected override async waitForRetry() {}
+  }
+  const client = new RoutingRetry(store), liveAt = Date.now() + 10_000;
+  const incoming = (id: string) => ({ ...message(id), origin_server_ts: id === '$late' && source === 'offline' ? 1000 : liveAt });
+  const envelope = (id: string) => ({ ...encrypted(id), origin_server_ts: incoming(id).origin_server_ts });
+  client.events.set('$late', incoming('$late'));
+  client.events.set('$live', incoming('$live'));
+  const events = [envelope('$live')];
+  if (source === 'timeline retry' || source === 'offline' || retry) events.unshift(envelope('$late'));
+  client.raw = { ...timeline(events), next_batch: 'next' };
+  if (source === 'history') {
+    client.history = { since: 0, heads: () => ({}), save: () => {} };
+    Object.assign(client.raw.rooms.join[room].timeline, { limited: true, prev_batch: 'earlier' });
+    client.doRequest = (async () => ({ chunk: [envelope('$late')] })) as typeof client.doRequest;
+  }
+  if (retry) {
+    client.stopAfterBatch = false;
+    client.events.set('$later', incoming('$later'));
+    const first = interrupted ? [envelope('$late'), envelope('$later')] : [envelope('$late')];
+    client.raw = { ...timeline(first), next_batch: 'missed' };
+  }
+  const owner = message().sender, state = new State(store.filePath + '.state');
+  const { jobs, launchState } = detachedApproval(t, owner);
+  const results: string[] = [];
+  let failAdmission = interrupted, admission: Promise<void> | undefined;
+  const liveInput = client.trackLiveInputs();
+  const bridge = new Bridge({ botId: '@bot:test', owner, kind: 'codex', state, recoverMessages: true,
+    liveInput,
+    since: 0, timeoutMs: 2000, isAuthorized: sender => sender === owner, isPrivateRoom: async () => {
+      if (failAdmission) { failAdmission = false; throw Error('room unavailable'); }
+      return true;
+    },
+    detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    reply: async () => {}, report: error => { throw error; },
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { codex: 'session' });
+      results.push(await launchState(room, key, signal, hooks));
+      return 'Done';
+    } });
+  client.inbox = async (target, event) => {
+    bridge.capture(target, event);
+    if (interrupted && !admission) {
+      // The inbox completes before asynchronous bridge admission.
+      admission = assert.rejects(bridge.handle(target, event), /room unavailable/);
+      return;
+    }
+    if (interrupted && event.event_id === '$later') {
+      await admission;
+      client.raw = { ...timeline(events), next_batch: 'next' };
+      client.events.set('$late', incoming('$late'));
+      await client.getRoomState(target);
+    }
+    if (source === 'routing retry' && event.event_id === '$late') {
+      tokens.push(store.getSyncToken()!);
+      client.raw = { ...timeline(events), next_batch: 'next' };
+      client.events.set('$late', incoming('$late'));
+      await client.getRoomState(target);
+    }
+    if (!inputs.has(event.event_id)) inputs.set(event.event_id, event);
+    if (retry && inputs.size === 2) client.stop();
+  };
+  await client.run();
+  assert.equal(store.getSyncToken(), 'next');
+  if (source === 'routing retry') {
+    assert.deepEqual(tokens, ['previous', 'previous']);
+    // Quota recovery can reuse the object captured before the failed room check.
+    const first = state.recoverable('@bot:test').find(input => input.event.event_id === '$late')!;
+    assert.notEqual(first.event, inputs.get('$late'));
+    assert.equal(liveInput(first.event), false);
+  }
+  for (const id of ['$live', '$late']) {
+    const event = inputs.get(id)!;
+    assert.ok(event);
+    if (interrupted && id === '$late') {
+      state.queueForQuota('@bot:test', { key: sessionKey(room, event) }, [{room, event, feedback: false}]);
+      await bridge.drainQueued();
+    } else if (source === 'history') {
+      assert.ok(state.enqueue('@bot:test', { room, event, feedback: false }));
+      await bridge.drainQueued();
+    } else await bridge.handle(room, event);
+  }
+  assert.deepEqual(results, ['prepared', 'awaiting_approval']);
+});
+
+for (const timing of ['before admission', 'during execution', 'after checkpoint', 'failed checkpoint']) test(
+  'launch eligibility in a running turn depends on a committed sync: ' + timing, async t => {
+  const store = storage(t), client = new Client(store), owner = message().sender;
+  const state = new State(store.filePath + '.state');
+  let started!: () => void, release!: () => void;
+  const running = new Promise<void>(resolve => { started = resolve; });
+  const interrupted = new Promise<void>(resolve => { release = resolve; });
+  let authorizations = 0;
+  const { jobs, launchState } = detachedApproval(t, owner, {
+    authorize: async () => {
+      if (++authorizations === 2 && timing === 'during execution') { started(); await interrupted; }
+    },
+  });
+  let turn!: Promise<void>, result: string | undefined;
+  const liveInput = client.trackLiveInputs();
+  const bridge = new Bridge({ botId: '@bot:test', owner, kind: 'codex', state, recoverMessages: true,
+    liveInput, since: 0, timeoutMs: 2000,
+    isAuthorized: sender => sender === owner, isPrivateRoom: async () => true,
+    detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    reply: async () => {}, report: error => { throw error; },
+    run: async (_mode, _prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      state.update(key, { codex: 'session' });
+      if (timing !== 'during execution') { started(); await interrupted; }
+      result = await launchState(room, key, signal, hooks);
+      return 'Done';
+    } });
+  const liveAt = Date.now() + 10_000;
+  client.raw = { ...timeline(['$first', '$later'].map(id => ({ ...message(id), origin_server_ts: liveAt }))), next_batch: 'next' };
+  const failed = new Error('inbox unavailable');
+  client.inbox = async (target, event) => {
+    if (event.event_id === '$first') {
+      turn = bridge.handle(target, event);
+    } else {
+      await running;
+      if (timing === 'before admission' || timing === 'during execution') throw failed;
+    }
+  };
+  if (timing === 'failed checkpoint') store.setSyncToken = () => { throw failed; };
+  let error: unknown;
+  client.on('worker.inbox_failure', failure => { error = failure; });
+  await client.run();
+  release();
+  await turn;
+  const committed = timing === 'after checkpoint';
+  assert.equal(error, committed ? undefined : failed);
+  assert.equal(result, committed ? 'prepared' : 'awaiting_approval');
+});
+
+test('only a committed timeline reaction can count as a live answer', async t => {
+  const client = new Client(storage(t)), eligible = client.trackLiveInputs();
+  let answer!: MatrixEvent;
+  client.raw = { ...timeline([{ ...message('$decision', 'm.reaction'), origin_server_ts: Date.now() + 1000 }]), next_batch: 'after' };
+  client.inbox = async (_, event) => { answer = event; assert.equal(eligible(event), false); };
+  await client.run();
+  assert.ok(answer);
+  assert.equal(eligible(answer), true);
+});
+
+test('live input tracking falls back to confirmation at capacity and resets after sync', async t => {
+  const client = new Client(storage(t)), liveAt = Date.now() + 10_000;
+  client.stopAfterBatch = false;
+  const eligible = client.trackLiveInputs();
+  const inputs = new Map<string, MatrixEvent>();
+  const live = (id: string) => ({ ...message(id), origin_server_ts: liveAt });
+  client.raw = { ...timeline(Array.from({ length: 10_001 }, (_, i) => live('$' + i))), next_batch: 'next' };
+  client.inbox = async (_room, event) => {
+    if (event.event_id === '$10000') {
+      inputs.set(event.event_id, event);
+      client.raw = { ...timeline([live('$new')]), next_batch: 'after' };
+    }
+    if (event.event_id === '$new') {
+      inputs.set(event.event_id, event);
+      client.stop();
+    }
+  };
+  await client.run();
+  assert.equal(eligible(inputs.get('$10000')!), false);
+  assert.equal(eligible(inputs.get('$new')!), true);
+});
 
 for (const mode of ['active', 'removed', 'unlinked', 'replacement']) {
   test('late decryption reconciles a named handoff after restart with recipient ' + mode, async t => {

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bridge, NOTICE, RESTART_PROMPT, sessionKey, type MatrixEvent } from '../src/bridge.js';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { State } from '../src/state.js';
 
 const room = '!home:example.com', sender = '@alice:example.com', bot = '@bot:example.com';
@@ -16,7 +17,7 @@ function fixture(t: { after(fn: () => void): void }, options: Partial<Constructo
   const state = new State(join(dir, 'state.json'));
   const key = sessionKey(room, { sender }); state.update(key, { codex: 'session', claude: 'session' });
   const prompts: string[] = [], replies: string[] = [], contexts: MatrixEvent[] = [];
-  const bridge = new Bridge({ botId: bot, owner: sender, kind: 'codex', state, recoverMessages: true,
+  const bridge = new Bridge({ botId: bot, owner: sender, kind: 'codex', state, recoverMessages: true, liveInput: () => true,
     since: 0, timeoutMs: 10_000, isAuthorized: user => user === sender, isPrivateRoom: async () => true,
     run: async (_mode, prompt) => { prompts.push(prompt); return 'NO_REPLY'; },
     reply: async (_room, _event, text) => { replies.push(text); }, report: () => {},
@@ -49,6 +50,49 @@ test('recovering an unfinished human message consumes the notice without a secon
   assert.equal(f.prompts.length, 1); assert.match(f.prompts[0], /continue/);
   assert.ok(f.prompts[0].endsWith(RESTART_PROMPT));
   assert.equal(f.contexts[0].content?.[NOTICE], undefined);
+});
+
+test('a restart instruction merged into a human turn carries no standing grant', async t => {
+  const outcomes: string[] = [], inputs: string[] = [];
+  const denied = gate();
+  let prompts = 0;
+  const { jobs, launchState } = detachedApproval(t, sender, {
+    notify: denied.resolve, send: async () => { prompts++; },
+  });
+  const f = fixture(t, { detachedJobs: jobs, detached: async () => assert.fail('Expected a durable operation'),
+    run: async (_mode, prompt, key, signal, _sender, _files, _interact, _publish, hooks) => {
+      inputs.push(prompt);
+      outcomes.push(await launchState(room, key, signal, hooks));
+      return 'Done';
+    } });
+  await f.bridge.handle(room, event());
+  assert.ok(inputs[0].includes(RESTART_PROMPT));
+  assert.deepEqual(outcomes, ['awaiting_approval']);
+  await f.bridge.handle(room, event('$deny', '!deny'));
+  await denied.promise;
+  await f.bridge.handle(room, event('$next'));
+  assert.deepEqual(outcomes, ['awaiting_approval', 'prepared']);
+  assert.equal(prompts, 1);
+});
+
+for (const ready of [true, false]) test('a handoff consumes the restart notice only on submission, ready=' + ready, async t => {
+  const prompts: string[] = [];
+  let canSubmit = true, admitted = 0;
+  const f = fixture(t, { run: async (_mode, prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+    if (!prompts.length) canSubmit = ready;
+    hooks!.submittingInput!();
+    prompts.push(prompt);
+    return 'NO_REPLY';
+  } });
+  const handoff = event('$handoff', 'Review finished');
+  handoff.content![NOTICE] = 'background';
+  await f.bridge.resumeBackground(room, handoff, 'session', () => { admitted++; }, () => canSubmit, undefined, 'start');
+  assert.equal(admitted, ready ? 1 : 0);
+  assert.equal(prompts.length, admitted);
+  await f.bridge.resumeRestart();
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].includes('Review finished'), ready);
+  assert.ok(prompts[0].endsWith(RESTART_PROMPT));
 });
 
 test('background result gets the pending restart notice instead of a separate turn', async t => {

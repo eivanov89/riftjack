@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { detachedApproval } from './fixtures/detached-approval.js';
 import { AGENT_TRIGGER, Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
 import { isPrivateRoom } from '../src/private-room.js';
 import { State } from '../src/state.js';
@@ -78,6 +79,33 @@ test('manager accepts avatar names and reports target errors before downloading 
   assert.match(f.replies.at(-1)!, /Several bots.*full Matrix ID/);
   assert.equal(downloads, 2);
   assert.equal(f.calls.length, 2);
+});
+
+for (const method of ['!answer', 'reaction']) test(
+  'only a live owner response preserves the detached launch grant: ' + method, async t => {
+  const room = '!dm:test', owner = '@owner:test';
+  for (const live of [true, false]) {
+    const ready = gate();
+    const { jobs, launchState } = detachedApproval(t, owner);
+    let answer: object | undefined, state: string | undefined;
+    const f = fixture(t, 'codex', async (_mode, _prompt, key, signal, _sender, _files, interact, _publish, hooks) => {
+      f.state.update(key, { codex: 'session' });
+      answer = await interact!({ text: 'Which check?', answer: check => ({ check }), approve: { check: 'version' }, deny: {} }, signal);
+      state = await launchState(room, key, signal, hooks);
+      return 'Done';
+    }, true, {
+      liveInput: input => input.event_id !== '$invalid' && (input.event_id !== '$answer' || live),
+      confirmation: async (_room, _event, _text, controls) => { controls.bind('$question'); ready.release(); },
+      detachedJobs: jobs, detached: async () => assert.fail('Expected durable preparation'),
+    });
+    const task = f.bridge.handle(room, event('Run a check'));
+    await ready.promise;
+    await f.bridge.handle(room, event('!approve deadbeef0000', '$invalid'));
+    await f.bridge.handle(room, method === '!answer' ? event('!answer version', '$answer') : reaction('$question', '✅', '$answer'));
+    await task;
+    assert.deepEqual(answer, { check: 'version' });
+    assert.equal(state, live ? 'prepared' : 'awaiting_approval');
+  }
 });
 
 test('reaction approvals scope to the sender, room and bound threaded request, once only', async t => {

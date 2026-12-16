@@ -196,8 +196,16 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
         continue;
       }
       await this.storageProvider.setSyncToken(batch.next_batch);
+      this.syncCommitted();
       token = batch.next_batch;
     }
+  }
+
+  protected syncCommitted() {}
+
+  protected awaitingDecryption(room: string, id: string) {
+    // A key can arrive before either a journal retry or a second timeline delivery.
+    return !!this.failures?.some(item => item.room === room && item.event === id);
   }
 
   private async admit(type: string, ...args: any[]) {

@@ -2,11 +2,29 @@ import { loadDrawioConfig } from './drawio.js';
 import { compactionFiles } from './compaction-files.js';
 import { realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { MAX_ARGUMENTS, MAX_ARGUMENT_LENGTH, validCommandArgv } from './command-argv.js';
 import { loadTunnelConfig } from './ssh-tunnel.js';
 import { loadFetchConfig } from './fetch.js';
 import { optionalAudioConfig } from './audio-transcription.js';
 import { codexNetworkDomains } from './codex-network.js';
 import type { MatrixHttpVersion } from './matrix-transport.js';
+
+export type DetachedApprovalPolicy = { owner: string; prefixes: string[][] };
+
+const matrixUserId = /^@[^\s:]+:[^\s]+$/;
+function detachedApprovalByBot(raw: string | undefined, owner: string) {
+  const policies = new Map<string, DetachedApprovalPolicy>();
+  if (!raw?.trim()) return policies;
+  const message = `DETACHED_AUTO_APPROVE_ARGV must be a JSON object mapping full Matrix bot IDs to arrays of argv prefixes. Each prefix must start with an absolute executable and contain 1–${MAX_ARGUMENTS} entries of at most ${MAX_ARGUMENT_LENGTH} characters each.`;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw new Error(message); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message);
+  for (const [botId, prefixes] of Object.entries(value)) {
+    if (!matrixUserId.test(botId) || !Array.isArray(prefixes) || !prefixes.every(validCommandArgv)) throw new Error(message);
+    policies.set(botId, { owner, prefixes });
+  }
+  return policies;
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const required = (name: string) => {
@@ -26,7 +44,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('SYNAPSE_ADMIN_URL must use HTTPS, or HTTP on loopback for an SSH tunnel, without credentials, query, or fragment.');
   }
   const owner = required('MATRIX_OWNER_ID');
-  if (!/^@[^\s:]+:[^\s]+$/.test(owner)) throw new Error('MATRIX_OWNER_ID must be your full Matrix user ID.');
+  if (!matrixUserId.test(owner)) throw new Error('MATRIX_OWNER_ID must be your full Matrix user ID.');
   const workspace = realpathSync(resolve(required('RIFTJACK_WORKSPACE')));
   if (!statSync(workspace).isDirectory()) throw new Error('RIFTJACK_WORKSPACE must be a directory.');
   const sandbox = env.CODEX_SANDBOX?.trim() || 'workspace-write';
@@ -87,6 +105,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     adminUrl: adminUrl.toString().replace(/\/$/, ''),
     sshTunnel: loadTunnelConfig(env, adminUrl),
     owner,
+    detachedApprovalByBot: detachedApprovalByBot(env.DETACHED_AUTO_APPROVE_ARGV, owner),
     registrationSecret: env.SYNAPSE_REGISTRATION_SHARED_SECRET?.trim(),
     adminToken: env.SYNAPSE_ADMIN_TOKEN?.trim(),
     codexModel: env.CODEX_MODEL?.trim() || undefined,

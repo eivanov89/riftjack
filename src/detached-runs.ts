@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { digest, processes, same, save, failureDetails, type ProcessIdentity } from '../scripts/detached-runner.mjs';
 import { PublicError, safeErrorSummary } from './errors.js';
 import { confirmationDetails } from './confirmation-format.js';
+import type { Config, DetachedApprovalPolicy } from './config.js';
+import { validCommandArgv } from './command-argv.js';
 import type { Interact } from './interactions.js';
 import type { BackgroundTarget } from './background-tasks.js';
 
@@ -42,7 +44,12 @@ export class DetachedRuns {
   private runs: Run[];
   private pending = 0;
   private workspace: string;
-  constructor(private directory: string, workspace: string, private hooks: Hooks) {
+  get hasApprovalPolicy() { return !!this.approvalPolicy?.prefixes.length; }
+  static forBot(config: Config, botId: string, hooks: Hooks) {
+    const directory = join(config.workspace, '.riftjack', 'runs', digest(botId));
+    return new DetachedRuns(directory, config.workspace, hooks, config.detachedApprovalByBot.get(botId));
+  }
+  constructor(private directory: string, workspace: string, private hooks: Hooks, private approvalPolicy?: DetachedApprovalPolicy) {
     this.workspace = realpathSync(workspace);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     // State must be reachable through the same workspace sandbox as the launch.
@@ -186,7 +193,7 @@ export class DetachedRuns {
       run.notified = notification; this.persist();
     }
   }
-  async action(input: unknown, target: BackgroundTarget, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>) {
+  async action(input: unknown, target: BackgroundTarget, signal: AbortSignal, interact: Interact, authorize: () => Promise<void>, requestedBy?: string) {
     signal.throwIfAborted();
     if (!object(input)) throw new PublicError('Supply a detached run action.');
     const visible = (r: Run) => visibleTo(r, target);
@@ -229,8 +236,7 @@ export class DetachedRuns {
         ...(input.action === 'stop' && { stop_requested: true, note: 'Only the live supervisor can stop its observed processes. A request is not proof that they stopped; lost requires manual inspection.' }) });
     }
     if (input.action !== 'start' || Object.keys(input).some(k => !['action', 'label', 'cwd', 'argv', 'env', 'timeout_seconds', 'snapshot_args'].includes(k)) ||
-      !text(input.label, 160) || !text(input.cwd, 4096) || !Array.isArray(input.argv) || input.argv.length < 1 || input.argv.length > 128 ||
-      !input.argv.every(x => typeof x === 'string' && x.length <= 8192 && !x.includes('\0')) || !isAbsolute(input.argv[0]) ||
+      !text(input.label, 160) || !text(input.cwd, 4096) || !validCommandArgv(input.argv) ||
       JSON.stringify(input).length > 32_000) throw new PublicError('Use start with label, workspace cwd and argv beginning with an absolute executable. No implicit shell.');
     const timeout = input.timeout_seconds ?? 3600;
     if (!Number.isSafeInteger(timeout) || (timeout as number) < 1 || (timeout as number) > 604800) throw new PublicError('timeout_seconds must be 1–604800.');
@@ -252,21 +258,25 @@ export class DetachedRuns {
     }).length >= 2) throw new PublicError('Two runs are already active or uncertain. Inspect them; use close with inspection evidence for lost runs whose processes have ended.');
     this.pending++;
     try {
-      const approved = {}, declined = {};
-      const result = await interact({ ...confirmationDetails([
-        { label: 'Detached command', value: JSON.stringify(input.argv) }, { label: 'Working directory', value: cwd },
-        { label: 'Environment overrides', value: JSON.stringify(env) }, { label: 'Maximum runtime', value: `${timeout} seconds` },
-        { label: 'Launch validity', value: '24 hours after this approval. Waiting for result delivery or ordinary command approval uses this time; it does not renew the deadline.' },
-        { label: 'Script snapshots', value: JSON.stringify(snapshots.map(s => ({ argument: s.index, file: s.original, sha256: digest(s.bytes) }))) },
-        { value: 'This process is intended to survive this turn and connector restarts. Approval prepares one launch; execute the returned argv through the ordinary command tool with its existing sandbox and approval checks. Dependencies and the working directory are not frozen. Logs retain at most 1 MiB. No saved permission is created.' },
-      ]), approve: approved, deny: declined }, signal);
-      signal.throwIfAborted();
-      if (result === declined) return JSON.stringify({ status: 'declined' });
-      if (result !== approved) throw new PublicError('No launch approval was established.');
+      const argv = [...input.argv];
+      const hostApproved = requestedBy === target.sender && this.approvalPolicy?.owner === target.sender && Object.keys(env).length === 0 &&
+        snapshots.length === 0 && this.approvalPolicy.prefixes.some(prefix => prefix.every((arg, i) => argv[i] === arg));
+      if (!hostApproved) {
+        const approved = {}, declined = {};
+        const result = await interact({ ...confirmationDetails([
+          { label: 'Detached command', value: JSON.stringify(input.argv) }, { label: 'Working directory', value: cwd },
+          { label: 'Environment overrides', value: JSON.stringify(env) }, { label: 'Maximum runtime', value: `${timeout} seconds` },
+          { label: 'Launch validity', value: '24 hours after this approval. Waiting for result delivery or ordinary command approval uses this time; it does not renew the deadline.' },
+          { label: 'Script snapshots', value: JSON.stringify(snapshots.map(s => ({ argument: s.index, file: s.original, sha256: digest(s.bytes) }))) },
+          { value: 'This process is intended to survive this turn and connector restarts. Approval prepares one launch; execute the returned argv through the ordinary command tool with its existing sandbox and approval checks. Dependencies and the working directory are not frozen. Logs retain at most 1 MiB. No saved permission is created.' },
+        ]), approve: approved, deny: declined }, signal);
+        signal.throwIfAborted();
+        if (result === declined) return JSON.stringify({ status: 'declined' });
+        if (result !== approved) throw new PublicError('No launch approval was established.');
+      }
       await authorize(); signal.throwIfAborted();
       const id = randomUUID(), directory = join(this.directory, id);
       mkdirSync(directory, { mode: 0o700 });
-      const argv = [...input.argv] as string[];
       const copied = snapshots.map(s => {
         const path = join(directory, `script-${s.index}-${basename(s.original)}`);
         writeFileSync(path, s.bytes, { mode: 0o700, flag: 'wx' }); argv[s.index] = path;
@@ -283,7 +293,7 @@ export class DetachedRuns {
       this.runs.push(run);
       try { this.persist(); }
       catch (error) { this.runs.pop(); throw error; }
-      return JSON.stringify({ id, status: 'prepared', launch_by: new Date(launchBy).toISOString(),
+      return JSON.stringify({ id, status: 'prepared', approval_source: hostApproved ? 'host_policy' : 'matrix', launch_by: new Date(launchBy).toISOString(),
         launch_argv: [process.execPath, launcher, directory, run.sha256],
         note: 'Not started yet. Invoke this argv once through the ordinary command tool. Do not bypass its sandbox or approvals. Then inspect status. Completion observation is already registered; no separate watch is needed.' });
     } finally { this.pending--; }

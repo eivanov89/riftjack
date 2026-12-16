@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Host-approved detached launches
+
+Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes for individual Matrix bot IDs. A matching owner request can prepare a launch directly. Unlisted bots, environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
+
 ## Named handoff routes
 
 Operators can select a [named route](linked-handoffs.md#add-named-routes)
