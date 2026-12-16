@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -28,8 +29,7 @@ export class RunJournal {
       : { ...e, outcome: 'interrupted', updated: Math.max(e.updated, Date.now()) }));
   }
   private save(entries: Entry[]) {
-    writeFileSync(this.file + '.tmp', JSON.stringify({ version: 1, entries }), { mode: 0o600 });
-    renameSync(this.file + '.tmp', this.file);
+    saveState(this.file, JSON.stringify({ version: 1, entries }));
     this.entries = entries;
   }
   begin(key: string, event: string): string {

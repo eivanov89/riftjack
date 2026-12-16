@@ -1,3 +1,4 @@
+import { criticalWrite } from './disk-ballast.js';
 import { saveJson } from '../scripts/executor-storage.mjs';
 import type { ExecutorRoute } from './executor-clients.js';
 import { describeConditions, prepareConditions, validWatchConditions, observeConditions, watchInterval, conditionKey, probeProcess, type WatchConditions, type ProcessProbe, type Observation } from './watch-conditions.js';
@@ -138,7 +139,7 @@ export class BackgroundTasks {
   private save(watches?: Watch[], notified?: string[], unacknowledgedHandoffs?: string[]) {
     // A staged queue replaces the live one only after the directory flush.
     // Ordinary checkpoints, including delivery completion, cannot roll back.
-    saveJson(this.path, this.journal(watches, notified, unacknowledgedHandoffs), watches && this.journal());
+    criticalWrite(() => saveJson(this.path, this.journal(watches, notified, unacknowledgedHandoffs), watches && this.journal()));
   }
   // Admission callbacks run before execution or sending. If their durable write
   // fails, restore the same object held by readiness/cancellation callbacks so
@@ -148,7 +149,7 @@ export class BackgroundTasks {
     try {
       update();
       const previous = this.watches.map(w => w === watch ? before : w);
-      saveJson(this.path, this.journal(), this.journal(previous));
+      criticalWrite(() => saveJson(this.path, this.journal(), this.journal(previous)));
     }
     catch (error) {
       for (const key of Object.keys(watch)) Reflect.deleteProperty(watch, key);

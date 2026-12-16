@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PublicError } from './errors.js';
@@ -17,8 +18,7 @@ export class RestartNotice {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     const { botId, roomId, sender, eventId, threadId } = target || {};
     // A new transaction ID is required: the previous notice may already have been delivered.
-    writeFileSync(`${this.file}.tmp`, JSON.stringify({ botId, roomId, sender, eventId, threadId, transactionId: `restart-${randomUUID()}`, rollback }), { mode: 0o600 });
-    renameSync(`${this.file}.tmp`, this.file);
+    saveState(this.file, JSON.stringify({ botId, roomId, sender, eventId, threadId, transactionId: `restart-${randomUUID()}`, rollback }));
   }
 
   read(): Notice | undefined {

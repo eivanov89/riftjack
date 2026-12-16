@@ -1,3 +1,4 @@
+import { criticalWrite } from './disk-ballast.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, openSync, closeSync, readSync, fstatSync, constants } from 'node:fs';
 import { isAbsolute, join, relative, resolve, basename } from 'node:path';
@@ -69,7 +70,7 @@ export class DetachedRuns {
     if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new PublicError('Use paths inside this bot workspace.');
     return path;
   }
-  private persist() { save(join(this.directory, 'index.json'), { version: 1, runs: this.runs }); }
+  private persist() { criticalWrite(() => save(join(this.directory, 'index.json'), { version: 1, runs: this.runs })); }
   private archiveCompleted() {
     if (this.runs.length < 80) return;
     const completed = this.runs.filter(r => {

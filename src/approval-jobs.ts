@@ -1,5 +1,6 @@
+import { saveState } from './disk-ballast.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Interactions, type Interaction, type Interact, type ReactionControls, type PendingConfirmation } from './interactions.js';
 import { markdownText } from './manager-format.js';
@@ -60,8 +61,7 @@ export class ApprovalJobs {
   }
   private save() {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, jobs: this.jobs }), { mode: 0o600 });
-    renameSync(this.path + '.tmp', this.path);
+    saveState(this.path, JSON.stringify({ version: 1, jobs: this.jobs }));
   }
   private async authorize(live: Live) {
     if (Date.now() >= live.job.expires) this.cancelOne(live.job.id, 'expired', false);

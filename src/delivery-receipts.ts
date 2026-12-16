@@ -1,5 +1,6 @@
+import { saveState } from './disk-ballast.js';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { PublicError, errorMessage } from './errors.js';
 import type { BackgroundTarget } from './background-tasks.js';
@@ -51,7 +52,7 @@ export class DeliveryReceipts {
       if (existsSync(file)) {
         if (readFileSync(file, 'utf8') !== bytes) throw new Error('Archived receipt differs; retain the active index for inspection.');
       } else {
-        writeFileSync(file + '.tmp', bytes, { mode: 0o600 }); renameSync(file + '.tmp', file);
+        saveState(file, bytes);
       }
     }
     const previous = this.records;
@@ -60,8 +61,7 @@ export class DeliveryReceipts {
   }
   private save() {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, records: this.records }), { mode: 0o600 });
-    renameSync(this.path + '.tmp', this.path);
+    saveState(this.path, JSON.stringify({ version: 1, records: this.records }));
     this.unsaved.clear();
   }
   scoped(scope: BackgroundTarget, kind: 'attachments' | 'rooms'): ScopedReceipts {

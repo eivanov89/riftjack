@@ -137,6 +137,7 @@ account, model or organization restrictions may prevent auto mode from starting.
 | `SYNAPSE_REGISTRATION_SHARED_SECRET` | Synapse registration shared secret | No shared-secret registration |
 | `RIFTJACK_WORKSPACE` | Existing local directory, absolute or relative path | Required |
 | `DATA_DIR` | Local directory path for instance state | `./data` |
+| `DISK_BALLAST_MIB` | [Emergency disk space](operations.md#disk-ballast) in MiB per connector, integer 0–4096. Zero disables ballast and removes its chunks at startup. | `256` |
 | `TASK_TIMEOUT_SECONDS` | 1–86400 seconds, representable as whole milliseconds; includes confirmation waits | `86400` |
 | `TURN_COMPLETION_REACTIONS` | `true`, `false` | `true` |
 | `OWNER_DIAGNOSTIC_SUMMARIES` | `true`, `false` | `true`. Set `false` to keep aggregated background error reports in the host logs. Task reports, audio configuration warnings, and restart notices use their own delivery paths. |

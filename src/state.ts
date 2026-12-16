@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { EngineReport } from './bot-status.js';
 import type { CheckpointState } from './context-checkpoints.js';
@@ -44,7 +45,10 @@ export class State {
   }
   roomHeads(bot: string): Record<string, string> { return { ...this.data.roomHeads?.[bot] }; }
   saveRoomHeads(bot: string, heads: Record<string, string>) {
-    (this.data.roomHeads ??= {})[bot] = heads; this.save();
+    const current = this.roomHeads(bot);
+    if (Object.keys(current).length === Object.keys(heads).length &&
+        Object.entries(heads).every(([room, id]) => current[room] === id)) return;
+    (this.data.roomHeads ??= {})[bot] = { ...heads }; this.save();
   }
   rememberMessage(bot: string, message: Pending): void {
     const id = message.event.event_id;
@@ -229,8 +233,7 @@ export class State {
   private save() {
     try {
       const serialized = JSON.stringify(this.data);
-      writeFileSync(`${this.file}.tmp`, serialized, { mode: 0o600 });
-      renameSync(`${this.file}.tmp`, this.file);
+      saveState(this.file, serialized);
       this.committed = serialized;
     } catch (error) {
       // Failed claims/dequeues must remain retryable. A later successful save

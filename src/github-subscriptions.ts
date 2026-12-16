@@ -1,8 +1,9 @@
+import { saveState } from './disk-ballast.js';
 import { MAX_GITHUB_PR_SELECTIONS, MAX_GITHUB_SUBSCRIPTIONS, DEFAULT_GITHUB_POLL_SECONDS } from './github-limits.js';
 import { GitHubRateLimit } from './github-rate-limit.js';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
 import timers from 'node:timers/promises';
 import { PublicError, errorMessage, safeErrorSummary } from './errors.js';
@@ -179,8 +180,7 @@ export class GitHubSubscriptions {
   }
   private allowed(s: Subscription) { return !!this.policy?.repositories.includes(s.repository.toLowerCase()); }
   private save() {
-    writeFileSync(this.path + '.tmp', JSON.stringify({ version: 1, subscriptions: this.items }), { mode: 0o600 });
-    renameSync(this.path + '.tmp', this.path);
+    saveState(this.path, JSON.stringify({ version: 1, subscriptions: this.items }));
   }
   private describe(s: Subscription) {
     return { id: s.id, repository: s.repository, pull_requests: s.pull_requests, events: s.events, interval_seconds: s.interval_seconds,

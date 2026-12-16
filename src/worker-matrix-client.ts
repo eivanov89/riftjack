@@ -1,3 +1,4 @@
+import { waitForSpace } from './disk-ballast.js';
 import { EncryptedRoomEvent } from '@vector-im/matrix-bot-sdk';
 import { RateLimitedMatrixClient } from './rate-limited-matrix-client.js';
 
@@ -186,6 +187,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
       try {
         await this.processSync(batch, (type, ...args) => this.admit(type, ...args));
       } catch (error) {
+        if (await waitForSpace(error, () => this.syncStopped, ms => this.waitForRetry(ms))) continue;
         if (this.retryDecryption && error instanceof DecryptionJournalFull) {
           // Keep the sync token. The next pass rotates to another batch of
           // old references, even when the first batch could not free a slot.
@@ -195,7 +197,15 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
         await this.waitForRetry(5000 + Math.random() * 10000);
         continue;
       }
-      await this.storageProvider.setSyncToken(batch.next_batch);
+      // Admission already finished. Retry just the checkpoint, never the
+      // admitted actions, when space runs out at this boundary.
+      for (;;) {
+        try { await this.storageProvider.setSyncToken(batch.next_batch); break; }
+        catch (error) {
+          if (!await waitForSpace(error, () => this.syncStopped, ms => this.waitForRetry(ms))) throw error;
+          if (this.syncStopped) return;
+        }
+      }
       this.syncCommitted();
       token = batch.next_batch;
     }

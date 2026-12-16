@@ -1,3 +1,4 @@
+import { criticalWrite } from './disk-ballast.js';
 import { deliveryId } from './delivery-receipts.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -199,16 +200,18 @@ export class LinkedHandoffs {
 
   private save(records: Record<string, Receipt>) {
     const ledger = realpathSync.native(this.ledger), temp = ledger + '.' + randomUUID() + '.tmp';
-    const fd = openSync(temp, 'wx', 0o600);
-    try {
-      try { writeFileSync(fd, JSON.stringify(records)); fsyncSync(fd); } finally { closeSync(fd); }
-      renameSync(temp, ledger);
-    } catch (error) {
-      rmSync(temp, { force: true });
-      throw error;
-    }
+    criticalWrite(() => {
+      const fd = openSync(temp, 'wx', 0o600);
+      try {
+        try { writeFileSync(fd, JSON.stringify(records)); fsyncSync(fd); } finally { closeSync(fd); }
+        renameSync(temp, ledger);
+      } catch (error) {
+        rmSync(temp, { force: true });
+        throw error;
+      }
+    });
     this.pendingRecipients = undefined;
-    syncDirectory(dirname(ledger));
+    criticalWrite(() => syncDirectory(dirname(ledger)));
     this.indexPending(records);
   }
 

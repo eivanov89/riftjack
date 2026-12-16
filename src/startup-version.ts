@@ -1,5 +1,6 @@
+import { saveState } from './disk-ballast.js';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, renameSync, mkdirSync, realpathSync, openSync, readSync, closeSync } from 'node:fs';
+import { readFileSync, mkdirSync, realpathSync, openSync, readSync, closeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -98,7 +99,6 @@ export class StartupVersion {
   ready(): void {
     if (!this.current || !isRevision(this.current.revision)) return;
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(`${this.file}.tmp`, JSON.stringify(this.current) + '\n', { mode: 0o600 });
-    renameSync(`${this.file}.tmp`, this.file);
+    saveState(this.file, JSON.stringify(this.current) + '\n');
   }
 }

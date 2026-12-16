@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { MatrixClient } from '@vector-im/matrix-bot-sdk';
 import { PublicError } from './errors.js';
@@ -26,8 +27,7 @@ export class BotInvitations {
   private save(key: string, record: Record) {
     const next = new Map(this.records); next.set(key, record);
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(this.file + '.tmp', JSON.stringify({ version: 1, entries: [...next.values()] }, null, 2), { mode: 0o600 });
-    renameSync(this.file + '.tmp', this.file); this.records = next;
+    saveState(this.file, JSON.stringify({ version: 1, entries: [...next.values()] }, null, 2)); this.records = next;
   }
   ensure(botId: string, userId: string, client: Client, authorized: () => boolean, signal: AbortSignal): Promise<InvitationStatus> {
     const key = JSON.stringify([botId, userId]);

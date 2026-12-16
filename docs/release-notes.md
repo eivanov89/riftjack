@@ -4,6 +4,13 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Disk ballast
+
+Riftjack reserves up to 256 MiB per connector for critical writes. When
+the disk fills, it releases one chunk and retries the failed write once.
+The initial owner receives private warnings and a recovery notice. Set
+`DISK_BALLAST_MIB=0` to disable it. See [disk ballast](operations.md#disk-ballast).
+
 ## Host-approved detached launches
 
 Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes for individual Matrix bot IDs. A matching owner request can prepare a launch directly. Unlisted bots, environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.

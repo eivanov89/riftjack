@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { PublicError } from './accounts.js';
 import type { Mode } from './bridge.js';
@@ -45,9 +46,8 @@ export class Access {
   private copyBots() { return new Map([...this.bots].map(([bot, ids]) => [bot, new Set(ids)])); }
   private save(users: Set<string>, bots: Map<string, Set<string>>) {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(`${this.file}.tmp`, JSON.stringify({ version: 1, users: [...users].sort(),
-      bots: Object.fromEntries([...bots].filter(([, ids]) => ids.size).map(([bot, ids]) => [bot, [...ids].sort()])) }, null, 2), { mode: 0o600 });
-    renameSync(`${this.file}.tmp`, this.file);
+    saveState(this.file, JSON.stringify({ version: 1, users: [...users].sort(),
+      bots: Object.fromEntries([...bots].filter(([, ids]) => ids.size).map(([bot, ids]) => [bot, [...ids].sort()])) }, null, 2));
     this.users = users; this.bots = bots;
   }
 }

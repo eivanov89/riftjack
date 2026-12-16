@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { saveState } from './disk-ballast.js';
+import { existsSync, readFileSync } from 'node:fs';
 import { Marked, type Token, type Tokens } from 'marked';
 import { markdownText } from './manager-format.js';
 import type { Account } from './accounts.js';
@@ -493,8 +494,7 @@ export class ConversationLinks {
   private saveHistory() {
     try {
       const committed = JSON.stringify({ ...this.history, [CREDITS_KEY]: this.credits, [PEERS_KEY]: this.discovered });
-      writeFileSync(this.historyFile + '.tmp', committed, { mode: 0o600 });
-      renameSync(this.historyFile + '.tmp', this.historyFile);
+      saveState(this.historyFile, committed);
       this.committed = committed;
     } catch (error) {
       // A failed observation or consumed grant must remain retryable, and must

@@ -30,7 +30,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { botStatus } from './bot-status.js';
 import { requestPublish } from './publish.js';
-import { MatrixClient, SimpleFsStorageProvider, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
+import { MatrixStorage } from './matrix-storage.js';
+import { configureBallast, DiskBallast } from './disk-ballast.js';
+import { MatrixClient, RustSdkCryptoStorageProvider, LogService, LogLevel } from '@vector-im/matrix-bot-sdk';
 import { StoreType } from '@matrix-org/matrix-sdk-crypto-nodejs';
 import { loadConfig, type Config } from './config.js';
 import { State } from './state.js';
@@ -190,6 +192,12 @@ async function main() {
   }
   if (!accounts.list().length) throw new PublicError('No bot accounts configured. Run bootstrap:codex, bootstrap:claude, bootstrap:pi or bootstrap:grok first (see README).');
 
+  const ballast = new DiskBallast(config.dataDir, config.diskBallastMiB);
+  configureBallast(ballast);
+  void ballast.maintain();
+  const ballastTimer = setInterval(() => void ballast.maintain(), 30_000);
+  ballastTimer.unref();
+
   LogService.setLevel(LogLevel.WARN);
   LogService.setLogger(matrixSdkLogger());
   const state = new State(join(config.dataDir, 'sessions.json'));
@@ -197,7 +205,8 @@ async function main() {
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
   handoffs?.validateLinks(links, accounts.list(), state);
   const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
-  const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
+  type StartedClient = { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> };
+  const clients = new Map<string, StartedClient>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
   const discoveries = new Map<string, PeerDiscovery>();
@@ -233,21 +242,26 @@ async function main() {
     configureOwnerDiagnostics((error, context) => diagnosticDelivery.record(error, context),
       (error, context) => diagnosticDelivery.observeDeliveryRequest(error, context));
   }
+  const sendToOwner = async (send: (started: StartedClient, room: string) => Promise<void>) => {
+    const targets = accounts.list().sort((a, b) => Number(b.kind === 'manager') - Number(a.kind === 'manager'));
+    for (const account of targets) {
+      const started = clients.get(account.userId);
+      const room = links.agent(account.userId)?.home ?? account.roomId;
+      if (!started || !room) continue;
+      try { if (!await started.strictDM(room, access.owner)) continue; }
+      catch (error) { diagnostics(error, 'diagnostics.access', account.userId); continue; }
+      if (stopping || restart.pending) return false;
+      await send(started, room);
+      return true;
+    }
+    return false;
+  };
   const diagnosticTimer = setInterval(() => {
     if (stopping || starting) return;
-    void diagnosticDelivery.flush(async report => {
-      const targets = accounts.list().sort((a, b) => Number(b.kind === 'manager') - Number(a.kind === 'manager'));
-      for (const account of targets) {
-        const started = clients.get(account.userId);
-        const room = links.agent(account.userId)?.home ?? account.roomId;
-        if (!started || !room) continue;
-        try { if (!await started.strictDM(room, access.owner)) continue; }
-        catch (error) { diagnostics(error, 'diagnostics.access', account.userId); continue; }
-        await started.ownerDiagnostics.send(report, room);
-        return true;
-      }
-      return false;
-    });
+    void ballast.deliver(body => sendToOwner(async (started, room) => {
+      await started.client.sendMessage(room, { msgtype: 'm.notice', body, 'm.mentions': {}, [SERVICE]: true });
+    })).catch(error => diagnostics(error, 'ballast.notify'));
+    void diagnosticDelivery.flush(report => sendToOwner((started, room) => started.ownerDiagnostics.send(report, room)));
   }, 5000);
   diagnosticTimer.unref();
   const shutdown = (code: number, interruptTurns = false) => {
@@ -257,6 +271,7 @@ async function main() {
     retryTimers.clear();
     clearInterval(restartNoticeTimer);
     clearInterval(diagnosticTimer);
+    clearInterval(ballastTimer);
     configureOwnerDiagnostics(undefined);
     clearInterval(workerTimer); clearInterval(discoveryTimer);
     clearInterval(backlogTimer); clearInterval(backgroundTimer); clearInterval(githubTimer); githubLifetime.abort();
@@ -356,7 +371,7 @@ async function main() {
     const github = background ? new GitHubSubscriptions(join(dir, 'github-subscriptions.json'), githubPolicy, background,
       githubPolicy ? githubReader(githubPolicy) : undefined) : undefined;
     const journal = account.kind === 'codex' || account.kind === 'claude' ? new RunJournal(join(dir, 'run-journal.json')) : undefined;
-    const storage = new SimpleFsStorageProvider(join(dir, 'matrix.json'));
+    const storage = new MatrixStorage(join(dir, 'matrix.json'));
     const crypto = new RustSdkCryptoStorageProvider(join(dir, 'crypto'), StoreType.Sqlite);
     if (account.kind === 'grok' && !config.workerPort) throw new PublicError('Set WORKER_PORT to enable the Grok worker connection.');
     const recoverMessages = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi';

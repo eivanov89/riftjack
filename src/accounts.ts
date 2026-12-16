@@ -1,6 +1,7 @@
+import { saveState } from './disk-ballast.js';
 import { type EngineSettings, validateEngineSettings } from './engine-settings.js';
 import { createHmac, randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Config } from './config.js';
 import type { Mode } from './bridge.js';
@@ -42,8 +43,7 @@ export class Accounts {
   }
   private save(updated: Account[]) {
     mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(`${this.file}.tmp`, JSON.stringify(updated, null, 2), { mode: 0o600 });
-    renameSync(`${this.file}.tmp`, this.file);
+    saveState(this.file, JSON.stringify(updated, null, 2));
     this.accounts = updated;
   }
 }

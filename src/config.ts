@@ -79,6 +79,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 86_400_000) {
     throw new Error('TASK_TIMEOUT_SECONDS must be between 1 and 86400.');
   }
+  const rawBallast = env.DISK_BALLAST_MIB?.trim() || '256';
+  const diskBallastMiB = Number(rawBallast);
+  if (!/^[0-9]+$/.test(rawBallast) || diskBallastMiB > 4096) {
+    throw new Error('DISK_BALLAST_MIB must be a whole number from 0 to 4096.');
+  }
   const maxMediaBytes = Number(env.MAX_MEDIA_BYTES || '536870912');
   if (!Number.isSafeInteger(maxMediaBytes) || maxMediaBytes < 1 || maxMediaBytes > 536_870_912) {
     throw new Error('MAX_MEDIA_BYTES must be between 1 and 536870912 (512 MiB).');
@@ -133,6 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     timeoutMs,
     turnCompletionReactions: turnCompletionReactions === 'true',
     ownerDiagnosticSummaries: ownerDiagnosticSummaries === 'true',
+    diskBallastMiB,
     maxMediaBytes,
     mediaUploadTimeoutMs,
     fetch: loadFetchConfig(env, workspace),

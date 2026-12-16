@@ -1,3 +1,4 @@
+import { mediaSpaceAvailable } from './disk-ballast.js';
 import { Marked, type Token, type Tokens } from 'marked';
 import { constants } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, realpath, rm, type FileHandle } from 'node:fs/promises';
@@ -245,6 +246,7 @@ export class MatrixMedia {
     if (typeof file.url !== 'string' || !/^mxc:\/\/[^/?#\s]+\/[^/?#\s]+$/.test(file.url)) throw new PublicError('Invalid Matrix media URL.');
     const url = new URL(await this.client.mxcToHttp(file.url));
     if (url.origin !== new URL(o.homeserver).origin || url.username || url.password) throw new PublicError('Media must be downloaded through the configured homeserver.');
+    if (!mediaSpaceAvailable(o.workspace, content.info?.size)) throw new PublicError('Not enough free space for an incoming attachment. Try again later.');
     const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
     downloadSignal.throwIfAborted();
     const response = await this.fetcher(url, { headers: { Authorization: `Bearer ${o.accessToken}` }, redirect: 'error', signal: downloadSignal });
@@ -258,6 +260,7 @@ export class MatrixMedia {
     const path = join(dir, 'attachment-' + name);
     await authorize();
     signal.throwIfAborted();
+    if (!mediaSpaceAvailable(dir, data.byteLength)) throw new PublicError('Not enough free space to save this attachment. Try again later.');
     const handle = await open(path, 'wx', 0o600);
     try {
       signal.throwIfAborted();

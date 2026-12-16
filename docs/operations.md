@@ -32,6 +32,42 @@ Before acknowledging `!restart`, the connector saves the requesting bot, owner, 
 
 To enable `!restart` after upgrading from the old launcher, stop the running connector on the host once, then run `npm --prefix riftjack start`. Starting `src/main.ts` directly does not provide restart support. Ctrl+C or SIGTERM to the supervisor stops the connector without restarting it. `data/connector.pid` continues to identify the child connector process, not its supervisor.
 
+## Disk ballast
+
+The connector sets aside up to `DISK_BALLAST_MIB` MiB under
+`DATA_DIR/disk-ballast/`. Keep this directory private and exclude it from
+backups. Only Riftjack should write there. The default is 256 MiB in eight
+32 MiB files. A smaller final file covers any remainder. Existing files
+survive restarts. Reduce the setting or set it to zero and restart to
+release excess space.
+
+At startup and every 30 seconds the connector checks available space.
+It writes and flushes at most one chunk per check and verifies allocated
+blocks. It leaves at least 5 GiB free when sizing the allocation. The initial
+owner receives a private warning below 5 GiB and another below 1 GiB.
+Incoming attachments are refused if saving them would leave less than
+1 GiB on the destination volume. Free space and resend the attachment.
+
+If a critical write fails with `ENOSPC`, the connector removes one chunk
+and immediately retries that write once. This covers sessions, Matrix
+checkpoints, shared history, job journals, receipts and worker queue writes
+(including SQLite's `SQLITE_FULL`). Release notices say whether the retry
+succeeded. A recovery notice follows when the reserve is full again.
+Notices go to the host log and wait in memory for an available private
+owner room. Unsent notices can be lost on restart.
+
+If a coding or Grok bot's inbox still cannot save its state, it keeps the
+last committed Matrix sync token. It checks every 15 seconds for another
+chunk or at least 32 MiB free. If just the token write failed, it retries
+that write without admitting the batch again. Other storage errors retain
+their normal failure handling.
+
+Free space promptly after a warning. Another process can take the released
+space, and filesystem snapshots can delay reclamation. Separate volumes,
+crypto databases, startup before the instance lock, remote executors,
+media and logs cannot rely on the reserve. With ballast disabled, the
+space checks, retries and notices described here are disabled too.
+
 ## Error diagnostics
 
 The console emits concise structured summaries. The connector also writes original

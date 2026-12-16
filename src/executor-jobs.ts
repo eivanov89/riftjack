@@ -1,3 +1,4 @@
+import { criticalWrite } from './disk-ballast.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -116,7 +117,7 @@ export class ExecutorJobs {
   private healthy() { if (this.storageError) throw this.storageError; }
   private save() {
     this.healthy();
-    try { saveJson(this.file, { version: this.retiredSha256 === undefined ? 1 : 2, jobs: this.jobs, retiredSha256: this.retiredSha256 }); }
+    try { criticalWrite(() => saveJson(this.file, { version: this.retiredSha256 === undefined ? 1 : 2, jobs: this.jobs, retiredSha256: this.retiredSha256 })); }
     catch (cause) {
       this.storageError = new PublicError('Executor client journal write failed. Repair storage and restart to recover saved work.', { cause });
       throw this.storageError;

@@ -1,3 +1,4 @@
+import { criticalWrite } from './disk-ballast.js';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -38,7 +39,7 @@ export class WorkerQueue {
   }
   close() { this.db.close(); }
   private save(task: WorkerTask) {
-    this.db.prepare('UPDATE jobs SET status = ?, body = ? WHERE id = ?').run(task.status, JSON.stringify(task), task.id);
+    criticalWrite(() => this.db.prepare('UPDATE jobs SET status = ?, body = ? WHERE id = ?').run(task.status, JSON.stringify(task), task.id));
   }
   list(status?: WorkerTask['status']): WorkerTask[] {
     const rows = status ? this.db.prepare('SELECT body FROM jobs WHERE status = ? ORDER BY rowid').all(status)
@@ -54,7 +55,7 @@ export class WorkerQueue {
     const existing = this.db.prepare('SELECT body FROM jobs WHERE event_id = ?').get(event.event_id!);
     if (existing) return JSON.parse(existing.body as string);
     const task: WorkerTask = { id: randomUUID(), room, event, conversation, created: this.now(), status: control ? 'control' : 'queued', attempt: 0, ...(context && { context }), ...(initiative && { initiative: true }) };
-    this.db.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?)').run(task.id, event.event_id!, task.status, JSON.stringify(task));
+    criticalWrite(() => this.db.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?)').run(task.id, event.event_id!, task.status, JSON.stringify(task)));
     return task;
   }
   enqueueInitiative(task: WorkerTask, intervalMs: number): WorkerTask {
