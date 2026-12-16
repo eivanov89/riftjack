@@ -110,7 +110,7 @@ test('restoring a withdrawn dispatch cannot authorize a new send or revive its p
   const event = { type: 'm.room.message', sender: bot, event_id: first.event_id,
     content: { msgtype: 'm.text', body: 'First', 'm.mentions': { user_ids: [peer] }, [LINKED_HANDOFF]: first.handoff } };
   reload().receive(shared, peer, event, target);
-  assert.equal(reload().needsRoomCheck(peer), true);
+  assert.equal(reload().roomToCheck(peer), shared);
   activate(null);
   const reject = () => assert.fail('Withdrawn notice admitted');
   await linkedNotices(reload(), peer, target, async () => false, reject).flush();
@@ -146,10 +146,10 @@ test('handoff metadata and actual event route must match an active reservation',
   h.receive(room, bob, { ...event, content: { ...content, 'm.relates_to': { rel_type: 'm.replace' } } }, home);
   h.receive(room, bob, { ...event, room_id: '!other:example.com' }, home);
   h.receive(room, bob, { ...event, event_id: 'invalid' }, home);
-  assert.equal(h.needsRoomCheck(bob), false);
+  assert.equal(h.roomToCheck(bob), undefined);
   h.confirm(r.grant.id, event.event_id);
   h.receive(room, bob, { ...event, event_id: '$wrong' }, home);
-  assert.equal(h.needsRoomCheck(bob), false);
+  assert.equal(h.roomToCheck(bob), undefined);
   for (const state of [{ active, pause: true }, { active: { ...active, dispatch: 'replacement' } }]) {
     f.save(state);
     h.receive(room, bob, event, home);
@@ -532,7 +532,7 @@ test('a concurrent room denial supersedes a handoff check through admission', as
     const pump = () => tasks.pump({
       valid: w => notices.valid(w.id),
       deliver: async (w, event, admitted, ready, completed) => {
-        const canAdmit = await notices.guardAdmission(ready);
+        const canAdmit = await notices.guardAdmission(w.id, ready);
         return !!canAdmit && bridge.resumeBackground(w.room, event, w.session, admitted, canAdmit, completed, 'start');
       },
       report: error => { throw error; },
@@ -632,7 +632,7 @@ test('a handoff remains conditional until the model starts', async t => {
     const pump = () => tasks.pump({
       valid: w => notices.valid(w.id),
       deliver: async (w, event, admitted, ready, completed) => {
-        const canAdmit = await notices.guardAdmission(ready);
+        const canAdmit = await notices.guardAdmission(w.id, ready);
         return !!canAdmit && bridge.resumeBackground(w.room, event, w.session, admitted, canAdmit, completed, 'start');
       },
       report: error => { throw error; },
@@ -775,12 +775,13 @@ for (const stage of ['before echo', 'after echo', 'after enqueue']) {
 
 test('busy or quota-blocked recipients defer Matrix access checks', async t => {
   const f = fixture(t), h = f.reload();
+  const { grant } = h.reserve(alice, room, bob, handoff, 'Initial');
   let idle = false, checks = 0;
   const notices = linkedNotices(h, bob, home, async () => { checks++; return true; }, () => {}, () => idle);
-  assert.equal(await notices.guardAdmission(), undefined);
+  assert.equal(await notices.guardAdmission(grant.id), undefined);
   assert.equal(checks, 0);
   idle = true;
-  assert.ok(await notices.guardAdmission());
+  assert.ok(await notices.guardAdmission(grant.id));
   assert.equal(checks, 1);
 });
 
@@ -832,7 +833,7 @@ test('a failed ledger directory sync keeps an echo retryable and invalidates the
   const f = fixture(t), h = f.reload(), { grant } = h.reserve(alice, room, bob, handoff, 'Initial');
   const echo = () => h.receive(room, bob, { type: 'm.room.message', sender: alice, event_id: '$initial',
     content: { msgtype: 'm.text', body: 'Initial', 'm.mentions': { user_ids: [bob] }, [LINKED_HANDOFF]: grant } }, home);
-  assert.equal(h.needsRoomCheck(bob), false);
+  assert.equal(h.roomToCheck(bob), undefined);
   let failing = true;
   failLedgerSync(t, stat => failing && stat.isDirectory() && !!f.records()[grant.id].pending);
   assert.throws(echo, /Ledger sync failed/);
@@ -859,7 +860,7 @@ test('a failed ledger write cannot revive an observed withdrawal', async t => {
     let failing = true;
     failLedgerSync(t, stat => failing && stat.isFile());
     if (stage === 'sender') assert.throws(() => h.recheck(entry), /Ledger sync failed/);
-    if (stage === 'echo') assert.equal(h.needsRoomCheck(bob), false);
+    if (stage === 'echo') assert.equal(h.roomToCheck(bob), undefined);
     if (stage === 'queue') assert.equal(h.validNotice(bob, grant.id), 'hold');
     assert.equal(f.records()[grant.id].cancelled, undefined);
     f.save({ active });

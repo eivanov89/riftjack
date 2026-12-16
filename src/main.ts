@@ -195,15 +195,7 @@ async function main() {
   const state = new State(join(config.dataDir, 'sessions.json'));
   const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
-  if (handoffs) handoffs.validateParticipants((id, room) => {
-    const account = accounts.list().find(a => a.userId === id);
-    const agent = links.agent(id);
-    if (!account || !['codex', 'claude', 'pi'].includes(account.kind) || !agent || !links.room(id, room)) return;
-    return {
-      room: agent.home, sender: agent.owner, session: agent.session,
-      key: links.key(id, agent.home, { sender: agent.owner }), ...(agent.thread && { thread: agent.thread }),
-    };
-  });
+  handoffs?.validateLinks(links, accounts.list(), state);
   const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
   const clients = new Map<string, { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> }>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
@@ -888,12 +880,14 @@ async function main() {
         await background.pump({
           quotaRetryReady: () => state.quotaRetryReady(account.userId),
           quotaExhausted: () => state.quotaExhausted(account.userId),
-          valid: target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session &&
-            (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) &&
-            (!handoffNotice(target) || (notices?.valid(target.id) ?? false)),
+          valid: target => {
+            const handoff = !handoffNotice(target) || (notices?.valid(target.id) ?? false);
+            return authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session &&
+              (!target.executorRoute || !!executor?.granted(target.sender, target.executorRoute)) && handoff;
+          },
           deliver: async (target, event, admitted, ready, completed) => {
             const handoff = handoffNotice(target);
-            const canAdmit = handoff ? await notices?.guardAdmission(ready) : ready;
+            const canAdmit = handoff ? await notices?.guardAdmission(target.id, ready) : ready;
             return !!canAdmit && codingBridge.resumeBackground(target.room, event, target.session, admitted, canAdmit, completed,
               handoff ? 'start' : 'reservation');
           },
