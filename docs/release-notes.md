@@ -4,6 +4,10 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Executor receipts and capacity
+
+The originating native session can inspect a retired job's archived disposition with `status` or `log`. Archived request IDs remain reserved across restarts and session resets. Run receipts show the effective timeout, and capacity warnings identify journals nearing their limits.
+
 ## Large images sent to Claude
 
 An image over 5 MiB no longer blocks your message to Claude. Within the

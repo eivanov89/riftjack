@@ -1,6 +1,6 @@
 import { type EngineSettings, validateEngineSettings } from './engine-settings.js';
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Config } from './config.js';
 import type { Mode } from './bridge.js';
@@ -12,8 +12,8 @@ export type Account = { userId: string; accessToken: string; kind: Mode; name: s
 export class Accounts {
   private accounts: Account[];
   constructor(private file: string) {
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    this.accounts = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
+    // Only absence starts an empty registry. A failed lookup must not skip the store checks.
+    this.accounts = lstatSync(file, { throwIfNoEntry: false }) ? JSON.parse(readFileSync(file, 'utf8')) : [];
     if (!Array.isArray(this.accounts) || this.accounts.some(a =>
       !/^@[^\s:]+:[^\s]+$/.test(a.userId) || typeof a.accessToken !== 'string' || !a.accessToken ||
       typeof a.name !== 'string' || !['codex', 'claude', 'pi', 'grok', 'manager'].includes(a.kind) ||
@@ -41,6 +41,7 @@ export class Accounts {
     this.save(this.accounts.map(a => a === account ? { ...a, roomId } : a));
   }
   private save(updated: Account[]) {
+    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
     writeFileSync(`${this.file}.tmp`, JSON.stringify(updated, null, 2), { mode: 0o600 });
     renameSync(`${this.file}.tmp`, this.file);
     this.accounts = updated;

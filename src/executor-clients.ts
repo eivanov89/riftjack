@@ -1,11 +1,32 @@
-import { readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { validId } from './executor-protocol.js';
 
 export type ExecutorRoute = { alias: string; recipient: string; room: string };
 export type ExecutorClientPolicy = { routes: Map<string, ExecutorRoute>; users: string[]; default?: string };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const user = (v: unknown): v is string => typeof v === 'string' && /^@[^\s:]+:\S+$/.test(v);
+
+export const executorJournalFile = (dir: string) => join(dir, 'executor-jobs.json');
+export const retiredExecutorFile = (journal: string) => journal + '.retired';
+export const isExecutorBot = (kind: string): kind is 'codex' | 'claude' => kind === 'codex' || kind === 'claude';
+
+// Relocate the bot directory as a unit. A file link can alias another
+// writer's scratch path, including one used by a previous connector.
+export function executorFileExists(path: string) {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (file && (!file.isFile() || file.nlink !== 1)) {
+    throw Error('Each executor journal and retired ledger must be a separate regular file without links.');
+  }
+  return !!file;
+}
+
+// Check both names before a background writer can replace a linked scratch file.
+export function checkExecutorFiles(dir: string) {
+  const journal = executorJournalFile(dir);
+  executorFileExists(journal);
+  executorFileExists(retiredExecutorFile(journal));
+}
 
 export function executorFileOutsideWorkspace(file: string, workspace: string) {
   const root = realpathSync(workspace);

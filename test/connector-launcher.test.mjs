@@ -50,7 +50,7 @@ test('start, restart and npm entry point replace a real supervisor and locked ch
   writeFileSync(join(code, 'src/main.ts'), `
 import { lockInstance } from ${JSON.stringify(new URL('../src/instance-lock.ts', import.meta.url).href)};
 import { appendFileSync } from 'node:fs';
-if (process.argv.includes('--check-config')) process.exit(process.env.BAD_CONFIG ? 78 : 0);
+if (process.argv.includes('--prepare-start')) process.exit(process.env.BAD_CONFIG ? 78 : 0);
 const release = lockInstance(process.env.DATA_DIR);
 appendFileSync('events', 'start ' + process.pid + '\\n');
 setInterval(() => {}, 1000);
