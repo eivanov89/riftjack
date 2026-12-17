@@ -34,7 +34,7 @@ test('long Unicode diagnostics go in one attachment with a bounded service capti
 
 test('diagnostics require owner identity and a current encrypted two-person room', async () => {
   let extraMember = false, encrypted = true, authorized = true, stopping = false;
-  const client = { getRoomState: async () => [
+  const client = { getRoomAccessState: async () => [
     { type: 'm.room.encryption', state_key: '', content: { algorithm: encrypted ? 'm.megolm.v1.aes-sha2' : '' } },
     { type: 'm.room.join_rules', state_key: '', content: { join_rule: 'invite' } },
     { type: 'm.room.history_visibility', state_key: '', content: { history_visibility: 'joined' } },

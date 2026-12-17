@@ -27,13 +27,27 @@ The connector reuses signing keys after network failures and restarts. It can re
 ## Private rooms
 
 In ordinary private conversations, bots process messages and send replies,
-confirmations, attachments and restart notices only after checking the current
-room state. The room must use Megolm
+confirmations, attachments and restart notices only after checking the room
+state known to the bot. The room must use Megolm
 encryption, invite-only joining and `joined` history visibility, with exactly
 the bot and the allowed conversation partner joined. A third joined, invited or
 knocking member blocks the conversation. Rooms with `shared`, `invited` or
 `world_readable` history are not accepted. Set history visibility to “since they
 joined” in the Matrix client, or use a new DM created by the bot manager.
+
+On connection each bot requests full room state through Matrix `/sync`, including
+when resuming from a saved message position. It keeps membership, encryption,
+join rules and history visibility in memory. Requests check this view locally.
+The encryption SDK also uses it to find current recipients. Changes take effect
+as soon as the bot receives the sync batch, before it dispatches messages from
+that batch. A server-side change can precede its arrival at the bot.
+
+A stopped or failed sync discards the view. An overdue sync, an incomplete
+room timeline with missing state, or a redacted access setting triggers fresh
+server reads until synchronization restores a complete view. Historical member
+queries still use the requested Matrix position. Bots configured for linked
+handoffs or executor routes and remote executors keep live room and recipient
+lookups for their access checks.
 
 [Configured shared rooms](shared-conversations.md) are an explicit exception to
 the two-person rule: they require the configured human, agents and observers

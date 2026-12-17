@@ -1,10 +1,10 @@
 import { saveState } from './disk-ballast.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { MatrixClient } from '@vector-im/matrix-bot-sdk';
+import type { RateLimitedMatrixClient } from './rate-limited-matrix-client.js';
 import { PublicError } from './errors.js';
 
-type Client = Pick<MatrixClient, 'createRoom' | 'getJoinedRooms' | 'getRoomState' | 'inviteUser'>;
+type Client = Pick<RateLimitedMatrixClient, 'createRoom' | 'getJoinedRooms' | 'getRoomAccessState' | 'inviteUser'>;
 type Record = { botId: string; userId: string; roomId?: string };
 export type InvitationStatus = 'invited' | 'pending' | 'joined';
 
@@ -45,7 +45,7 @@ export class BotInvitations {
     check();
     const record = this.records.get(key);
     const inspect = async (roomId: string) => {
-      const state = await client.getRoomState(roomId); check();
+      const state = await client.getRoomAccessState(roomId); check();
       const content = (type: string) => state.find(e => e.type === type && e.state_key === '')?.content;
       if (content('m.room.encryption')?.algorithm !== 'm.megolm.v1.aes-sha2' || content('m.room.join_rules')?.join_rule !== 'invite' ||
         content('m.room.history_visibility')?.history_visibility !== 'joined') return;

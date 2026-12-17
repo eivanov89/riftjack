@@ -1,24 +1,14 @@
 import { safeErrorSummary, TypingUpdateTimeout } from './errors.js';
 
 export type TypingMeasurement = {
-  event: 'typing-update'; typing: boolean; status: 'success' | 'skipped' | 'failed' | 'timeout';
-  phase: 'authorize' | 'send'; elapsedMs: number; sinceLastSuccessMs?: number; diagnostic?: string;
+  event: 'typing-update'; typing: boolean; status: 'success' | 'failed' | 'timeout';
+  phase: 'send'; elapsedMs: number; sinceLastSuccessMs?: number; diagnostic?: string;
 };
 const REQUEST_TIMEOUT_MS = 8_000;
 
-// A late room authorization read must never start a late send.
-function authorizeWithin(check: Promise<boolean>, signal: AbortSignal): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    if (signal.aborted) { abort(); return; }
-    signal.addEventListener('abort', abort, { once: true });
-    check.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
-}
-
 // Matrix typing is room-scoped, expires on the server and never carries task text.
 export function taskTyping(send: (typing: boolean, timeout: number, signal: AbortSignal) => Promise<unknown>,
-  allowed: () => Promise<boolean>, report: (error: unknown) => void, signal: AbortSignal,
+  report: (error: unknown) => void, signal: AbortSignal,
   measure?: (measurement: TypingMeasurement) => void) {
   let closed = false, pending: Promise<void> | undefined, closing: Promise<void> | undefined;
   let deliveries = 0, resumeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -29,19 +19,14 @@ export function taskTyping(send: (typing: boolean, timeout: number, signal: Abor
     const started = performance.now(), deadline = new AbortController();
     const timeout = setTimeout(() => deadline.abort(new TypingUpdateTimeout(previousTimedOut)), REQUEST_TIMEOUT_MS);
     timeout.unref();
-    let phase: TypingMeasurement['phase'] = 'authorize';
     const measurement = (status: TypingMeasurement['status'], error?: unknown) => {
-      try { measure?.({ event: 'typing-update', typing, status, phase,
+      try { measure?.({ event: 'typing-update', typing, status, phase: 'send',
         elapsedMs: Math.round(performance.now() - started),
         ...(lastSuccess !== undefined && { sinceLastSuccessMs: Math.round(performance.now() - lastSuccess) }),
         ...(error !== undefined && { diagnostic: safeErrorSummary(error) }) }); }
       catch { /* Logging must not affect task or indicator delivery. */ }
     };
     try {
-      const permitted = await authorizeWithin(allowed(), deadline.signal);
-      deadline.signal.throwIfAborted();
-      if (!permitted || (typing && (!active() || deliveries))) { measurement('skipped'); return; }
-      phase = 'send';
       // Abort the actual HTTP request; do not detach it with Promise.race.
       await send(typing, 30_000, deadline.signal);
       deadline.signal.throwIfAborted();
@@ -53,10 +38,14 @@ export function taskTyping(send: (typing: boolean, timeout: number, signal: Abor
       report(error);
     } finally { clearTimeout(timeout); }
   };
+  let pendingClear: Promise<void> | undefined;
   const enqueue = (typing: boolean) => {
+    if (!typing && pendingClear) return pendingClear;
     const next = (pending ? pending.then(() => update(typing)) : update(typing)).finally(() => {
       if (pending === next) pending = undefined;
+      if (pendingClear === next) pendingClear = undefined;
     });
+    if (!typing) pendingClear = next;
     pending = next;
     return next;
   };
@@ -69,9 +58,8 @@ export function taskTyping(send: (typing: boolean, timeout: number, signal: Abor
     deliveries++;
     cancelResume();
     try {
-      // Clear before sending: clients can hide typing on receipt, while Synapse
-      // suppresses repeated true updates. Serialize after any in-flight renewal.
-      await enqueue(false);
+      // Keep typing updates ordered independently of the message transport.
+      void enqueue(false);
       signal.throwIfAborted();
       return await deliver();
     } finally {
@@ -79,8 +67,14 @@ export function taskTyping(send: (typing: boolean, timeout: number, signal: Abor
       if (!deliveries && active()) {
         // Separate the new typing event from message processing in the client.
         // Other deliveries and task completion cancel this delayed restore.
-        resumeTimer = setTimeout(() => { resumeTimer = undefined; refresh(); }, 250);
-        resumeTimer.unref();
+        const timer = setTimeout(async () => {
+          await pendingClear;
+          if (resumeTimer !== timer) return;
+          resumeTimer = undefined;
+          refresh();
+        }, 250);
+        resumeTimer = timer;
+        timer.unref();
       }
     }
   };

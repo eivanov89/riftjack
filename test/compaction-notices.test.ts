@@ -21,7 +21,7 @@ test('compaction delivery is ordered, attempted once, and never masks task compl
 test('compaction service notices require a current encrypted two-person room', async () => {
   const sent: { room: string; content: any }[] = [];
   let permitted = true, stopping = false, extraMember = false, encrypted = true;
-  const client = { getRoomState: async () => [
+  const client = { getRoomAccessState: async () => [
     { type: 'm.room.encryption', state_key: '', content: { algorithm: encrypted ? 'm.megolm.v1.aes-sha2' : '' } },
     { type: 'm.room.join_rules', state_key: '', content: { join_rule: 'invite' } },
     { type: 'm.room.history_visibility', state_key: '', content: { history_visibility: 'joined' } },

@@ -49,7 +49,7 @@ import { Bridge, sessionKey, SERVICE, type MatrixEvent } from './bridge.js';
 import { replyContent, replyRelation } from './message-format.js';
 import { inlineCode, markdownText, managerBotList } from './manager-format.js';
 import { createMatrixUser, parseUserCreation } from './matrix-users.js';
-import { isPrivateRoom } from './private-room.js';
+import { isPrivateRoom, sendReplyPart } from './private-room.js';
 import { PeerDiscovery } from './peer-discovery.js';
 import { SharedBacklog } from './shared-backlog.js';
 import { ConversationLinks, mentionText } from './conversation-links.js';
@@ -205,7 +205,7 @@ async function main() {
     join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
   handoffs?.validateLinks(links, accounts.list(), state);
   const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
-  type StartedClient = { client: MatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> };
+  type StartedClient = { client: RateLimitedMatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> };
   const clients = new Map<string, StartedClient>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
   const workers = new Map<string, WorkerService>();
@@ -393,6 +393,9 @@ async function main() {
     const authorized = (sender: string) => access.has(sender, account.kind === 'manager' ? undefined : account.userId);
     const linkedAgent = links.agent(account.userId);
     const roomDenied = linkedAgent && handoffs ? (room: string) => handoffs.invalidateRoom(room, linkedAgent.owner) : undefined;
+    // Handoffs and executor routes require live authorization and roster reads.
+    const policy = executorPolicies.get(account.userId);
+    client.useSyncedRoomAccess = !roomDenied && !policy;
     const checkDM = (room: string, sender: string) => isPrivateRoom(client, room, account.userId, sender, authorized);
     const strictDM = handoffs?.observeHome(account.userId, checkDM) ?? checkDM;
     const ownerDiagnostics = new OwnerDiagnosticDelivery({
@@ -408,7 +411,6 @@ async function main() {
     const since = recoverMessages || account.kind === 'grok' ? state.messageSince(account.userId, Date.now()) : Date.now();
     if (client instanceof MessageMatrixClient) client.history = { since,
       heads: () => state.roomHeads(account.userId), save: heads => state.saveRoomHeads(account.userId, heads) };
-    const policy = executorPolicies.get(account.userId);
     const executorFile = executorJournalFile(dir);
     const executor = isExecutorBot(account.kind) && background
       ? ExecutorJobs.open(linkedAgent ? 'linked' : 'independent', executorFile, account.userId, account.kind, policy, access.owner, {
@@ -423,7 +425,7 @@ async function main() {
       }) : undefined;
     const executionRoom = (room: string) => executionRooms.has(room) || !!executor?.executionRoom(room);
     const checkRoom = async (room: string, sender: string) => !executionRoom(room) && (linkedAgent
-      ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomState(room)) && authorized(sender)
+      ? authorized(sender) && await links.allowed(account.userId, room, sender, () => client.getRoomAccessState(room)) && authorized(sender)
       : strictDM(room, sender));
     const handoffTarget = handoffs?.target(account.userId);
     const notices = handoffTarget && handoffs && background ? linkedNotices(handoffs, account.userId, handoffTarget, checkRoom,
@@ -785,15 +787,15 @@ async function main() {
           report,
         }, markdown);
       },
-      async reply(room, event, text, markdown = false, msgtype = 'm.notice', mentions, sent, inReplyTo) {
+      async reply(room, event, text, markdown = false, msgtype = 'm.notice', mentions, sent, inReplyTo, signal) {
         const replyTo = replyRelation(threadRelation(event), inReplyTo);
         const contents = replyContent(mentions?.length ? mentionText(text, mentions, id => links.displayName(id)) : text, markdown, true, msgtype);
         const replyId = randomBytes(9).toString('base64url');
         for (const [index, content] of contents.entries()) {
-          if (!(await privateRoom(room, event.sender!))) throw new PublicError('Reply withheld because this is no longer an encrypted DM with an allowed account.');
           // Only the last part mentions a peer, after the complete reply is delivered.
-          const eventId = await client.sendMessage(room, { ...links.outgoing(account.userId, room, content,
-            index === contents.length - 1 ? mentions : undefined, replyId), 'm.relates_to': replyTo });
+          const eventId = await sendReplyPart(() => privateRoom(room, event.sender!), () =>
+            client.sendMessage(room, { ...links.outgoing(account.userId, room, content,
+              index === contents.length - 1 ? mentions : undefined, replyId), 'm.relates_to': replyTo }), signal);
           turnReaction.rememberReply(room, eventId);
           sent?.(eventId);
         }

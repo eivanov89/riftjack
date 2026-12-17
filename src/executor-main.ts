@@ -50,6 +50,7 @@ export async function executorMain() {
   LogService.setLogger(matrixSdkLogger(report));
   const client = new MessageMatrixClient(env.MATRIX_HOMESERVER, env.MATRIX_ACCESS_TOKEN,
     new SimpleFsStorageProvider(join(dir, 'matrix.json')), new RustSdkCryptoStorageProvider(join(dir, 'crypto'), StoreType.Sqlite));
+  client.useSyncedRoomAccess = false;
   client.diagnosticBot = bot; client.diagnosticReport = report;
   const queue = new ExecutorQueue(dir, bot, policy);
   client.retryDecryption = (room, event) => queue.mayNeedDecryption(room, event);

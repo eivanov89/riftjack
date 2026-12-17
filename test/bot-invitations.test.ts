@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { MatrixClient } from '@vector-im/matrix-bot-sdk';
+import type { RateLimitedMatrixClient } from '../src/rate-limited-matrix-client.js';
 import { BotInvitations } from '../src/bot-invitations.js';
 
 function room(user: string, membership = 'invite', extra?: string) {
@@ -22,9 +22,9 @@ function setup(t: { after(fn: () => void): void }) {
   const file = join(dir, 'bot-dms.json'), service = new BotInvitations(file);
   const rooms = new Map<string, ReturnType<typeof room>>();
   const creates: unknown[] = [], invites: string[][] = [];
-  const client: Pick<MatrixClient, 'createRoom' | 'getJoinedRooms' | 'getRoomState' | 'inviteUser'> = {
+  const client: Pick<RateLimitedMatrixClient, 'createRoom' | 'getJoinedRooms' | 'getRoomAccessState' | 'inviteUser'> = {
     getJoinedRooms: async () => [...rooms.keys()],
-    getRoomState: async id => rooms.get(id)!,
+    getRoomAccessState: async id => rooms.get(id)!,
     createRoom: async options => {
       creates.push(options);
       const id = '!new' + creates.length + ':test';

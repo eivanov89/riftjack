@@ -44,19 +44,19 @@ test('missing or unsafe encryption, history visibility and join rules fail close
 
 test('privacy is rechecked on every operation and authorization is rechecked after the state request', async () => {
   let events = state(), allowed = true, calls = 0;
-  const client = { getRoomState: async () => { calls++; return events; } };
+  const client = { getRoomAccessState: async () => { calls++; return events; } };
   const check = () => isPrivateRoom(client, '!room:test', bot, owner, () => allowed);
   assert.equal(await check(), true);
   events.push({ type: 'm.room.member', state_key: '@third:test', content: { membership: 'invite' } });
   assert.equal(await check(), false);
   assert.equal(calls, 2);
   events = state();
-  assert.equal(await isPrivateRoom({ getRoomState: async () => { allowed = false; return events; } }, '!room:test', bot, owner, () => allowed), false);
+  assert.equal(await isPrivateRoom({ getRoomAccessState: async () => { allowed = false; return events; } }, '!room:test', bot, owner, () => allowed), false);
   assert.equal(await check(), false); assert.equal(calls, 2);
-  await assert.rejects(isPrivateRoom({ getRoomState: async () => { throw new Error('offline'); } }, '!room:test', bot, owner, () => true), /offline/);
+  await assert.rejects(isPrivateRoom({ getRoomAccessState: async () => { throw new Error('offline'); } }, '!room:test', bot, owner, () => true), /offline/);
 });
 
 for (const statusCode of [403, 404]) test('room-state HTTP ' + statusCode + ' denies access to that room', async () => {
-  const client = {getRoomState:async () => { throw Object.assign(new Error('Room unavailable'), {statusCode}); }};
+  const client = {getRoomAccessState:async () => { throw Object.assign(new Error('Room unavailable'), {statusCode}); }};
   assert.equal(await isPrivateRoom(client, '!gone:test', bot, owner, () => true), false);
 });

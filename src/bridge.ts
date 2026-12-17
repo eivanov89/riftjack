@@ -72,7 +72,7 @@ type Options = {
   ownerDiagnostic?: (error: unknown, context: { room: string; sender: string; summary: string }) => Promise<boolean | void>;
   isStopping?: () => boolean;
   restart?: (reply: (text: string) => Promise<void>, target: RestartTarget, mode: RestartMode) => Promise<void>;
-  reply: (room: string, event: MatrixEvent, text: string, markdown?: boolean, msgtype?: 'm.text' | 'm.notice', mentions?: string[], sent?: (eventId: string) => void, replyTo?: string) => Promise<void>;
+  reply: (room: string, event: MatrixEvent, text: string, markdown?: boolean, msgtype?: 'm.text' | 'm.notice', mentions?: string[], sent?: (eventId: string) => void, replyTo?: string, signal?: AbortSignal) => Promise<void>;
   turnStarted?: () => Promise<void>;
   turnCompleted?: (room: string, eventId: string, sender: string) => Promise<void>;
   typing?: (room: string, typing: boolean, timeout: number, signal: AbortSignal) => Promise<unknown>;
@@ -792,7 +792,7 @@ export class Bridge {
     }
     this.active = current;
     current.typing = o.typing ? taskTyping((typing, timeout, signal) => o.typing!(room, typing, timeout, signal),
-      async () => await o.isPrivateRoom(room, current.sender) && o.isAuthorized(current.sender), o.report, controller.signal, measurement => o.typingMeasurement?.(room, measurement)) : undefined;
+      o.report, controller.signal, measurement => o.typingMeasurement?.(room, measurement)) : undefined;
     let timedOut = false;
     let runId: string | undefined;
     let quotaFailure: { scope: QuotaScope; origin?: Pending; retryAt?: number } | undefined;
@@ -1016,10 +1016,10 @@ export class Bridge {
           } : undefined,
           streamAssistantText: !next.prompt.startsWith('!'),
           progress: async text => {
-            turnLifetime.signal.throwIfAborted();
-            await this.authorize(room, current);
-            turnLifetime.signal.throwIfAborted();
-            await this.reply(room, requestEvent, text, true, 'm.text', undefined, sentHere);
+            const signal = AbortSignal.any([controller.signal, turnLifetime.signal]);
+            signal.throwIfAborted();
+            // The reply transport checks room access immediately before each part.
+            await this.reply(room, requestEvent, text, true, 'm.text', undefined, sentHere, undefined, signal);
           },
         };
         let modelPrompt = next.prompt.startsWith('!') ? next.prompt

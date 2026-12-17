@@ -1,3 +1,5 @@
+import { PublicError } from './errors.js';
+
 type StateEvent = { type?: string; state_key?: string; content?: Record<string, unknown> };
 
 // Inspect one current state response, including invitations, not just joined members.
@@ -25,9 +27,16 @@ export async function roomRead(read: () => Promise<StateEvent[]>): Promise<State
   }
 }
 
-export async function isPrivateRoom(client: { getRoomState: (room: string) => Promise<StateEvent[]> }, room: string,
+export async function isPrivateRoom(client: { getRoomAccessState: (room: string) => Promise<StateEvent[]> }, room: string,
   bot: string, sender: string, authorized: (sender: string) => boolean): Promise<boolean> {
   if (!authorized(sender)) return false;
-  const state = await roomRead(() => client.getRoomState(room));
+  const state = await roomRead(() => client.getRoomAccessState(room));
   return authorized(sender) && isPrivateRoomState(state, bot, sender);
+}
+
+export async function sendReplyPart(allowed: () => Promise<boolean>, send: () => Promise<string>, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  if (!(await allowed())) throw new PublicError('Reply withheld because this is no longer an encrypted DM with an allowed account.');
+  signal?.throwIfAborted();
+  return send();
 }

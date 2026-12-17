@@ -1,4 +1,5 @@
-import { MatrixClient, MatrixError } from '@vector-im/matrix-bot-sdk';
+import { MatrixClient, MatrixError, MembershipEvent, type Membership } from '@vector-im/matrix-bot-sdk';
+import { SyncedRoomAccess, type AccessSync } from './synced-room-access.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diagnosticOperation, matrixEndpoint, type reportDiagnostic } from './diagnostics.js';
 import { PublicError } from './errors.js';
@@ -34,6 +35,71 @@ export class RateLimitedMatrixClient extends MatrixClient {
   syncSucceeded?: () => void;
   diagnosticReport?: typeof reportDiagnostic;
   private readonly retryController = new AbortController();
+  private accessSnapshot = new SyncedRoomAccess();
+  useSyncedRoomAccess = true;
+
+  async getRoomAccessState(room: string): ReturnType<MatrixClient['getRoomState']> {
+    if (!this.useSyncedRoomAccess) return super.getRoomState(room);
+    const view = this.accessSnapshot;
+    const cached = view.read(room);
+    if (cached) return cached;
+    const fresh = await super.getRoomState(room);
+    this.retryController.signal.throwIfAborted();
+    if (view !== this.accessSnapshot) return this.getRoomAccessState(room);
+    return view.read(room) ?? fresh;
+  }
+
+  // The encryption SDK asks for current recipients before every send. Keep
+  // historical membership lookups on their original token-specific endpoint.
+  override async getRoomMembersByMembership(room: string, membership: Membership, atToken?: string): Promise<MembershipEvent[]> {
+    if (!this.useSyncedRoomAccess || atToken) return super.getRoomMembersByMembership(room, membership, atToken);
+    const view = this.accessSnapshot;
+    let state = view.read(room);
+    if (!state) {
+      const fresh = await super.getRoomMembersByMembership(room, membership);
+      this.retryController.signal.throwIfAborted();
+      if (view !== this.accessSnapshot) return this.getRoomMembersByMembership(room, membership);
+      state = view.read(room);
+      if (!state) return fresh;
+    }
+    return state.filter(e => e.type === 'm.room.member' && e.content.membership === membership)
+      .map(e => new MembershipEvent(e));
+  }
+
+  // A completed local membership write can overtake an already outstanding sync.
+  // Detach that sync's view and request a fresh snapshot on the next poll.
+  override async inviteUser(user: string, room: string) {
+    try { return await super.inviteUser(user, room); }
+    finally { this.accessSnapshot = new SyncedRoomAccess(); }
+  }
+
+  override async joinRoom(roomOrAlias: string, via?: string[]) {
+    try { return await super.joinRoom(roomOrAlias, via); }
+    finally { this.accessSnapshot = new SyncedRoomAccess(); }
+  }
+
+  private async syncRoomAccess(args: Parameters<MatrixClient['doRequest']>, attempt: number, disconnects: number) {
+    const view = this.accessSnapshot;
+    const query = args[2];
+    if (!this.useSyncedRoomAccess || query?.filter != null) {
+      view.reset();
+      return this.requestAttempt(args, attempt, disconnects);
+    }
+    const full = query?.full_state === true || view.fullSyncNeeded(query?.since);
+    if (full) view.reset();
+    args[2] = { ...query, use_state_after: true, ...(full && { full_state: true, timeout: 0 }) };
+    try {
+      const result = await this.requestAttempt(args, attempt, disconnects);
+      if (!this.retryController.signal.aborted) {
+        view.apply(result as AccessSync, full, this.syncingTimeout + 10_000);
+      }
+      return result;
+    } catch (error) {
+      view.reset();
+      throw error;
+    }
+  }
+
   private readonly sendGuards = new WeakMap<object, RequestGuard>();
   private readonly disconnectedReads = new WeakSet<object>();
 
@@ -147,7 +213,9 @@ export class RateLimitedMatrixClient extends MatrixClient {
         if (!guard.stillPending()) throw skippedSend;
       }
       try {
-        const result = await this.requestAttempt(args, attempt + 1, disconnects);
+        const result = sync
+          ? await this.syncRoomAccess([...args], attempt + 1, disconnects)
+          : await this.requestAttempt(args, attempt + 1, disconnects);
         if (sync) {
           try { this.syncSucceeded?.(); } catch { /* Diagnostic observers must not interrupt sync. */ }
         }
@@ -175,6 +243,7 @@ export class RateLimitedMatrixClient extends MatrixClient {
   }
 
   override stop(): void {
+    this.accessSnapshot.reset();
     this.retryController.abort();
     super.stop();
   }

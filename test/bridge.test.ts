@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detachedApproval } from './fixtures/detached-approval.js';
 import { AGENT_TRIGGER, Bridge, messageParts, sessionKey, type Backend, type MatrixEvent, type Mode } from '../src/bridge.js';
-import { isPrivateRoom } from '../src/private-room.js';
+import { isPrivateRoom, sendReplyPart } from '../src/private-room.js';
 import { State } from '../src/state.js';
 import { RunJournal } from '../src/run-journal.js';
 import { RestartController, RESTART_EXIT_CODE } from '../src/restart.js';
@@ -38,6 +38,35 @@ test('typing covers backend work and final delivery, but not local commands or d
   assert.equal(calls.at(-1), false);
   // Final delivery may already clear the indicator before task cleanup does.
   assert.equal(calls.filter(typing => typing).length, 1);
+});
+
+test('starting, renewing and clearing typing add no room state reads to a turn', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  async function run(withTyping: boolean) {
+    let reads = 0;
+    const updates: boolean[] = [], ready = gate(), finish = gate();
+    const f = fixture(t, 'codex', async () => {
+      ready.release(); await finish.promise;
+      return 'done';
+    }, true, {
+      isPrivateRoom: async () => { reads++; return true; },
+      typing: withTyping ? async (_room, value) => { updates.push(value); } : undefined,
+    });
+    const task = f.bridge.handle('!dm:test', event());
+    await ready.promise;
+    t.mock.timers.tick(10_000);
+    await new Promise(resolve => setImmediate(resolve));
+    finish.release(); await task;
+    assert.deepEqual(f.replies, ['done']);
+    if (withTyping) {
+      assert.deepEqual(updates.slice(0, 2), [true, true]);
+      assert.equal(updates.at(-1), false);
+    }
+    return reads;
+  }
+  const baseline = await run(false);
+  assert.ok(baseline > 0);
+  assert.equal(await run(true), baseline);
 });
 
 for (const end of ['failure', 'cancel', 'stop'] as const) test(`typing clears after task ${end}`, async t => {
@@ -1145,7 +1174,7 @@ test('the real room guard blocks processing and confirmation after a third-party
   ];
   let invited = true, decided = false;
   const ready = gate();
-  const client = { getRoomState: async () => [...roomState,
+  const client = { getRoomAccessState: async () => [...roomState,
     ...(invited ? [{ type: 'm.room.member', state_key: '@third:test', content: { membership: 'invite' } }] : [])] };
   const f = fixture(t, 'codex', async (_mode, _prompt, _key, signal, _sender, _attachments, interact) => {
     await interact!({ text: 'Run?', approve: {}, deny: {} }, signal);
@@ -1389,7 +1418,43 @@ test('compaction service hook uses the human identity, and delivery failure does
 });
 
 
-for (const delivery of ['progress', 'attachment', 'compaction'] as const) test(`typing clears before ${delivery} delivery and resumes after a delay while the task is active`, async t => {
+for (const outcome of ['allowed', 'room changed', 'cancelled'] as const) {
+  test(`progress checks the room once before sending: ${outcome}`, async t => {
+    let reads = 0;
+    const ready = gate(), checking = gate(), resume = gate(), finish = gate();
+    let progress!: (text: string) => Promise<void>;
+    const delivered: string[] = [];
+    const f = fixture(t, 'codex', async (_mode, _prompt, _key, _signal, _sender, _files, _interact, _publish, hooks) => {
+      progress = hooks!.progress!;
+      ready.release(); await finish.promise;
+      return 'done';
+    }, true, {
+      isPrivateRoom: async () => { reads++; return true; },
+      reply: async (_room, _event, text, _markdown, _msgtype, _mentions, _sent, _replyTo, signal) => {
+        if (text !== 'working') return;
+        await sendReplyPart(async () => {
+          reads++; checking.release(); await resume.promise;
+          return outcome !== 'room changed';
+        }, async () => { delivered.push(text); return '$progress'; }, signal);
+      },
+    });
+    const task = f.bridge.handle('!dm:test', event());
+    await ready.promise;
+    const before = reads;
+    const pending = progress('working');
+    await checking.promise;
+    if (outcome === 'cancelled') f.bridge.stop();
+    resume.release();
+    try {
+      if (outcome === 'allowed') await pending;
+      else await assert.rejects(pending, outcome === 'cancelled' ? { name: 'AbortError' } : /Reply withheld/);
+      assert.equal(reads - before, 1);
+      assert.deepEqual(delivered, outcome === 'allowed' ? ['working'] : []);
+    } finally { finish.release(); await task; }
+  });
+}
+
+for (const delivery of ['progress', 'attachment', 'compaction'] as const) test(`typing clears around ${delivery} delivery and resumes after a delay while the task is active`, async t => {
   const ready = gate(), finish = gate();
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let visible = false, serverTyping = false;
@@ -1405,8 +1470,8 @@ for (const delivery of ['progress', 'attachment', 'compaction'] as const) test(`
       if (serverTyping !== typing) visible = typing;
       serverTyping = typing;
     },
-    reply: async () => { assert.equal(serverTyping, false); visible = false; },
-    sendAttachments: async () => { assert.equal(serverTyping, false); visible = false; },
+    reply: async () => { visible = false; },
+    sendAttachments: async () => { visible = false; },
     compaction: async () => { visible = false; },
   });
   const task = f.bridge.handle('!dm:test', event());

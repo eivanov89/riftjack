@@ -539,18 +539,18 @@ or awaiting confirmation within that request. The standard Matrix indicator
 covers an active task, including tool calls, preparation and final delivery.
 Ordinary messages start without a separate text acknowledgement. Local
 commands such as `!status` do not start it. The connector renews the indicator
-every 10 seconds with a 30-second server expiry. Each update has an 8-second
-deadline covering the access check and the abortable HTTP request. A timed-out
-update releases the renewal queue; the next scheduled renewal can retry. Before
-outgoing replies,
-confirmations and task attachments, it clears typing and pauses renewal; 250 ms
-after delivery, it restores typing if the task is still active. This separates
+every 10 seconds with a 30-second server expiry. Each update goes directly to
+the Matrix typing endpoint with an 8-second HTTP deadline. After a timeout,
+the next scheduled renewal can retry. While sending replies, confirmations
+and task attachments, the connector pauses renewal and
+requests a typing clear in the background. Delivery starts immediately. Typing
+resumes when the clear finishes and at least 250 ms have elapsed since the last
+delivery, provided the task is still active. This separates
 the new typing event from the message that can hide the indicator in clients.
 Completion, cancellation or failure clears the indicator and cancels a pending
-restore. After a crash it expires without a cleanup request. Access is checked
-before each update; indicator errors do not fail the task. Structured
-`typing-update` host logs record the bot, room, requested state,
-access-check or send phase, outcome, duration and time since the previous
+restore. After a crash it expires without a cleanup request. Indicator errors
+do not fail the task. Structured `typing-update` host logs record the bot,
+room, requested state, send phase, outcome, duration and time since the previous
 successful update. They never contain message text, tokens or response bodies.
 These logs show connector requests, not whether a client displayed the indicator.
 A brief visual flicker can still depend on the client. An aborted request may

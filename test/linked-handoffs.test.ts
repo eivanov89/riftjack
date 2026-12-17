@@ -547,7 +547,7 @@ test('a concurrent room denial supersedes a handoff check through admission', as
     denied = true;
     if (stage === 'diagnostic denial' || stage === 'strict check of shared room') {
       const strict = h.observeHome(bob, (id, owner) => isPrivateRoom({
-        getRoomState: async () => { throw Object.assign(new Error('Unavailable'), { statusCode: 404 }); },
+        getRoomAccessState: async () => { throw Object.assign(new Error('Unavailable'), { statusCode: 404 }); },
       }, id, bob, owner, () => true));
       assert.equal(await strict(deniedRoom, home.sender), false);
     } else if (stage.startsWith('sync ') || stage.startsWith('m.room.')) {

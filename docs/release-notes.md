@@ -4,6 +4,16 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Faster Matrix replies
+
+- Bots receive the room membership and privacy settings on connection, then
+  apply updates from Matrix sync. Routine access checks and encryption recipient
+  lookups use this state, saving round trips when sending messages.
+- During an active task, Riftjack sends typing updates directly to Matrix without
+  fetching the room state. Replies no longer wait for Matrix to clear the typing indicator.
+- Riftjack now checks room access once per progress message part, immediately
+  before sending it. Cancelling a turn during this check stops the pending part.
+
 ## Disk ballast
 
 Riftjack reserves up to 256 MiB per connector for critical writes. When
