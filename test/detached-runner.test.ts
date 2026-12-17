@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
@@ -31,8 +31,13 @@ function forceSource(t: { after(fn: () => void): void }, source: string) {
   process.env.RIFTJACK_TEST_PROCESS_TABLE = source;
   t.after(() => { if (previous === undefined) delete process.env.RIFTJACK_TEST_PROCESS_TABLE; else process.env.RIFTJACK_TEST_PROCESS_TABLE = previous; });
 }
-async function fixture(code: string, timeout = 10) {
+async function fixture(t: test.TestContext, code: string, timeout = 10) {
   const workspace = mkdtempSync(join(tmpdir(), 'detached-runner-'));
+  let stop: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await stop?.();
+    rmSync(workspace, { recursive: true, force: true });
+  });
   const directory = join(workspace, 'runs');
   const manager = new DetachedRuns(directory, workspace, { notify() {} });
   const run = JSON.parse(await manager.action({ action: 'start', label: 'process fixture', cwd: workspace,
@@ -40,9 +45,14 @@ async function fixture(code: string, timeout = 10) {
   const dir = join(directory, run.id);
   const status = () => { try { return JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8')); } catch { return undefined; } };
   const launch = () => execFileSync(run.launch_argv[0], run.launch_argv.slice(1), { encoding: 'utf8', timeout: 4000 });
-  const stop = async () => {
+  stop = async () => {
     writeFileSync(join(dir, 'stop'), '');
-    await until(() => { const s = status(); return s && ['succeeded','failed','stopped','lost'].includes(s.status) ? s : undefined; });
+    if (!existsSync(join(dir, 'claimed'))) return;
+    await until(() => {
+      const current = status();
+      // A lost run can still be draining its child processes.
+      return current?.finished_at || current?.status === 'stopped' || current?.reason === 'supervisor_failed';
+    });
   };
   return { workspace, dir, run, manager, status, launch, stop };
 }
@@ -57,8 +67,7 @@ async function terminal(f: Awaited<ReturnType<typeof fixture>>) {
 }
 test('detached command survives launch-parent termination and observer reconstruction', async t => {
   if (!canObserve()) return t.skip('This environment refuses ps and kern.proc.all; run this process test with one-time approval.');
-  const f = await fixture('const fs=require("node:fs"); console.log("started"); const tick=setInterval(()=>{if(fs.existsSync("finish")){clearInterval(tick);console.log("finished");}},25)', 30);
-  t.after(f.stop);
+  const f = await fixture(t, 'const fs=require("node:fs"); console.log("started"); const tick=setInterval(()=>{if(fs.existsSync("finish")){clearInterval(tick);console.log("finished");}},25)', 30);
   const parent = spawn(process.execPath, ['-e', `const {spawnSync}=require('node:child_process'); spawnSync(${JSON.stringify(f.run.launch_argv[0])},${JSON.stringify(f.run.launch_argv.slice(1))}); setInterval(()=>{},1000);`], { stdio: 'ignore' });
   t.after(() => { parent.kill('SIGKILL'); });
   const parentExited = once(parent, 'exit');
@@ -78,8 +87,8 @@ test('detached command survives launch-parent termination and observer reconstru
 });
 test('runtime bounds output and timeout stops a live command', async t => {
   if (!canObserve()) return t.skip('This environment refuses the process table; process tests need one-time approval.');
-  const f = await fixture('process.stdout.write("x".repeat(1500000)); setInterval(()=>{},1000)', 1);
-  t.after(f.stop); f.launch();
+  const f = await fixture(t, 'process.stdout.write("x".repeat(1500000)); setInterval(()=>{},1000)', 1);
+  f.launch();
   const final = await until(() => f.status()?.status === 'failed' && f.status());
   assert.equal(final.reason, 'timeout'); assert.equal(final.log_truncated, true);
   assert.ok(statSync(join(f.dir, 'output.log')).size <= 1024 * 1024);
@@ -98,22 +107,23 @@ async function stopsEscapedChild(f: Awaited<ReturnType<typeof fixture>>) {
 }
 test('stop reaches a tracked child that started its own process group', async t => {
   if (!canObserve()) return t.skip('This environment refuses the process table; process tests need one-time approval.');
-  const f = await fixture(escapingChild);
-  t.after(f.stop); f.launch();
+  const f = await fixture(t, escapingChild);
+  f.launch();
   await stopsEscapedChild(f);
 });
 test('kern.proc.all observation tracks and stops a child that started its own process group', async t => {
   if (process.platform !== 'darwin') return t.skip('kern.proc.all is read only on macOS.');
   if (!sysctlAvailable()) return t.skip('This environment refuses the kern.proc.all sysctl.');
   forceSource(t, 'sysctl');
-  const f = await fixture(escapingChild);
-  t.after(f.stop); f.launch();
+  const f = await fixture(t, escapingChild);
+  f.launch();
   await until(() => f.status()?.process_table);
   assert.deepEqual(f.status().process_table, { source: 'sysctl', pause_ms: 1000 });
   await stopsEscapedChild(f);
 });
 test('changed specification is refused without executing the command', async t => {
-  const f = await fixture('require("node:fs").writeFileSync("executed", "yes")');
+  const f = await fixture(t, 'require("node:fs").writeFileSync("executed", "yes")');
+  t.after(() => assert.ok(!existsSync(f.workspace)));
   writeFileSync(join(f.dir, 'command.json'), '{}');
   assert.throws(f.launch, /specification changed/);
   assert.equal(existsSync(join(f.workspace, 'executed')), false);
@@ -122,9 +132,8 @@ test('ordinary command approval can wait over an hour without losing the single-
   if (!canObserve()) return t.skip('This environment refuses the process table; process tests need one-time approval.');
   const prepared = Date.now() - 90 * 60_000;
   const clock = t.mock.method(Date, 'now', () => prepared);
-  const f = await fixture('require("node:fs").appendFileSync("executed", "once\\n")');
+  const f = await fixture(t, 'require("node:fs").appendFileSync("executed", "once\\n")');
   clock.mock.restore();
-  t.after(f.stop);
   f.launch();
   await until(() => f.status()?.status === 'succeeded');
   assert.equal(readFileSync(join(f.workspace, 'executed'), 'utf8'), 'once\n');
@@ -133,12 +142,12 @@ test('ordinary command approval can wait over an hour without losing the single-
 test('expired and explicitly stopped launches never execute after a long wait', async t => {
   const prepared = Date.now() - 25 * 60 * 60_000;
   const clock = t.mock.method(Date, 'now', () => prepared);
-  const expired = await fixture('require("node:fs").writeFileSync("executed", "yes")');
+  const expired = await fixture(t, 'require("node:fs").writeFileSync("executed", "yes")');
   clock.mock.restore();
   assert.throws(expired.launch, /expired or stopped/);
   assert.equal(existsSync(join(expired.dir, 'claimed')), false);
   assert.equal(existsSync(join(expired.workspace, 'executed')), false);
-  const stopped = await fixture('require("node:fs").writeFileSync("executed", "yes")');
+  const stopped = await fixture(t, 'require("node:fs").writeFileSync("executed", "yes")');
   writeFileSync(join(stopped.dir, 'stop'), '');
   assert.throws(stopped.launch, /expired or stopped/);
   assert.equal(existsSync(join(stopped.dir, 'claimed')), false);
@@ -147,7 +156,7 @@ test('expired and explicitly stopped launches never execute after a long wait', 
 test('unavailable process observation fails closed before executing the command', async t => {
   if (!psRefused()) return t.skip('This case needs an environment that refuses /bin/ps.');
   forceSource(t, 'ps');
-  const f = await fixture('require("node:fs").writeFileSync("executed", "yes")');
+  const f = await fixture(t, 'require("node:fs").writeFileSync("executed", "yes")');
   f.launch();
   const final = await until(() => f.status()?.status === 'lost' && f.status());
   assert.equal(final.reason, 'supervisor_failed');
