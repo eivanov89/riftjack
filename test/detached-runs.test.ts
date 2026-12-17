@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, utimesSync, rmSync, renameSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, mkdirSync, utimesSync, rmSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
@@ -11,8 +11,9 @@ import type { Interact } from '../src/interactions.js';
 const target = { key: 'room-key', room: '!room:example.com', sender: '@alice:example.com', session: 'session' };
 const signal = new AbortController().signal;
 const approve: Interact = async request => request.approve!;
-function setup() {
+function setup(t: test.TestContext) {
   const workspace = mkdtempSync(join(tmpdir(), 'detached-test-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const directory = join(workspace, 'runs');
   const notices: any[] = [];
   const hooks = { processTable: () => [] as any[], notify: (...args: any[]) => { notices.push(args); } };
@@ -21,8 +22,8 @@ function setup() {
   const action = (input: unknown, interact = approve, t = target, auth = async () => {}) => manager.action(input, t, signal, interact, auth).then(JSON.parse);
   return { workspace, directory, notices, hooks, manager, request, action };
 }
-test('lost capture completion delivers final output once and still occupies uncertain capacity', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('lost capture completion delivers final output once and still occupies uncertain capacity', async t => {
+  const f = setup(t), run = await f.action(f.request);
   const file = join(f.directory, run.id, 'status.json');
   const state = { id: run.id, status: 'lost', reason: 'process_observation_failed', output_capture: 'collecting' };
   save(file, state); writeFileSync(join(f.directory, run.id, 'output.log'), 'early');
@@ -40,8 +41,8 @@ test('lost capture completion delivers final output once and still occupies unce
   await action(f.request);
   await assert.rejects(action(f.request), /Two runs/);
 });
-test('start stages one reviewed command and script snapshot, but executes nothing', async () => {
-  const f = setup();
+test('start stages one reviewed command and script snapshot, but executes nothing', async t => {
+  const f = setup(t);
   const script = join(f.workspace, 'task.mjs'); writeFileSync(script, 'console.log("before")');
   let proposal = '';
   const run = await f.action({ ...f.request, argv: [process.execPath, script], snapshot_args: [1] }, async r => {
@@ -55,23 +56,28 @@ test('start stages one reviewed command and script snapshot, but executes nothin
   assert.equal((await f.action({ action: 'status', id: run.id })).status, 'prepared');
   assert.equal(f.notices.length, 0);
 });
-test('decline, cancellation and authorization changes never prepare a launch', async () => {
-  const f = setup();
+test('decline, cancellation and authorization changes never prepare a launch', async t => {
+  const f = setup(t);
   assert.deepEqual(await f.action(f.request, async r => r.deny), { status: 'declined' });
   await assert.rejects(f.action(f.request, async () => { throw new Error('delivery failed'); }), /delivery failed/);
   await assert.rejects(f.action(f.request, approve, target, async () => { throw new Error('revoked'); }), /revoked/);
   assert.deepEqual(await f.action({ action: 'list' }), []);
   assert.equal(readdirSync(f.directory).length, 0);
 });
-test('strict input and real paths prevent out-of-workspace staging', async () => {
-  const f = setup(), outside = mkdtempSync(join(tmpdir(), 'outside-'));
+test('strict input and real paths prevent out-of-workspace staging', async t => {
+  const f = setup(t), outside = mkdtempSync(join(tmpdir(), 'outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  t.after(() => {
+    assert.ok(!existsSync(f.workspace));
+    assert.ok(!existsSync(outside));
+  });
   for (const change of [{ cwd: outside }, { argv: ['node'] }, { argv: [] }, { snapshot_args: [9] },
     { timeout_seconds: 0 }, { env: { X: 1 } }, { unknown: true }]) {
     await assert.rejects(f.action({ ...f.request, ...change }));
   }
 });
-test('runs remain scoped to room, sender and session; stop is only a request', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('runs remain scoped to room, sender and session; stop is only a request', async t => {
+  const f = setup(t), run = await f.action(f.request);
   for (const t of [{ ...target, room: '!other:example.com' }, { ...target, session: 'other' }, { ...target, sender: '@bob:example.com' }]) {
     assert.deepEqual(await f.action({ action: 'list' }, approve, t), []);
     await assert.rejects(f.action({ action: 'stop', id: run.id }, approve, t), /not found/);
@@ -79,8 +85,8 @@ test('runs remain scoped to room, sender and session; stop is only a request', a
   const stopped = await f.action({ action: 'stop', id: run.id });
   assert.equal(stopped.status, 'stopped'); assert.equal(stopped.stop_requested, true);
 });
-test('recovery detects reused PID and retains capacity for uncertain descendants', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('recovery detects reused PID and retains capacity for uncertain descendants', async t => {
+  const f = setup(t), run = await f.action(f.request);
   const identity = { pid: 123, ppid: 1, pgid: 123, birth: 'old' };
   save(join(f.directory, run.id, 'status.json'), { id: run.id, status: 'running', supervisor: identity, updated_at: new Date().toISOString() });
   f.hooks.processTable = () => [{ ...identity, birth: 'new' }];
@@ -95,8 +101,8 @@ test('recovery detects reused PID and retains capacity for uncertain descendants
   recovered.pump(() => true); assert.equal(f.notices.length, 2); assert.match(f.notices[1][0], /succeeded/);
   new DetachedRuns(f.directory, f.workspace, f.hooks).pump(() => true); assert.equal(f.notices.length, 2);
 });
-test('notification admission failure is retried; a reset revokes unlaunched runs', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('notification admission failure is retried; a reset revokes unlaunched runs', async t => {
+  const f = setup(t), run = await f.action(f.request);
   save(join(f.directory, run.id, 'status.json'), { id: run.id, status: 'failed', exit_code: 7 });
   let fail = true;
   f.hooks.notify = (...args) => { if (fail) throw new Error('queue full'); f.notices.push(args); };
@@ -106,8 +112,8 @@ test('notification admission failure is retried; a reset revokes unlaunched runs
   f.manager.pump(() => false);
   assert.equal((await f.action({ action: 'status', id: next.id })).status, 'stopped');
 });
-test('deadlines, stale heartbeat and process-table errors never claim successful termination', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('deadlines, stale heartbeat and process-table errors never claim successful termination', async t => {
+  const f = setup(t), run = await f.action(f.request);
   const indexFile = join(f.directory, 'index.json');
   const index = JSON.parse(readFileSync(indexFile, 'utf8')); index.runs[0].launchBy = Date.now() - 1;
   save(indexFile, index);
@@ -123,8 +129,8 @@ test('deadlines, stale heartbeat and process-table errors never claim successful
   f.hooks.processTable = () => { throw new Error('EPERM'); };
   assert.equal((await read()).reason, 'process_observation_unavailable');
 });
-test('a claimed launch still becomes lost after five minutes and can be inspected and closed', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('a claimed launch still becomes lost after five minutes and can be inspected and closed', async t => {
+  const f = setup(t), run = await f.action(f.request);
   const claim = join(f.directory, run.id, 'claimed');
   writeFileSync(claim, '');
   assert.equal((await f.action({ action: 'status', id: run.id })).status, 'starting');
@@ -137,8 +143,8 @@ test('a claimed launch still becomes lost after five minutes and can be inspecte
   const closed = await f.action({ action: 'close', id: run.id, evidence: 'Checked processes and groups; none remain.' });
   assert.ok(closed.closed); assert.equal(closed.status, 'lost');
 });
-test('log control bytes cannot prevent durable completion notification', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('log control bytes cannot prevent durable completion notification', async t => {
+  const f = setup(t), run = await f.action(f.request);
   save(join(f.directory, run.id, 'status.json'), { id: run.id, status: 'succeeded', exit_code: 0 });
   writeFileSync(join(f.directory, run.id, 'output.log'), '\x1b[31mhello\0\n');
   f.manager.pump(() => true);
@@ -146,8 +152,8 @@ test('log control bytes cannot prevent durable completion notification', async (
   assert.ok(!/[\x00-\x08\x0b-\x1f]/.test(f.notices[0][2]));
 });
 
-test('observation failures retain safe diagnostics through status and completion notification', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('observation failures retain safe diagnostics through status and completion notification', async t => {
+  const f = setup(t), run = await f.action(f.request);
   save(join(f.directory, run.id, 'status.json'), { id: run.id, status: 'running',
     supervisor: { pid: 123, ppid: 1, pgid: 123, birth: 'fixture' }, updated_at: new Date().toISOString() });
   f.hooks.processTable = () => { throw Object.assign(new Error('private command and token'), { code: 'EPERM' }); };
@@ -173,8 +179,8 @@ async function lostRun(f: ReturnType<typeof setup>) {
   return run;
 }
 const evidence = 'Checked the full process table at 12:00 UTC; recorded groups and escaped descendants are absent.';
-test('closing lost runs retains forensic files, releases capacity and survives restart', async () => {
-  const f = setup(), first = await lostRun(f);
+test('closing lost runs retains forensic files, releases capacity and survives restart', async t => {
+  const f = setup(t), first = await lostRun(f);
   const manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
   const act = (input: unknown, interact = approve) => manager.action(input, target, signal, interact, async () => {}).then(JSON.parse);
   await act(f.request);
@@ -193,8 +199,8 @@ test('closing lost runs retains forensic files, releases capacity and survives r
   assert.deepEqual(list[0].closed, closed.closed);
   assert.equal(JSON.parse(await recovered.action(f.request, target, signal, approve, async () => {})).status, 'prepared');
 });
-test('closure rejects live supervisors, children, escaped descendants and remaining groups', async () => {
-  const f = setup(), run = await lostRun(f), manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
+test('closure rejects live supervisors, children, escaped descendants and remaining groups', async t => {
+  const f = setup(t), run = await lostRun(f), manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
   for (const process of [
     { pid: 123, pgid: 999, birth: 'old' }, { pid: 124, pgid: 999, birth: 'old-child' },
     { pid: 125, pgid: 999, birth: 'escaped' }, { pid: 900, pgid: 124, birth: 'other' },
@@ -206,8 +212,8 @@ test('closure rejects live supervisors, children, escaped descendants and remain
   const result = JSON.parse(await manager.action({ action: 'close', id: run.id, evidence }, target, signal, approve, async () => {}));
   assert.equal(result.status, 'lost'); assert.ok(result.closed);
 });
-test('closure rechecks after confirmation, requires readable process table and preserves refusal', async () => {
-  const f = setup(), run = await lostRun(f), manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
+test('closure rechecks after confirmation, requires readable process table and preserves refusal', async t => {
+  const f = setup(t), run = await lostRun(f), manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
   const request = { action: 'close', id: run.id, evidence };
   const act = (interact = approve, auth = async () => {}) => manager.action(request, target, signal, interact, auth).then(JSON.parse);
   assert.deepEqual(await act(async r => r.deny), { status: 'declined' });
@@ -220,8 +226,8 @@ test('closure rechecks after confirmation, requires readable process table and p
   await assert.rejects(act(), /Cannot verify processes/);
   assert.equal(JSON.parse(readFileSync(join(f.directory, 'index.json'), 'utf8')).runs[0].closed, undefined);
 });
-test('closure requires evidence, scope, lost status and an expired launch window', async () => {
-  const f = setup(), run = await f.action(f.request);
+test('closure requires evidence, scope, lost status and an expired launch window', async t => {
+  const f = setup(t), run = await f.action(f.request);
   await assert.rejects(f.action({ action: 'close', id: run.id, evidence }), /Only a lost/);
   save(join(f.directory, run.id, 'status.json'), { id: run.id, status: 'lost' });
   await assert.rejects(f.action({ action: 'close', id: run.id, evidence }), /launch window/);
@@ -231,8 +237,8 @@ test('closure requires evidence, scope, lost status and an expired launch window
   await assert.rejects(f.action({ action: 'close', id: run.id, evidence }, approve, { ...target, room: '!other:test' }), /not found/);
 });
 
-test('failed closure persistence does not release capacity in memory', async () => {
-  const f = setup(), run = await lostRun(f);
+test('failed closure persistence does not release capacity in memory', async t => {
+  const f = setup(t), run = await lostRun(f);
   const manager = new DetachedRuns(f.directory, f.workspace, f.hooks);
   await manager.action(f.request, target, signal, approve, async () => {});
   mkdirSync(join(f.directory, 'index.json.tmp'));
@@ -241,8 +247,8 @@ test('failed closure persistence does not release capacity in memory', async () 
   assert.equal(status.closed, undefined);
   await assert.rejects(manager.action(f.request, target, signal, approve, async () => {}), /already active/);
 });
-test('restart context separates the saved status from a fresh process check, per conversation', async () => {
-  const f = setup(), lost = await f.action(f.request), done = await f.action(f.request);
+test('restart context separates the saved status from a fresh process check, per conversation', async t => {
+  const f = setup(t), lost = await f.action(f.request), done = await f.action(f.request);
   const identity = { pid: 123, ppid: 1, pgid: 123, birth: 'fixture' };
   save(join(f.directory, lost.id, 'status.json'), { id: lost.id, status: 'running', supervisor: identity, updated_at: '2026-10-28T00:14:03Z' });
   writeFileSync(join(f.directory, lost.id, 'output.log'), 'building\n');
@@ -264,8 +270,8 @@ test('restart context separates the saved status from a fresh process check, per
   assert.equal(readdirSync(join(f.directory, lost.id)).includes('stop'), false);
   assert.equal(restarted.unfinished(target).length, 1);
 });
-test('restart context checks processes of a saved lost run now, and omits it once closed', async () => {
-  const f = setup(), run = await lostRun(f);
+test('restart context checks processes of a saved lost run now, and omits it once closed', async t => {
+  const f = setup(t), run = await lostRun(f);
   let reads = 0;
   // An escaped descendant's process group is still present.
   f.hooks.processTable = () => { reads++; return [{ pid: 999, ppid: 1, pgid: 125, birth: 'new' }]; };
@@ -285,8 +291,7 @@ test('restart context checks processes of a saved lost run now, and omits it onc
 });
 
 for (const failure of ['write', 'rename']) test(`failed run preparation preserves active capacity after ${failure} failure`, async t => {
-  const f = setup();
-  t.after(() => rmSync(f.workspace, { recursive: true, force: true }));
+  const f = setup(t);
   const first = await f.action(f.request);
   const before = await f.action({ action: 'list' });
   const index = join(f.directory, 'index.json'), backup = index + '.before';
@@ -308,8 +313,7 @@ for (const failure of ['write', 'rename']) test(`failed run preparation preserve
 });
 
 test('owner can prepare a matching host-configured argv without a Matrix question', async t => {
-  const f = setup();
-  t.after(() => rmSync(f.workspace, { recursive: true, force: true }));
+  const f = setup(t);
   const executable = '/opt/review/bin/check';
   const review = [executable, 'changes', ''];
   const manager = new DetachedRuns(f.directory, f.workspace, f.hooks, { owner: target.sender, prefixes: [review] });
