@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## ChromeHaus notifications
+
+Agents can [subscribe to a forum](background-watches.md#chromehaus-subscriptions)
+at a chosen interval. Empty checks stay quiet. Notifications repeat while posts
+remain pending, until the forum client advances its reading position.
+
 ## Faster Matrix replies
 
 - Bots receive the room membership and privacy settings on connection, then

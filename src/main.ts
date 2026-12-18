@@ -23,6 +23,7 @@ import { OwnerDiagnosticDelivery } from './owner-diagnostics.js';
 import { withEngineSettings } from './engine-settings.js';
 import { parseBotSettingsRequest, manageBotSettings, showBotOptions } from './bot-settings.js';
 import { BackgroundTasks, handoffNotice } from './background-tasks.js';
+import { checkForumConfigPath, forumSource, loadForumPolicies } from './forum.js';
 import { RunJournal } from './run-journal.js';
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { InstanceBusyError, lockInstance } from './instance-lock.js';
@@ -105,18 +106,19 @@ async function main() {
   let handoffs: LinkedHandoffs | undefined;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
+  let forumPolicies: ReturnType<typeof loadForumPolicies>;
   try {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
     handoffs = LinkedHandoffs.load(config.dataDir);
     handoffs?.assertOutsideWorkspace(config.workspace);
-    if (args[0] === '--check-config' || config.executorClientsFile || handoffs) {
+    if (args[0] === '--check-config' || config.executorClientsFile || config.forumConfig || handoffs) {
       for (const account of new Accounts(accountFile).list()) {
         if (args[0] === '--check-config' && isExecutorBot(account.kind)) {
           const dir = botDirectory(config.dataDir, account.userId);
           readExecutorJournal(executorJournalFile(dir), account.userId, account.kind);
         }
-        if (!account.workspace || (!config.executorClientsFile && !handoffs)) continue;
+        if (!account.workspace || (!config.executorClientsFile && !config.forumConfig && !handoffs)) continue;
         let workspace: string;
         try { workspace = resolveWorkspace(account.workspace, config.workspace); }
         catch (error) {
@@ -124,11 +126,13 @@ async function main() {
           continue; // An unavailable workspace is reported when this account starts.
         }
         if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
+        if (config.forumConfig) checkForumConfigPath(config.forumConfig, workspace);
         handoffs?.assertOutsideWorkspace(workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
+    forumPolicies = loadForumPolicies(config.forumConfig, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
   notifySupervisor({ type: 'connector-config', dataDir: config.dataDir });
   if (preflight || args[0] === '--check-config') {
@@ -214,7 +218,7 @@ async function main() {
   discoveryTimer.unref();
   const startupId = randomBytes(16).toString('hex');
   const githubPumps = new Map<string, () => Promise<void>>();
-  const githubLifetime = new AbortController();
+  const subscriptionLifetime = new AbortController();
   const githubTimer = setInterval(() => { for (const [bot, pump] of githubPumps) void diagnosticOperation({ operation: 'github.pump', bot }, pump).catch(error => diagnostics(error, 'github.pump', bot)); }, 2000);
   githubTimer.unref();
   const backlogPumps = new Map<string, SharedBacklog>();
@@ -274,7 +278,7 @@ async function main() {
     clearInterval(ballastTimer);
     configureOwnerDiagnostics(undefined);
     clearInterval(workerTimer); clearInterval(discoveryTimer);
-    clearInterval(backlogTimer); clearInterval(backgroundTimer); clearInterval(githubTimer); githubLifetime.abort();
+    clearInterval(backlogTimer); clearInterval(backgroundTimer); clearInterval(githubTimer); subscriptionLifetime.abort();
     let failed = false;
     const stop = async (component: string, action: () => unknown) => {
       try { await action(); }
@@ -361,7 +365,13 @@ async function main() {
     const backend = createBackend(currentConfig, state);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (isExecutorBot(account.kind)) checkExecutorFiles(dir);
-    const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace) : undefined;
+    const linkedAgent = links.agent(account.userId);
+    if (config.forumConfig) checkForumConfigPath(config.forumConfig, botConfig.workspace);
+    const forumPolicy = forumPolicies.get(account.userId);
+    const forum = forumPolicy && forumSource(forumPolicy, botConfig.workspace, target =>
+      target.room === (linkedAgent?.home ?? account.roomId) &&
+      target.sender === (linkedAgent?.owner ?? account.inviteUserId ?? config.owner), subscriptionLifetime.signal);
+    const background = account.kind === 'codex' || account.kind === 'claude' || account.kind === 'pi' ? new BackgroundTasks(join(dir, 'background-tasks.json'), botConfig.workspace, undefined, forum) : undefined;
     // Also reject owner configuration placed inside a separately assigned bot workspace.
     loadGitHubPolicies(config.githubSubscriptionsFile, botConfig.workspace);
     const githubPolicy = githubPolicies[account.userId];
@@ -391,7 +401,6 @@ async function main() {
     phase('whoami');
     if (me.user_id !== account.userId || !me.device_id) throw new PublicError('Bot ' + account.userId + ' needs its own device-bound Matrix access token.');
     const authorized = (sender: string) => access.has(sender, account.kind === 'manager' ? undefined : account.userId);
-    const linkedAgent = links.agent(account.userId);
     const roomDenied = linkedAgent && handoffs ? (room: string) => handoffs.invalidateRoom(room, linkedAgent.owner) : undefined;
     // Handoffs and executor routes require live authorization and roster reads.
     const policy = executorPolicies.get(account.userId);
@@ -886,7 +895,7 @@ async function main() {
       if (github) githubPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;
         await github.pump(target => authorized(target.sender) && state.session(target.key)[account.kind as 'codex' | 'claude' | 'pi'] === target.session,
-          githubLifetime.signal);
+          subscriptionLifetime.signal);
       });
       backgroundPumps.set(account.userId, async () => {
         if (!online || starting || stopping || restart.pending || !clients.has(account.userId)) return;

@@ -105,6 +105,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     workerInitiativeIntervalMs,
     ...(env.EXECUTOR_CLIENTS_FILE?.trim() && { executorClientsFile: env.EXECUTOR_CLIENTS_FILE.trim() }),
     githubSubscriptionsFile: env.GITHUB_SUBSCRIPTIONS_CONFIG?.trim() || undefined,
+    ...(env.CHROMEHAUS_CONFIG?.trim() && { forumConfig: env.CHROMEHAUS_CONFIG.trim() }),
     homeserver: homeserver.toString().replace(/\/$/, ''),
     matrixHttpVersion: matrixHttpVersion as MatrixHttpVersion,
     adminUrl: adminUrl.toString().replace(/\/$/, ''),

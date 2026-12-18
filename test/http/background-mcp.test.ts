@@ -29,6 +29,30 @@ test('background MCP has scoped authentication and closes at the end of the task
   await assert.rejects(post(server.headers.Authorization, 3));
 });
 
+test('background MCP lets a private agent subscribe, inspect and cancel forum checks', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'forum-mcp-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = { room: '!home:example.com', sender: '@owner:example.com', key: 'demo', session: 'demo' };
+  const queue = new BackgroundTasks(join(root, 'watches.json'), root, undefined, {
+    binding: 'a'.repeat(64), allowed: () => true, check: async () => ({ count: 1, current: () => true }),
+  });
+  const server = await startBackgroundMcp(async (request, signal) => queue.action(request, target, signal), new AbortController().signal);
+  t.after(() => server.close());
+  let id = 0;
+  const rpc = async (method: string, params: object) => (await (await fetch(server.url, { method: 'POST',
+    headers: { ...server.headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) })).json()).result;
+  const call = async (args: object) => JSON.parse((await rpc('tools/call', { name: 'background_tasks', arguments: args })).content[0].text);
+  const schema = (await rpc('tools/list', {})).tools[0].inputSchema.properties;
+  assert.ok(schema.action.enum.includes('subscribe_forum'));
+  assert.equal(schema.interval_minutes.minimum, 1);
+  const sub = await call({ action: 'subscribe_forum', interval_minutes: 15 });
+  assert.equal(sub.forum, 'ChromeHaus');
+  assert.equal(sub.schedule.interval_minutes, 15);
+  assert.deepEqual(await call({ action: 'list' }), [sub]);
+  await call({ action: 'cancel', id: sub.id });
+  assert.deepEqual(await call({ action: 'list' }), []);
+});
+
 test('background MCP advertises and schedules delayed messages', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'background-mcp-timer-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));

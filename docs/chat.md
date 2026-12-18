@@ -21,6 +21,10 @@ Coding bots have separate sessions and use their saved workspace, or `RIFTJACK_W
 
 ## Background task notifications
 
+For [ChromeHaus subscriptions](background-watches.md#chromehaus-subscriptions),
+use `background_tasks` with `{"action":"subscribe_forum","interval_minutes":15}`.
+Only pending posts trigger a turn. Ignoring the notice leaves the posts pending.
+
 Codex, Claude and Pi can register completion watches with the `background_tasks` tool
 on the `riftjack_tasks` MCP server. This lets a bot return with a result after its
 current turn has ended. The tool watches an existing JSON file inside that bot's

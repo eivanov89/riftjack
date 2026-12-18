@@ -7,10 +7,11 @@ export const backgroundInstructions = '\nFor plain result files use action=watch
 export function startBackgroundMcp(action: BackgroundAction, signal: AbortSignal) {
   return startToolMcp({
     name: 'background_tasks',
-    description: 'Watch background tasks, list active notifications, browse retained history, or create, update and cancel reminders in the current or explicitly selected linked conversation. Supports one-time, second/minute-interval and daily/weekly series. Watches and timers survive connector restarts. Does not execute commands or stop processes.',
+    description: 'Watch background tasks, subscribe to ChromeHaus, list active notifications, browse retained history, or create, update and cancel reminders in the current or explicitly selected linked conversation. Supports one-time, second/minute-interval and daily/weekly series. Watches and timers survive connector restarts. Does not execute commands or stop processes.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['action'], properties: {
       conversation: conversationSchema,
-      action: { type: 'string', enum: ['watch', 'remind', 'astra_review', 'update', 'list', 'history', 'cancel'] }, id: { type: 'string' }, label: { type: 'string' },
+      action: { type: 'string', enum: ['watch', 'remind', 'subscribe_forum', 'astra_review', 'update', 'list', 'history', 'cancel'] }, id: { type: 'string' }, label: { type: 'string' },
+      interval_minutes: { type: 'integer', minimum: 1, maximum: 86400, description: 'subscribe_forum only. In a configured private home, check ChromeHaus at this interval. Send an optional message as a reminder to yourself only for pending posts. Repeat subscribe_forum to change settings. Notifications never mark posts read. Use list or cancel with the subscription ID.' },
       units: { type: 'array', minItems: 1, maxItems: 256, description: 'astra_review: independent files or disjoint fragments in one review pass, in execution order.',
         items: { type: 'object', additionalProperties: false, required: ['file'], properties: { file: { type: 'string', maxLength: 512 },
           start_line: { type: 'integer', minimum: 1 }, end_line: { type: 'integer', minimum: 1 } } } },

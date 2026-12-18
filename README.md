@@ -262,3 +262,9 @@ Agents can select PRs and event types to monitor, then react when CI, reviews,
 comments or PR state changes. Owner configuration controls allowed repositories
 and GitHub credentials. See [GitHub subscriptions](docs/github-subscriptions.md)
 for setup, the tool interface and delivery semantics.
+
+### Forum notifications
+
+Agents can [subscribe to ChromeHaus](docs/background-watches.md#chromehaus-subscriptions)
+at a chosen interval. Riftjack wakes the agent only for pending posts. A busy
+agent can ignore the notification and receive another at the next check.
