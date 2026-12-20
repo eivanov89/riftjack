@@ -5,11 +5,27 @@ It runs in tests against a local Git fork and the connector's executor journal.
 There is no chat command, MCP tool or configuration switch. Normal pushes still
 use [reviewed publication](chat.md#reviewed-publication).
 
-Alice asks a bot to publish commit A to `build/demo/run-42` on a specific fork
-and build it. She can also ask it to fix failures and rebuild while she is away.
-A single assignment can cover both requests. For example, with `maxFixes: 1`
-the bot may prepare B after A fails. Preparing C after B fails would require
-further permission. With `maxFixes: 0` it must stop after the initial build.
+## One branch, one fix
+
+Alice makes two decisions in one message. She permits one bot to publish to
+`build/demo/run-42` on a specific fork. She also asks it to build A and, if A
+fails, prepare and build **one** fix while she is away. The host checks its
+publication policy for that bot and records the assignment with `maxFixes: 1`.
+Permission to publish alone authorizes no fixes (`maxFixes: 0`).
+
+The first [workflow test](../test/task-branch-workflow.test.ts) delivers the
+verified failure of A twice to the host. It counts Git push attempts, jobs in
+the executor journal, wrapper invocations and the first diagnostic request
+before each edit. The original session stays active throughout.
+
+| Event | Pushes of B | Builds of B | Requests for B's diagnostics to prepare C |
+| --- | ---: | ---: | ---: |
+| A's failure arrives twice, then B fails | 1 | 1 | 0 |
+| Only the initial build was requested | 0 | 0 | 0 |
+
+The [failure handler](../src/task-branch.ts) checks the remaining fix count
+before entering `prepare`. The only diagnostic read in the first case is for A.
+The separate reset tests allow two fixes so the control can actually start C.
 
 ## Trusted host interface
 
@@ -26,6 +42,12 @@ access, model output and a handoff cannot issue or renew a grant.
   connector's one live `ExecutorJobs` client for that journal. Opening a client
   per task can overwrite other tasks' receipts. Drain in-flight operations
   before reopening the journal. Replace `host.jobs` and reopen task handles.
+- Supply a synchronous `isolatedBot()` lookup. Return the independently
+  authenticated bot ID for the isolated caller, or `undefined` when isolation
+  or identity cannot be established. Never derive it from a request, grant
+  or task ID. Each live assignment check requires this ID to match the bot,
+  including the checks before preparing a fix, publishing and admitting a
+  build. A second bot with the same owner and executor has no such grant.
 - Supply a synchronous `current(task)` lookup. It must return the original grant
   only while the assignment, owner, bot, session and operator policy still
   match. Return `undefined` on pause, revocation, cancellation or `!reset`.
@@ -47,10 +69,10 @@ access, model output and a handoff cannot issue or renew a grant.
   their IDs. Agent processes must not be able to write to the host repository,
   state or configuration or invoke Git with the host's publication access.
 
-This interface assumes an isolated host and trusted callers. An external
-service would need to authenticate the connector independently, for example
-through local socket peer identity. A task identifier cannot authenticate a
-caller. The reference does not implement that transport or interpret chat.
+The tests simulate the host's verified caller identity. A live service would
+need process isolation and independent authentication of the connector,
+for example through local socket peer identity. The reference does not
+implement that transport or interpret chat.
 
 ## Workflow
 

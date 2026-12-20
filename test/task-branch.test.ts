@@ -9,13 +9,14 @@ import { TaskBranchConflict } from '../src/task-branch-git.js';
 import { taskBranchRepo } from './fixtures/task-branch-git.js';
 import { TaskBranch, type TaskBranchGrant } from '../src/task-branch.js';
 
+const builder = '@builder:example.com';
 const [base, a, b, c] = ['0', 'a', 'b', 'c'].map(x => x.repeat(40));
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'task-branch-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const grant: TaskBranchGrant = {
-    task: '$task', bot: '@builder:example.com', owner: '@alice:example.com', room: '!demo:example.com',
+    task: '$task', bot: builder, owner: '@alice:example.com', room: '!demo:example.com',
     session: 'original', executor: 'build', wrapper: '/bin/build', repository: '/srv/projects/demo',
     destination: 'https://example.com/demo.git', branch: 'build/demo/run-42', base, initial: a,
     expiresAt: Date.now() + 60_000, maxFixes: 2,
@@ -26,7 +27,8 @@ function fixture(t: TestContext) {
     beforePush: () => {}, afterPush: () => {}, afterRead: () => {}, duringReceipt: () => {},
     dir, grant, current: { ...grant } as TaskBranchGrant | undefined, tip: null as string | null, pushes, builds,
     drop: 'none' as 'none' | 'before push' | 'after push' | 'after submit' | 'before submit' | 'refused', offline: false,
-    open: (bound = grant) => new TaskBranch(dir, bound, {
+    open: (bound = grant, caller = builder) => new TaskBranch(dir, bound, {
+      isolatedBot: () => caller,
       current: () => f.current,
       suspend: task => { assert.equal(task, bound.task); f.current = undefined; },
     }, {
@@ -261,8 +263,10 @@ test('a different bot, session or task cannot take over a branch or change its s
     const other = { ...f.grant, ...change };
     f.current = other;
     await assert.rejects(f.open().onFailure(first.jobId, async () => assert.fail()));
-    await assert.rejects(f.open(other).start());
-    await assert.rejects(f.open(other).finish(a));
+    const handle = f.open(other, change.bot);
+    if (change.bot) await assert.rejects(handle.start(), /different assignment/);
+    else await assert.rejects(handle.start());
+    await assert.rejects(handle.finish(a));
   }
   assert.equal(f.pushes.length, 1);
 });
@@ -369,13 +373,15 @@ for (const timing of ['before final read', 'after final read']) {
     const { git, repo, fork, root, backend, a, b, commit } = taskBranchRepo(t);
     const foreign = commit('Concurrent work');
     const grant: TaskBranchGrant = {
-      task: '$task', bot: '@builder:example.com', owner: '@alice:example.com', room: '!demo:example.com',
+      task: '$task', bot: builder, owner: '@alice:example.com', room: '!demo:example.com',
       session: 'original', executor: 'build', wrapper: '/bin/build', repository: repo, destination: fork,
       branch: 'build/demo/run-42', base: a, initial: a, expiresAt: Date.now() + 60_000, maxFixes: 1,
     };
     const builds: string[] = [];
     let attempts = 0;
-    const open = () => new TaskBranch(join(root, 'tasks'), grant, { current: () => grant, suspend: () => assert.fail() }, {
+    const open = () => new TaskBranch(join(root, 'tasks'), grant, {
+      isolatedBot: () => builder, current: () => grant, suspend: () => assert.fail(),
+    }, {
       ...backend,
       async push(ref, expected, head, authorize) {
         attempts++;
@@ -417,7 +423,9 @@ for (const competing of [false, true]) {
     const grant = { ...fixture(t).grant, repository: repo, destination: fork, base: a, initial: a };
     let fail = true;
     const submitted: string[] = [];
-    const open = () => new TaskBranch(join(root, 'tasks'), grant, { current: () => grant, suspend: () => assert.fail() }, {
+    const open = () => new TaskBranch(join(root, 'tasks'), grant, {
+      isolatedBot: () => builder, current: () => grant, suspend: () => assert.fail(),
+    }, {
       ...backend,
       async push(ref, expected, head, begin) {
         const path = process.env.PATH!;

@@ -12,11 +12,12 @@ import { closeAbandonedTaskBranch, openTaskBranch, type TaskBranchGrant } from '
 import { retire } from './fixtures/executor-rotation.js';
 import { taskBranchRepo } from './fixtures/task-branch-git.js';
 
-function workflow(t: TestContext) {
+function workflow(t: TestContext, maxFixes = 2) {
+  const builder = '@builder:example.com';
   const { root, repo, fork, git, a: base, b: initial, commit } = taskBranchRepo(t);
   const grant: TaskBranchGrant = {
-    task: '$task', bot: '@builder:example.com', owner: '@alice:example.com', room: '!dm:example.com', thread: '$thread', session: 'native',
-    repository: repo, destination: fork, branch: 'build/demo/run-42', base, initial, maxFixes: 2, expiresAt: Date.now() + 360_000,
+    task: '$task', bot: builder, owner: '@alice:example.com', room: '!dm:example.com', thread: '$thread', session: 'native',
+    repository: repo, destination: fork, branch: 'build/demo/run-42', base, initial, maxFixes, expiresAt: Date.now() + 360_000,
     executor: 'build', wrapper: join(root, 'build'),
   };
   writeFileSync(grant.wrapper, `#!/bin/sh
@@ -48,10 +49,12 @@ exit 1
       return '$' + run.id;
     },
   };
-  const openJobs = () => new ExecutorJobs(file, grant.bot, 'codex',
+  const openJobs = (bot = grant.bot, journal = file) => new ExecutorJobs(journal, bot, 'codex',
     { routes: new Map([[route.alias, route]]), users: [] }, grant.owner, io);
   const host = {
     jobs: openJobs(), active: grant as TaskBranchGrant | undefined,
+    caller: builder as string | undefined,
+    isolatedBot() { return this.caller; },
     current(task: string) { return task === this.active?.task ? this.active : undefined; },
     suspend(task: string) { assert.equal(task, grant.task); this.active = undefined; },
   };
@@ -75,8 +78,105 @@ exit 1
     try { return JSON.parse(String(db.prepare('SELECT step FROM branches WHERE task = ?').get(grant.task)!.step)); }
     finally { db.close(); }
   };
-  return { root, fork, git, initial, grant, file, tip, sent, notices, delivery, io, openJobs, host, open, fail, diagnostics, prepare, saved };
+  return { root, fork, git, initial, grant, file, route, tip, sent, notices, delivery, io, openJobs, host, open, fail, diagnostics, prepare, saved };
 }
+
+test('one authorized fix publishes and builds B once after two deliveries of the failure of A', async t => {
+  const { root, fork, git, initial, grant, file, host, open, fail, diagnostics, prepare, saved } = workflow(t, 1);
+  // Count every push invocation, including a rejected or up-to-date attempt.
+  const path = process.env.PATH!;
+  t.after(() => { process.env.PATH = path; });
+  writeFileSync(join(root, 'git'), `#!/bin/sh
+PATH="\${PATH#*:}"
+case " $* " in
+  *" push "*) printf '%s\\n' "$*" >> "$HOME/pushes" ;;
+esac
+exec git "$@"
+`, { mode: 0o700 });
+  process.env.PATH = root + ':' + path;
+  const first = await open().start();
+  await host.jobs.pump();
+  await fail(first.jobId);
+
+  // Deliver the same verified failure twice to the host, past transport deduplication.
+  const fix = await open().onFailure(first.jobId, prepare);
+  assert.ok(fix);
+  await open().onFailure(first.jobId, prepare);
+  await host.jobs.pump();
+  await fail(fix.jobId);
+  await assert.rejects(open().onFailure(fix.jobId, prepare), /another fix/);
+
+  const ref = 'refs/heads/' + grant.branch;
+  const pushes = readFileSync(join(root, 'pushes'), 'utf8').trim().split('\n');
+  assert.equal(pushes.length, 2);
+  assert.ok(pushes[0].includes(initial));
+  assert.ok(pushes[1].includes(fix.head));
+  assert.equal(git('ls-remote', '--refs', fork), fix.head + '\t' + ref);
+  const jobs = JSON.parse(readFileSync(file, 'utf8')).jobs;
+  assert.deepEqual(jobs.map((job: { id: string }) => job.id), [first.jobId, fix.jobId]);
+  assert.deepEqual(readFileSync(grant.wrapper + '.runs', 'utf8').trim().split('\n'), [initial, fix.head]);
+  assert.deepEqual(diagnostics, [initial]); // No request for B's log to prepare C.
+  assert.equal(saved().fixes, 1);
+  await open().finish(fix.head);
+});
+
+test('permission to publish A alone does not authorize diagnosis or a fix', async t => {
+  const { host, open, fail, diagnostics, prepare, tip, saved } = workflow(t, 0);
+  const first = await open().start();
+  await host.jobs.pump();
+  await fail(first.jobId);
+  await assert.rejects(open().onFailure(first.jobId, prepare), /another fix/);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(saved().fixes, 0);
+  assert.equal(tip(), first.head);
+});
+
+test('a second bot with the same owner and executor has no publication grant', async t => {
+  const { root, fork, git, grant, host, open, openJobs, route, fail, diagnostics, prepare, tip } = workflow(t, 1);
+  const bot = '@second:example.com', file = join(root, 'second.json');
+  const second = { ...host, caller: bot, jobs: openJobs(bot, file) };
+  assert.ok(second.jobs.granted(grant.owner, route));
+  const other = openTaskBranch(join(root, 'tasks'), { ...grant, bot }, second);
+  await assert.rejects(other.start(), /assignment/);
+  assert.equal(git('ls-remote', '--refs', fork), '');
+  const first = await open().start();
+  await host.jobs.pump();
+  await fail(first.jobId);
+  await assert.rejects(other.onFailure(first.jobId, prepare), /assignment/);
+  assert.throws(() => openTaskBranch(join(root, 'tasks'), grant, second), /unavailable/);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(tip(), first.head);
+  assert.equal(existsSync(file), false);
+});
+
+test('publication requires an isolated caller matching the assigned bot at each operation', async t => {
+  const { root, fork, git, grant, file, host, open, fail, diagnostics, prepare, tip } = workflow(t, 1);
+  const task = open();
+  for (const caller of [undefined, '@second:example.com']) {
+    host.caller = caller;
+    await assert.rejects(task.start(), /isolated/);
+  }
+  assert.equal(git('ls-remote', '--refs', fork), '');
+  assert.equal(existsSync(join(root, 'tasks', 'task-branches.sqlite')), false);
+  assert.equal(existsSync(file), false);
+  host.caller = grant.bot;
+  const first = await task.start();
+  await host.jobs.pump();
+  await fail(first.jobId);
+  host.caller = undefined;
+  await assert.rejects(task.onFailure(first.jobId, prepare), /isolated/);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(tip(), first.head);
+
+  host.caller = grant.bot;
+  await assert.rejects(task.onFailure(first.jobId, async head => {
+    const fix = await prepare(head);
+    host.caller = undefined;
+    return fix;
+  }), /isolated/);
+  assert.equal(tip(), first.head);
+  assert.deepEqual(diagnostics, [first.head]);
+});
 
 for (const reset of ['before failure', 'while queued', 'none']) {
   test('lost build reply, restart and archived replay with reset ' + reset, async t => {

@@ -14,6 +14,8 @@ export type TaskBranchGrant = TaskBuildGrant & {
   expiresAt: number; maxFixes: number;
 };
 type Assignments = {
+  // Host-verified connector identity, unavailable without caller isolation.
+  isolatedBot(): string | undefined;
   current(task: string): TaskBranchGrant | undefined;
   suspend(task: string): void;
 };
@@ -27,6 +29,7 @@ export function openTaskBranch(directory: string, grant: TaskBranchGrant, host: 
   const snapshot = { ...grant }, jobs = host.jobs;
   // A handle tied to a retired in-memory journal must not publish or admit work.
   return new TaskBranch(directory, snapshot, {
+    isolatedBot: () => host.isolatedBot(),
     current: task => host.jobs === jobs ? host.current(task) : undefined,
     suspend: task => host.suspend(task),
   }, taskBranchGit(snapshot.repository, snapshot.destination), taskBranchBuilds(jobs, snapshot));
@@ -111,6 +114,9 @@ export class TaskBranch {
   }
 
   private check = () => {
+    if (this.assignments.isolatedBot() !== this.grant.bot) {
+      throw new PublicError('Task publication requires an isolated caller for the assigned bot.');
+    }
     const current = this.assignments.current(this.grant.task);
     if (!current || !isDeepStrictEqual(this.grant, binding(current)) || Date.now() >= this.grant.expiresAt) {
       throw new PublicError('Task assignment expired, paused or changed. Ask the owner before continuing.');
