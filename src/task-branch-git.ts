@@ -6,8 +6,11 @@ import { PublicError } from './errors.js';
 
 const exec = promisify(execFile);
 
+export class PushNotStarted extends PublicError {}
+export class InvalidTaskRevision extends PublicError {}
+
 export class TaskBranchConflict extends PublicError {
-  constructor() { super('Task branch tip changed or the server rejected the update.'); }
+  constructor(readonly atTarget = false) { super('Task branch tip changed or the server rejected the update.'); }
 }
 
 // The host provisions these paths and its credential helper. Neither the agent
@@ -15,26 +18,46 @@ export class TaskBranchConflict extends PublicError {
 export function taskBranchGit(repository: string, destination: string) {
   const local = isAbsolute(destination);
   if (!isAbsolute(repository) || /[\x00-\x1f\x7f]/.test(repository + destination)) throw new PublicError('Invalid task repository or destination.');
+  let remotePath: string | undefined;
   if (!local) {
     if (!destination.startsWith('https://')) throw new PublicError('Use an absolute bare fork path or HTTPS URL.');
     const url = new URL(destination);
     if (url.username || url.password || /[?#]/.test(destination) || url.href !== destination) throw new PublicError('Use a canonical credential-free HTTPS URL.');
+    remotePath = decodeURI(url.pathname).slice(1).replace(/(?:\.git)?\/?$/i, '').toLowerCase();
+  }
+
+  // This decides whether an update can be retried. Never expose the server's
+  // diagnostic or infer rejection from a generic HTTP or transport failure.
+  function refused(stderr = '') {
+    if (!remotePath) return false;
+    return stderr.split(/\r?\n/).some(line => {
+      const match = /^remote: (?:ERROR: )?Permission to (.+?) denied to .+\.$/i.exec(line);
+      return match?.[1].replace(/\.git$/i, '').toLowerCase() === remotePath;
+    });
   }
 
   async function git(cwd: string, ...args: string[]) {
     const { PATH, HOME, TMPDIR } = process.env;
+    let started = false;
     try {
       const command = exec('git', ['-c', 'http.followRedirects=false', ...args], {
         cwd, timeout: 120_000, encoding: 'utf8',
         env: { PATH, HOME, TMPDIR, LC_ALL: 'C', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: local ? 'file' : 'https' },
       });
+      started = command.child.pid !== undefined;
       command.child.stdin?.end();
       return (await command).stdout;
     } catch (cause) {
-      // Git's porcelain format distinguishes a refused ref update from a
-      // disconnect without a result. Only the latter needs reconciliation.
-      if (args[0] === 'push' && cause instanceof Error && 'stdout' in cause &&
-          /^!\t[^\t\n]+\t\[(?:remote )?rejected\]/m.test(String(cause.stdout))) throw new TaskBranchConflict();
+      if (args[0] === 'merge-base' && cause instanceof Error && 'code' in cause && cause.code === 1) {
+        throw new InvalidTaskRevision('The task commit must descend from the required base.');
+      }
+      if (args[0] === 'push' && !started) throw new PushNotStarted('Git push could not start.', { cause });
+      if (args[0] === 'push' && cause instanceof Error) {
+        const { stdout, stderr } = cause as { stdout?: string; stderr?: string };
+        if (/^!\t[^\t\n]+\t\[(?:remote )?rejected\]/m.test(stdout ?? '') || refused(stderr)) {
+          throw new TaskBranchConflict();
+        }
+      }
       throw new PublicError('Task branch Git operation failed (' + args[0] + ').', { cause });
     }
   }
@@ -50,7 +73,7 @@ export function taskBranchGit(repository: string, destination: string) {
   async function verify(base: string, head: string) {
     const oid = await source();
     for (const id of new Set([base, head])) {
-      if (!oid.test(id) || await git(repository, 'cat-file', '-t', id) !== 'commit\n') throw new PublicError('Expected a full commit ID.');
+      if (!oid.test(id) || await git(repository, 'cat-file', '-t', id) !== 'commit\n') throw new InvalidTaskRevision('Expected a full commit ID.');
     }
     if (head !== base) await git(repository, 'merge-base', '--is-ancestor', base, head);
   }
@@ -69,23 +92,32 @@ export function taskBranchGit(repository: string, destination: string) {
       throw new PublicError('Task publication requires a literal destination without Git URL rewriting.');
     }
     const result = await git(repository, 'ls-remote', '--refs', '--symref', '--', destination, ref);
+    // ls-remote matches suffixes, including refs/original/refs/heads/...
     if (!result) return null;
-    const id = result.split('\t')[0];
-    if (!oid.test(id) || result !== id + '\t' + ref + '\n') throw new PublicError('Expected one direct branch tip.');
-    return id;
+    if (!result.endsWith('\n')) throw new PublicError('Incomplete remote ref listing.');
+    let found: string | null = null;
+    for (const record of result.slice(0, -1).split('\n')) {
+      const [id, name, extra] = record.split('\t');
+      if (!name || extra !== undefined) throw new PublicError('Invalid remote ref listing.');
+      if (name !== ref) continue;
+      if (found || !oid.test(id)) throw new PublicError('Expected one direct branch tip.');
+      found = id;
+    }
+    return found;
   }
 
-  async function push(ref: string, expected: string | null, head: string, authorize?: () => void) {
+  async function push(ref: string, expected: string | null, head: string, beforePush: () => void) {
     await verify(expected ?? head, head);
-    if (await tip(ref) !== expected) throw new TaskBranchConflict();
+    const observed = await tip(ref);
+    if (observed !== expected) throw new TaskBranchConflict(observed === head);
     // The lease covers races after the read. An explicit commit expression
     // disambiguates a local branch whose name happens to equal the object ID.
-    authorize?.();
+    beforePush();
     const result = await git(repository, 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
       '--force-with-lease=' + ref + ':' + (expected ?? ''), '--', destination, head + '^{commit}:' + ref);
     // Git reports success without testing the lease if another writer
     // already installed this exact commit. We know this push did not win.
-    if (/^=\t/m.test(result)) throw new TaskBranchConflict();
+    if (/^=\t/m.test(result)) throw new TaskBranchConflict(true);
   }
 
   return { tip, verify, push };

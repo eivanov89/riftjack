@@ -375,6 +375,10 @@ Run `npm --prefix ../riftjack run check:config` from the agent instance director
 6. Send `!reset` in the originating thread. Remote work continues. The replacement session receives no automatic wake for the previous session, including a completion already waiting for admission. The authorized human can ask for the active journal entry’s status or log by job ID in the same DM and thread.
 7. For a second task, ask Claude in its own DM to push its revision and submit it with its own request ID. Its build uses the same host queue and its completion returns to Claude's original conversation.
 
+The [temporary task branch reference](task-branches.md) demonstrates how a
+host could handle a limited number of fixes and rebuilds after a failure.
+It is available in tests only.
+
 ### Retired executor receipts
 
 Store the retired receipts as a JSON array at `executor-jobs.json.retired` beside `executor-jobs.json`. Both files must be separate regular files without symbolic or hard links. To relocate storage, move the entire bot directory and link the directory. Give each executor bot its own directory, separate from `DATA_DIR`, even before its first job. Keep the layout fixed while the connector runs.

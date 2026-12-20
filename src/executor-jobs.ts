@@ -1,8 +1,9 @@
 import { criticalWrite } from './disk-ballast.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { saveJson } from '../scripts/executor-storage.mjs';
+import { replaceJson, syncDirectory } from '../scripts/executor-storage.mjs';
 import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
 import { conversationKey, type MatrixEvent } from './bridge.js';
 import { validCommandArgv } from './command-argv.js';
@@ -91,6 +92,8 @@ export function readExecutorJournal(file: string, bot: string, backend: Job['bac
   return { jobs, retired, retiredSha256: data.retiredSha256 as string | undefined };
 }
 
+class AdmissionDenied extends Error {}
+
 export class ExecutorJobs {
   static open(mode: 'linked' | 'independent', ...args: ConstructorParameters<typeof ExecutorJobs>) {
     // Validate both files across policy and session changes. Only independent bots run the client.
@@ -115,10 +118,25 @@ export class ExecutorJobs {
     }
   }
   private healthy() { if (this.storageError) throw this.storageError; }
-  private save() {
+  private save(jobs = this.jobs, authorize?: () => void) {
     this.healthy();
-    try { criticalWrite(() => saveJson(this.file, { version: this.retiredSha256 === undefined ? 1 : 2, jobs: this.jobs, retiredSha256: this.retiredSha256 })); }
-    catch (cause) {
+    const journal = { version: this.retiredSha256 === undefined ? 1 : 2, jobs, retiredSha256: this.retiredSha256 };
+    let replaced = false;
+    try {
+      criticalWrite(() => {
+        if (!replaced) {
+          executorFileExists(this.file + '.tmp');
+          replaceJson(this.file, journal, () => {
+            try { authorize?.(); }
+            catch (cause) { throw new AdmissionDenied('Admission refused.', { cause }); }
+          });
+          replaced = true;
+        }
+        // After rename the job is admitted. Retry only the directory sync.
+        syncDirectory(dirname(this.file));
+      });
+    } catch (cause) {
+      if (cause instanceof AdmissionDenied) throw cause.cause;
       this.storageError = new PublicError('Executor client journal write failed. Repair storage and restart to recover saved work.', { cause });
       throw this.storageError;
     }
@@ -133,26 +151,53 @@ export class ExecutorJobs {
   executionRoom(room: string) {
     return this.jobs.some(j => j.route.room === room) || [...this.policy?.routes.values() ?? []].some(route => route.room === room);
   }
+  private activeRequest(origin: Origin, requestId: string, submitting: boolean) {
+    const job = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === requestId);
+    if (!job && submitting && this.retired.some(j => j.requestId === requestId && sameScope(j.origin, origin))) {
+      throw new PublicError('This request_id is archived. Only the originating native session can inspect its disposition using the saved job_id.');
+    }
+    return job;
+  }
+  private admit(origin: Origin, requestId: string, route: ExecutorRoute, run: Run, authorize?: () => void): Job {
+    const id = randomUUID();
+    if (this.jobs.length >= clientJobLimit) throw new PublicError('The executor client journal is full.');
+    if (requestBody(route, id, 'run', run).length > 16000) throw new PublicError('Executor request exceeds 16000 characters.');
+    const job: Job = { id, bot: this.bot, backend: this.backend, origin: { ...origin }, route, requestId, run, ops: [operation(id, 'run')] };
+    this.save([...this.jobs, job], authorize);
+    this.jobs.push(job);
+    return job;
+  }
   // Unlike ordinary status inspection, continuing a task cannot cross a reset.
-  // Read only: a missing receipt must never schedule work during recovery.
-  taskReceiptReader(bot: string, origin: Origin, executor: string) {
+  taskRuns(bot: string, origin: Origin, executor: string) {
     const configured = this.policy?.routes.get(executor);
-    if (!configured || bot !== this.bot || origin.sender !== this.owner) throw new PublicError('Task build unavailable.');
+    if (!configured || bot !== this.bot || origin.sender !== this.owner || !origin.session || !origin.event) {
+      throw new PublicError('Task build unavailable.');
+    }
     const route = { ...configured };
     const check = () => {
       this.healthy();
       if (this.io.stopping() || !this.granted(origin.sender, route)) throw new PublicError('Task build unavailable.');
     };
     check();
-    return (input: { request_id: string; executor: string; argv: string[] }) => {
+    const lookup = (requestId: string, argv: string[], submitting: boolean) => {
       check();
-      const job = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
-      if (!job) return;
-      if (job.origin.session !== origin.session || job.origin.key !== origin.key || job.origin.event !== origin.event ||
-        input.executor !== route.alias || !isDeepStrictEqual(job.route, route) || !isDeepStrictEqual(job.run, runInput(input))) {
+      const run = runInput({ action: 'run', request_id: requestId, executor, argv });
+      const job = this.activeRequest(origin, requestId, submitting);
+      if (job && (job.origin.session !== origin.session || job.origin.key !== origin.key || job.origin.event !== origin.event ||
+          !isDeepStrictEqual(job.route, route) || !isDeepStrictEqual(job.run, run))) {
         throw new PublicError('The build receipt does not match the current assignment.');
       }
-      return { id: job.id, failed: job.observation?.jobId === job.id && job.observation.state === 'failed' };
+      return { job, run };
+    };
+    return {
+      find(requestId: string, argv: string[]) {
+        const { job } = lookup(requestId, argv, false);
+        if (job) return { id: job.id, state: job.observation?.jobId === job.id ? job.observation.state : undefined };
+      },
+      submit: (requestId: string, argv: string[], authorize: () => void) => {
+        const { job, run } = lookup(requestId, argv, true);
+        return (job ?? this.admit(origin, requestId, route, run, authorize)).id;
+      },
     };
   }
   call(input: unknown, origin: Origin): string {
@@ -163,10 +208,8 @@ export class ExecutorJobs {
     if (!record(input)) throw new PublicError('Supply an executor_jobs action.');
     if (input.action === 'run') {
       const run = runInput(input);
-      const existing = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
-      if (!existing && this.retired.some(j => j.requestId === input.request_id && sameScope(j.origin, origin))) {
-        throw new PublicError('This request_id is archived. Only the originating native session can inspect its disposition using the saved job_id.');
-      }
+      const requestId = input.request_id as string;
+      const existing = this.activeRequest(origin, requestId, true);
       const alias = input.executor ?? existing?.route.alias ?? this.policy!.default;
       const route = typeof alias === 'string' && this.policy!.routes.get(alias);
       if (!route) throw new PublicError('Choose an executor alias from ' + [...this.policy!.routes.keys()].join(', ') + '.');
@@ -176,11 +219,8 @@ export class ExecutorJobs {
         }
         return view(existing, this.jobs.length);
       }
-      const id = randomUUID();
-      if (this.jobs.length >= clientJobLimit) throw new PublicError('The executor client journal is full.');
-      if (requestBody(route, id, 'run', run).length > 16000) throw new PublicError('Executor request exceeds 16000 characters.');
-      const job: Job = { id, bot: this.bot, backend: this.backend, origin: { ...origin }, route, requestId: input.request_id as string, run, ops: [operation(id, 'run')] };
-      this.jobs.push(job); this.save(); return view(job, this.jobs.length);
+      const job = this.admit(origin, requestId, route, run);
+      return view(job, this.jobs.length);
     }
     const action = input.action;
     if ((action !== 'status' && action !== 'log' && action !== 'cancel') || !validId(input.job_id) ||

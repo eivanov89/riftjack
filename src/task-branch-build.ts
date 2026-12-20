@@ -16,23 +16,13 @@ export function taskBranchBuilds(jobs: ExecutorJobs, grant: TaskBuildGrant) {
     throw new PublicError('Invalid task build grant.');
   }
   const origin = { room, thread, session, sender: owner, key: conversationKey(room, owner, thread), event: 'task-branch:' + task };
-  const lookup = jobs.taskReceiptReader(bot, origin, executor);
-  function receipt(requestId: string, head: string, authorize?: () => void) {
+  const builds = jobs.taskRuns(bot, origin, executor);
+  function command(head: string) {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) throw new PublicError('Build a full commit ID.');
-    const input = { action: 'run', request_id: requestId, executor, argv: [wrapper, head] };
-    const saved = lookup(input);
-    if (saved) return saved;
-    if (!authorize) throw new PublicError('No matching active build. Reconcile the executor journal before continuing.');
-    authorize();
-    const id: string = JSON.parse(jobs.call(input, origin)).job_id;
-    return { id, failed: false };
+    return [wrapper, head];
   }
   return {
-    submit: (requestId: string, head: string, authorize: () => void) => receipt(requestId, head, authorize).id,
-    recover: (requestId: string, head: string) => receipt(requestId, head).id,
-    failed(requestId: string, head: string, jobId: string) {
-      const job = receipt(requestId, head);
-      return job.id === jobId && job.failed;
-    },
+    find: (requestId: string, head: string) => builds.find(requestId, command(head)),
+    submit: (requestId: string, head: string, authorize: () => void) => builds.submit(requestId, command(head), authorize),
   };
 }
