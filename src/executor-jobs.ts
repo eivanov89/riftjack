@@ -133,6 +133,28 @@ export class ExecutorJobs {
   executionRoom(room: string) {
     return this.jobs.some(j => j.route.room === room) || [...this.policy?.routes.values() ?? []].some(route => route.room === room);
   }
+  // Unlike ordinary status inspection, continuing a task cannot cross a reset.
+  // Read only: a missing receipt must never schedule work during recovery.
+  taskReceiptReader(bot: string, origin: Origin, executor: string) {
+    const configured = this.policy?.routes.get(executor);
+    if (!configured || bot !== this.bot || origin.sender !== this.owner) throw new PublicError('Task build unavailable.');
+    const route = { ...configured };
+    const check = () => {
+      this.healthy();
+      if (this.io.stopping() || !this.granted(origin.sender, route)) throw new PublicError('Task build unavailable.');
+    };
+    check();
+    return (input: { request_id: string; executor: string; argv: string[] }) => {
+      check();
+      const job = this.jobs.find(j => sameScope(j.origin, origin) && j.requestId === input.request_id);
+      if (!job) return;
+      if (job.origin.session !== origin.session || job.origin.key !== origin.key || job.origin.event !== origin.event ||
+        input.executor !== route.alias || !isDeepStrictEqual(job.route, route) || !isDeepStrictEqual(job.run, runInput(input))) {
+        throw new PublicError('The build receipt does not match the current assignment.');
+      }
+      return { id: job.id, failed: job.observation?.jobId === job.id && job.observation.state === 'failed' };
+    };
+  }
   call(input: unknown, origin: Origin): string {
     this.healthy();
     if (this.io.stopping()) throw new PublicError('The connector is stopping.');
