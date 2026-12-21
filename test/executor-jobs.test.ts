@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
+import { syncDirectory } from '../scripts/executor-storage.mjs';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { Bridge, sessionKey } from '../src/bridge.js';
 import { BackgroundTasks } from '../src/background-tasks.js';
@@ -74,13 +75,16 @@ test('submission is durable, scoped, normalized and binds retries to the origina
 
 function traceJournal(t: TestContext, f: ReturnType<typeof setup>, full: () => boolean) {
   const events: string[] = [];
+  const journalDir = fs.statSync(f.dir, { bigint: true });
   const { renameSync, fsyncSync } = fs;
   const rename = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     renameSync(from, to);
     if (to === join(f.dir, 'jobs.json')) events.push('rename');
   });
   const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
-    const directory = fs.fstatSync(fd).isDirectory();
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const directory = stat.isDirectory();
+    if (directory && (stat.dev !== journalDir.dev || stat.ino !== journalDir.ino)) return fsyncSync(fd);
     if (directory && full()) {
       events.push('ENOSPC');
       throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
@@ -120,6 +124,10 @@ for (const failures of [2, 3, 4]) {
     const f = setup(t);
     let full = true;
     const events = traceJournal(t, f, () => full);
+    // Flushing the workspace must neither consume a journal fault nor count as recovery.
+    syncDirectory(f.workspace);
+    assert.equal(events.length, 0);
+
     const journal = () => JSON.parse(readFileSync(join(f.dir, 'jobs.json'), 'utf8')).jobs;
     assert.throws(() => f.open().call(run, origin), /journal write failed/);
     const id = journal()[0].id;
@@ -143,9 +151,10 @@ for (const failures of [2, 3, 4]) {
     assert.equal(receipt.state, failures === 2 ? 'pending_submission' : 'send_uncertain');
     await recovered.pump();
     await recovered.pump();
-    const beforeSend = events.slice(restart, events.indexOf('send'));
-    assert.equal(beforeSend.at(-1), 'directory');
-    if (receipt.state === 'send_uncertain') assert.deepEqual(beforeSend, ['directory']);
+    const throughSend = events.slice(restart, events.indexOf('send') + 1);
+    assert.deepEqual(throughSend, receipt.state === 'send_uncertain'
+      ? ['directory', 'send']
+      : ['file', 'rename', 'directory', 'send']);
     assert.deepEqual(f.sent.map(s => s.content['riftjack.executor_request'].jobId), [id]);
     assert.equal(journal().length, 1);
   });
