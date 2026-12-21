@@ -6,9 +6,9 @@ to the public project's notes and explain how to read the installed copy.
 
 ## Shared executor results
 
-New [shared-room completion notifications](executor.md#link-an-existing-agent-room)
-include the final job state in `riftjack.executor_result.state`, even when
-a job was cancelled before launch.
+New Matrix completion events in [shared executor rooms](executor.md#link-an-existing-agent-room)
+include the final job state in `riftjack.executor_result.state`, even for jobs
+cancelled before launch. Events queued before the executor upgrade may omit `state`.
 
 ## Messages during a busy turn
 
