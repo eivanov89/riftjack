@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, realpathSync, renameSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, linkSync, realpathSync, renameSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ import { Bridge, sessionKey } from '../src/bridge.js';
 import { BackgroundTasks } from '../src/background-tasks.js';
 import { State } from '../src/state.js';
 import { CONFIG_EXIT_CODE } from '../src/restart.js';
+import { configureBallast, DiskBallast } from '../src/disk-ballast.js';
 import { ExecutorJobs, type ExecutorClientTransport } from '../src/executor-jobs.js';
 import { loadExecutorClients } from '../src/executor-clients.js';
 import { executorCrypto } from './fixtures/executor-crypto.js';
@@ -69,6 +71,86 @@ test('submission is durable, scoped, normalized and binds retries to the origina
   assert.equal(JSON.parse(resumed.call({ action: 'cancel', job_id: job.job_id }, origin)).cancel_requested, true);
   f.revoke(); await resumed.pump(); assert.equal(f.sent.length, 1);
 });
+
+function traceJournal(t: TestContext, f: ReturnType<typeof setup>, full: () => boolean) {
+  const events: string[] = [];
+  const { renameSync, fsyncSync } = fs;
+  const rename = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    renameSync(from, to);
+    if (to === join(f.dir, 'jobs.json')) events.push('rename');
+  });
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    const directory = fs.fstatSync(fd).isDirectory();
+    if (directory && full()) {
+      events.push('ENOSPC');
+      throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+    }
+    fsyncSync(fd);
+    events.push(directory ? 'directory' : 'file');
+  });
+  syncBuiltinESMExports();
+  t.after(() => { flush.mock.restore(); rename.mock.restore(); syncBuiltinESMExports(); });
+  const send = f.io.send;
+  f.io.send = async (...args) => { events.push('send'); return send(...args); };
+  return events;
+}
+
+test('run retries only directory sync after releasing the reserve and reuses the saved job', async t => {
+  const f = setup(t);
+  const ballast = new DiskBallast(f.dir, 1, () => 10 * 1024 ** 3);
+  await ballast.maintain();
+  assert.equal(ballast.remaining, 1);
+  configureBallast(ballast);
+  t.after(() => configureBallast());
+  const events = traceJournal(t, f, () => ballast.remaining > 0);
+  const job = JSON.parse(f.open().call(run, origin));
+  assert.deepEqual(events, ['file', 'rename', 'ENOSPC', 'directory']);
+  assert.equal(ballast.remaining, 0);
+
+  const resumed = f.open();
+  assert.deepEqual(JSON.parse(resumed.call(run, origin)), job);
+  assert.equal(JSON.parse(readFileSync(join(f.dir, 'jobs.json'), 'utf8')).jobs.length, 1);
+  await resumed.pump();
+  await resumed.pump();
+  assert.deepEqual(f.sent.map(s => s.content['riftjack.executor_request'].jobId), [job.job_id]);
+});
+
+for (const failures of [2, 3, 4]) {
+  test('run waits for a successful directory sync across restarts after ' + failures + ' failures', async t => {
+    const f = setup(t);
+    let full = true;
+    const events = traceJournal(t, f, () => full);
+    const journal = () => JSON.parse(readFileSync(join(f.dir, 'jobs.json'), 'utf8')).jobs;
+    assert.throws(() => f.open().call(run, origin), /journal write failed/);
+    const id = journal()[0].id;
+    assert.equal(f.sent.length, 0);
+
+    // A rename can leave the job, ciphertext and finally the uncertain marker
+    // readable on successive restarts without any successful directory sync.
+    for (let i = 1; i < failures; i++) {
+      const client = f.open();
+      assert.equal(JSON.parse(client.call(run, origin)).job_id, id);
+      await assert.rejects(client.pump(), /journal write failed/);
+      assert.equal(f.sent.length, 0);
+    }
+    assert.equal(events.filter(event => event === 'ENOSPC').length, failures);
+
+    full = false;
+    const restart = events.length;
+    const recovered = f.open();
+    const receipt = JSON.parse(recovered.call(run, origin));
+    assert.equal(receipt.job_id, id);
+    assert.equal(receipt.state, failures === 2 ? 'pending_submission' : 'send_uncertain');
+    await recovered.pump();
+    await recovered.pump();
+    const beforeSend = events.slice(restart, events.indexOf('send'));
+    assert.equal(beforeSend.at(-1), 'directory');
+    if (receipt.state === 'send_uncertain') assert.deepEqual(beforeSend, ['directory']);
+    assert.deepEqual(f.sent.map(s => s.content['riftjack.executor_request'].jobId), [id]);
+    assert.equal(journal().length, 1);
+  });
+}
+
 test('uncertain send retries identical ciphertext and transaction after restart', async t => {
   const f = setup(t), jobs = f.open();
   const send = f.io.send;

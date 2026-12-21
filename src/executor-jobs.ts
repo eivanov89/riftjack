@@ -119,20 +119,22 @@ export class ExecutorJobs {
   }
   private healthy() { if (this.storageError) throw this.storageError; }
   private save(jobs = this.jobs, authorize?: () => void) {
+    this.syncJournal(() => {
+      executorFileExists(this.file + '.tmp');
+      const journal = { version: this.retiredSha256 === undefined ? 1 : 2, jobs, retiredSha256: this.retiredSha256 };
+      replaceJson(this.file, journal, () => {
+        try { authorize?.(); }
+        catch (cause) { throw new AdmissionDenied('Admission refused.', { cause }); }
+      });
+    });
+  }
+  private syncJournal(replace?: () => void) {
     this.healthy();
-    const journal = { version: this.retiredSha256 === undefined ? 1 : 2, jobs, retiredSha256: this.retiredSha256 };
-    let replaced = false;
     try {
       criticalWrite(() => {
-        if (!replaced) {
-          executorFileExists(this.file + '.tmp');
-          replaceJson(this.file, journal, () => {
-            try { authorize?.(); }
-            catch (cause) { throw new AdmissionDenied('Admission refused.', { cause }); }
-          });
-          replaced = true;
-        }
-        // After rename the job is admitted. Retry only the directory sync.
+        replace?.();
+        // Once renamed, retry only the directory sync after releasing disk space.
+        replace = undefined;
         syncDirectory(dirname(this.file));
       });
     } catch (cause) {
@@ -291,7 +293,10 @@ export class ExecutorJobs {
         this.healthy();
         // A crash from here through acknowledgement may follow a successful remote PUT.
         const retry = op.uncertain;
-        if (!retry) { op.uncertain = true; this.save(); }
+        // A reopened journal can show the uncertain marker even if its directory
+        // sync failed. Confirm the existing replacement before reusing the send.
+        if (retry) this.syncJournal();
+        else { op.uncertain = true; this.save(); }
         const event = await this.io.send(job.route.room, op.txn, op.ciphertext);
         if (!event || typeof event !== 'string') throw Error('Missing Matrix event ID.');
         if (op.request && op.request !== event && !retry) throw Error('Conflicting Matrix request references.');
