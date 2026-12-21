@@ -12,7 +12,10 @@ export type ExecutorEvent = { type?: string; sender?: string; event_id?: string;
 type Result = { status: string; pid?: number; started?: number; updated?: number; finished?: number; code?: number | null; signal?: string | null; bytes?: number };
 type Job = { operation?: ExecutorOperation; bodyHash?: string; request: RunRequest; policy: string; room: string; sender: string; event: string; dir: string; state: string;
   offset: number; progressAt: number; wakeAt?: number; wakeOffset?: number; reported?: boolean; uncertaintyReported?: boolean; result?: Result };
-export type ExecutorPost = { observation?: ExecutorObservation; id: string; room: string; sender: string; event: string; body: string; file?: string; wake?: { jobId: string; reason: 'completed' | 'uncertain' | 'response' | 'progress' }; encrypted?: unknown };
+// Completions already in the persisted outbox may lack state.
+type ExecutorWake = { jobId: string; reason: 'completed'; state?: string }
+  | { jobId: string; reason: 'uncertain' | 'response' | 'progress' };
+export type ExecutorPost = { observation?: ExecutorObservation; id: string; room: string; sender: string; event: string; body: string; file?: string; wake?: ExecutorWake; encrypted?: unknown };
 type Saved = { version: 1; since: number; heads: Record<string, string>; events: string[]; jobs: Job[]; outbox: ExecutorPost[]; sequence: number };
 export type ExecutorTransport = {
   allowed(room: string, sender: string, dedicated?: boolean): Promise<boolean>;
@@ -233,7 +236,8 @@ export class ExecutorQueue {
         }
         if (terminal.has(job.state) && !job.reported) {
           this.data.outbox = this.data.outbox.filter(p => !(p.event === job.event && p.wake?.reason === 'progress' && !p.encrypted));
-          this.postJob(job, this.describe(job) + (size && !job.operation ? '\nComplete captured stdout/stderr log attached.' : ''), size ? log : undefined, { jobId: job.request.id, reason: 'completed' });
+          this.postJob(job, this.describe(job) + (size && !job.operation ? '\nComplete captured stdout/stderr log attached.' : ''),
+            size ? log : undefined, { jobId: job.request.id, reason: 'completed', state: job.state });
           job.reported = true;
         }
       }

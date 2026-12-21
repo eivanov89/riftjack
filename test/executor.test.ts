@@ -74,6 +74,7 @@ test('durable admission deduplicates events and job IDs; ignores strangers, wron
   await q.tick(f.transport);
   assert.equal(launches.length, 1);
   assert.equal(f.saved().jobs[0].state, 'uncertain');
+  assert.deepEqual(f.saved().outbox.find((p: ExecutorPost) => p.wake)?.wake, { jobId: 'one', reason: 'uncertain' });
   assert.ok(f.saved().outbox.some((p: ExecutorPost) => p.body.includes('different request')));
 });
 
@@ -110,12 +111,29 @@ test('outbox reuses the same encrypted event and transaction after uncertain del
 
 test('queued cancellation and revoked access prevent launch', async t => {
   const f = fixture(t), q = new ExecutorQueue(f.dir, bot, f.policy, () => assert.fail('Must not launch'));
-  await q.receive(room, f.event(f.run()), f.transport.allowed);
-  await q.receive(room, f.event({ action: 'cancel', id: 'one' }), f.transport.allowed);
-  await q.tick(f.transport);
+  const run = f.event(f.run()), cancel = f.event({ action: 'cancel', id: 'one' });
+  await q.receive(room, run, f.transport.allowed);
+  await q.receive(room, cancel, f.transport.allowed);
+  for (let i = 0; i < 3; i++) await q.tick(f.transport);
+  assert.deepEqual(f.posts.filter(p => p.wake).map(p => [p.event, p.wake]), [
+    [cancel.event_id, { jobId: 'one', reason: 'response' }],
+    [run.event_id, { jobId: 'one', reason: 'completed', state: 'cancelled' }],
+  ]);
   await q.receive(room, f.event(f.run('two')), f.transport.allowed);
   await q.tick({ ...f.transport, allowed: async () => false });
   assert.deepEqual(f.saved().jobs.map((j: any) => j.state), ['cancelled', 'cancelled']);
+});
+
+for (const state of ['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit']) test(`shared completion reports ${state}`, async t => {
+  const f = fixture(t), q = new ExecutorQueue(f.dir, bot, f.policy, dir => {
+    saveExecutorJson(join(dir, 'result.json'), { status: state, updated: Date.now(), code: state === 'succeeded' ? 0 : null });
+  });
+  const run = f.event(f.run());
+  await q.receive(room, run, f.transport.allowed);
+  for (let i = 0; i < 3; i++) await q.tick(f.transport);
+  assert.deepEqual(f.posts.filter(p => p.wake).map(p => [p.event, p.wake]), [
+    [run.event_id, { jobId: 'one', reason: 'completed', state }],
+  ]);
 });
 
 test('runner produces stdout/stderr, survives connector replacement, excludes credentials and runs jobs serially', async t => {
@@ -249,6 +267,7 @@ test('progress wakes require new output and requested interval; restart keeps th
   await step(1, 'first\nsecond\nthird', 'succeeded');
   assert.equal(f.posts.filter(p => p.wake?.reason === 'completed').length, 1);
   assert.equal(wakes().length, 2);
+  for (const post of wakes()) assert.deepEqual(post.wake, { jobId: 'one', reason: 'progress' });
   for (const value of [-1, 1, 9, 86401, 1.5, '60']) assert.throws(() => parseExecutorRequest(`!exec ${bot} ${JSON.stringify({ ...f.run(), wakeIntervalSeconds: value })}`, bot, f.policy));
 });
 
@@ -340,4 +359,7 @@ test('structured admissions, launches and output recheck the dedicated execution
   await queue.tick({ ...f.transport, allowed: async (_room, _sender, strict) => !strict });
   assert.equal(f.saved().jobs[0].state, 'cancelled');
   assert.equal(f.posts.length, 0);
+  await queue.tick(f.transport);
+  assert.equal(f.posts[0].observation?.state, 'cancelled');
+  assert.equal(f.posts[0].wake, undefined);
 });
