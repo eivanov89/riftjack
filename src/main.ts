@@ -1,3 +1,4 @@
+import { DispatchEvidence } from './dispatch-evidence.js';
 import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from './linked-handoffs.js';
 import { ExecutorJobs, readExecutorJournal } from './executor-jobs.js';
 import { checkExecutorFiles, executorFileOutsideWorkspace, executorJournalFile, isExecutorBot, loadExecutorClients } from './executor-clients.js';
@@ -92,6 +93,33 @@ function botDirectory(dataDir: string, userId: string) {
   return join(dataDir, 'bots', createHash('sha256').update(userId).digest('hex'));
 }
 
+function savedWorkspace(path: string, base: string) {
+  try { return resolveWorkspace(path, base); }
+  catch (error) {
+    if (!(error instanceof PublicError)) throw error;
+    // An unavailable workspace is reported when this account starts.
+  }
+}
+
+function configuredLinks(config: Config, accounts: Accounts, state: State, executorPolicies: ReturnType<typeof loadExecutorClients>,
+  handoffs: LinkedHandoffs | undefined, checkOnly = false) {
+  const local = accounts.list();
+  const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
+    join(config.dataDir, 'shared-room-history.json'), local, state, config.owner);
+  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) =>
+    links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
+  function* workspaces() {
+    yield config.workspace;
+    for (const account of local) {
+      const workspace = account.workspace && savedWorkspace(account.workspace, config.workspace);
+      if (workspace) yield workspace;
+    }
+  }
+  if (handoffs) handoffs.validateLinks(links, local, state, { executionRooms, workerPort: config.workerPort, checkOnly, workspaces: workspaces() });
+  else if (!checkOnly) DispatchEvidence.retireDisabled(config.dataDir, workspaces());
+  return { links, executionRooms };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.length > 1 || args.some(arg => !['--prepare-start', '--check-config', '--check-claude', '--bootstrap-codex', '--bootstrap-claude', '--bootstrap-grok', '--bootstrap-pi'].includes(arg))) {
@@ -104,6 +132,7 @@ async function main() {
   const preflight = args[0] === '--prepare-start';
   let config: Config;
   let handoffs: LinkedHandoffs | undefined;
+  let checkHandoffs: ReturnType<typeof LinkedHandoffs.workspaceGuard>;
   let executorPolicies: ReturnType<typeof loadExecutorClients>;
   let githubPolicies: ReturnType<typeof loadGitHubPolicies>;
   let forumPolicies: ReturnType<typeof loadForumPolicies>;
@@ -111,26 +140,26 @@ async function main() {
     config = loadConfig();
     const accountFile = join(config.dataDir, 'accounts.json');
     handoffs = LinkedHandoffs.load(config.dataDir);
-    handoffs?.assertOutsideWorkspace(config.workspace);
-    if (args[0] === '--check-config' || config.executorClientsFile || config.forumConfig || handoffs) {
+    checkHandoffs = LinkedHandoffs.workspaceGuard(config.dataDir, handoffs);
+    checkHandoffs?.(config.workspace);
+    if (args[0] === '--check-config' || config.executorClientsFile || config.forumConfig || checkHandoffs) {
       for (const account of new Accounts(accountFile).list()) {
         if (args[0] === '--check-config' && isExecutorBot(account.kind)) {
           const dir = botDirectory(config.dataDir, account.userId);
           readExecutorJournal(executorJournalFile(dir), account.userId, account.kind);
         }
-        if (!account.workspace || (!config.executorClientsFile && !config.forumConfig && !handoffs)) continue;
-        let workspace: string;
-        try { workspace = resolveWorkspace(account.workspace, config.workspace); }
-        catch (error) {
-          if (!(error instanceof PublicError)) throw error;
-          continue; // An unavailable workspace is reported when this account starts.
-        }
+        if (!account.workspace || (!config.executorClientsFile && !config.forumConfig && !checkHandoffs)) continue;
+        const workspace = savedWorkspace(account.workspace, config.workspace);
+        if (!workspace) continue;
         if (config.executorClientsFile) executorFileOutsideWorkspace(config.executorClientsFile, workspace);
         if (config.forumConfig) checkForumConfigPath(config.forumConfig, workspace);
-        handoffs?.assertOutsideWorkspace(workspace);
+        checkHandoffs?.(workspace);
       }
     }
     executorPolicies = loadExecutorClients(config.executorClientsFile, config.workspace);
+    if ((preflight || args[0] === '--check-config') && handoffs?.evidence) {
+      configuredLinks(config, new Accounts(accountFile), new State(join(config.dataDir, 'sessions.json')), executorPolicies, handoffs, true);
+    }
     githubPolicies = loadGitHubPolicies(config.githubSubscriptionsFile, config.workspace);
     forumPolicies = loadForumPolicies(config.forumConfig, config.workspace);
   } catch (error) { console.error((error as Error).message); process.exitCode = CONFIG_EXIT_CODE; return; }
@@ -205,10 +234,7 @@ async function main() {
   LogService.setLevel(LogLevel.WARN);
   LogService.setLogger(matrixSdkLogger());
   const state = new State(join(config.dataDir, 'sessions.json'));
-  const links = new ConversationLinks(join(config.dataDir, 'conversation-links.json'),
-    join(config.dataDir, 'shared-room-history.json'), accounts.list(), state, access.owner);
-  handoffs?.validateLinks(links, accounts.list(), state);
-  const executionRooms = new Set([...executorPolicies].flatMap(([bot, policy]) => links.agent(bot) ? [] : [...policy.routes.values()].map(route => route.room)));
+  const { links, executionRooms } = configuredLinks(config, accounts, state, executorPolicies, handoffs);
   type StartedClient = { client: RateLimitedMatrixClient; bridge: Bridge | WorkerBridge; ownerDiagnostics: OwnerDiagnosticDelivery; strictDM: (room: string, sender: string) => Promise<boolean>; privateRoom: (room: string, sender: string) => Promise<boolean> };
   const clients = new Map<string, StartedClient>();
   const workerServer = new WorkerServer(undefined, () => startupVersion.releaseNotes);
@@ -359,7 +385,7 @@ async function main() {
     let phaseStart = startedAt;
     const phase = (name: string) => { const now = performance.now(); phases[name] = Math.round(now - phaseStart); phaseStart = now; };
     const botConfig = configForWorkspace(config, account.workspace);
-    handoffs?.assertOutsideWorkspace(botConfig.workspace);
+    checkHandoffs?.(botConfig.workspace);
     checkAudio(botConfig);
     const currentConfig = () => withEngineSettings(botConfig, accounts.list().find(a => a.userId === account.userId) ?? account);
     const backend = createBackend(currentConfig, state);
@@ -441,6 +467,9 @@ async function main() {
       (id, text) => background.notify(id, handoffTarget, text, { group: id, progress: false }, 'Linked handoff'),
       () => !bridge.busy && state.quotaRetryReady(account.userId)) : undefined;
     const privateRoom = notices?.privateRoom ?? (linkedAgent && handoffs ? handoffs.observeAccess(checkRoom) : checkRoom);
+    const evidence = linkedAgent && client instanceof MessageMatrixClient
+      ? handoffs?.evidence?.bind(account.userId, linkedAgent.owner, privateRoom) : undefined;
+    const evidenceTag = evidence?.tag;
     const reactionTarget = async (room: string, eventId: string): Promise<MatrixEvent | undefined> => {
       try {
         // getEvent returns a RoomEvent wrapper for plaintext targets and a
@@ -535,6 +564,7 @@ async function main() {
             return allowed;
           };
           const action = linkedRoomMessages(workerLinks, account.userId, context, {
+            evidenceTag,
             stopping: () => stopping || restart.pending,
             allowed: roomAccess,
             send: async (room, content) => {
@@ -639,7 +669,7 @@ async function main() {
           context.sent(room, eventId);
           return eventId;
         },
-        handoffs,
+        handoffs, evidenceTag,
         sendHandoff: async (room, content, id, authorize, stillPending) => {
           const eventId = await client.sendHandoffTransaction(room, content, id, authorize, stillPending);
           if (eventId === undefined) return;
@@ -748,7 +778,7 @@ async function main() {
           if (workspace === null) return 'Bot creation cancelled. You can retry with a different folder.';
           signal.throwIfAborted();
           const requestedConfig = configForWorkspace(config, workspace);
-          handoffs?.assertOutsideWorkspace(requestedConfig.workspace);
+          checkHandoffs?.(requestedConfig.workspace);
           if (request.kind === 'pi') await checkPi(requestedConfig, signal);
           if (request.kind === 'claude') await checkClaude(requestedConfig, signal);
           await tunnel?.waitUntilReady(signal);
@@ -870,6 +900,7 @@ async function main() {
       client.protocol = async (room, event) => {
         if (notices && event.content?.[LINKED_HANDOFF] !== undefined) notices.receive(room, event);
         else await discovery.receive(room, event);
+        if (evidence) await evidence.observe(room, event);
       };
     }
     client.on('room.event', (room: string, event: MatrixEvent) => {

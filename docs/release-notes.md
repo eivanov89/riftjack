@@ -31,6 +31,14 @@ The initial owner receives private warnings and a recovery notice. Set
 
 Operators can configure `DETACHED_AUTO_APPROVE_ARGV` with approved argument prefixes for individual Matrix bot IDs. A matching owner request can prepare a launch directly. Unlisted bots, environment overrides and script snapshots require ordinary confirmation. The prepared command still runs through the normal sandbox.
 
+## Executor evidence for linked handoffs
+
+Operators can enable [executor evidence](linked-handoffs.md#record-executor-work-for-a-dispatch)
+to record one selected run and its matching threaded completion per dispatch
+in a private ledger. A scheduler can share just the dispatch, requested
+revision and outcome. A completion without a recognized state reports
+`unknown`. Evidence grants no approval.
+
 ## Named handoff routes
 
 Operators can select a [named route](linked-handoffs.md#add-named-routes)

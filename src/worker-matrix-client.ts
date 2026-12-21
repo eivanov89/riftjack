@@ -1,4 +1,5 @@
 import { waitForSpace } from './disk-ballast.js';
+import { StaleRoomAccessError } from './errors.js';
 import { EncryptedRoomEvent } from '@vector-im/matrix-bot-sdk';
 import { RateLimitedMatrixClient } from './rate-limited-matrix-client.js';
 
@@ -192,7 +193,7 @@ export class WorkerMatrixClient extends RateLimitedMatrixClient {
           // Keep the sync token. The next pass rotates to another batch of
           // old references, even when the first batch could not free a slot.
           this.diagnosticReport?.(error, { operation: 'executor.decryption_capacity' });
-        } else if (!this.isDisconnectedRead(error)) throw error;
+        } else if (!(error instanceof StaleRoomAccessError) && !this.isDisconnectedRead(error)) throw error;
         if (this.syncStopped) return;
         await this.waitForRetry(5000 + Math.random() * 10000);
         continue;

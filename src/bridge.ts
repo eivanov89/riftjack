@@ -44,9 +44,9 @@ export const RESTART_PROMPT = 'Riftjack restarted. Check current work and backgr
 export type MatrixEvent = {
   type?: string; event_id?: string; sender?: string; origin_server_ts?: number; room_id?: string;
   content?: MediaContent & { 'm.mentions'?: { user_ids?: string[]; room?: boolean }; 'm.relates_to'?: { rel_type?: string; event_id?: string; key?: string; 'm.in_reply_to'?: { event_id: string } };
-    'riftjack.peer'?: unknown; 'riftjack.linked_handoff'?: unknown;
+    'riftjack.peer'?: unknown; 'riftjack.linked_handoff'?: unknown; 'riftjack.dispatch'?: unknown;
     'riftjack.executor_observation'?: unknown;
-    'riftjack.executor_result'?: { jobId?: string; reason?: string; request?: string };
+    'riftjack.executor_result'?: { jobId?: string; reason?: string; request?: string; state?: string };
     [AGENT_TRIGGER]?: { agent: string; event: string; events?: string[] }; [SERVICE]?: unknown; [REPLY]?: unknown; [GRANT]?: unknown; [NOTICE]?: Notice };
 };
 // replyTo: an event of the same room the reply answers (sent as a Matrix reply).

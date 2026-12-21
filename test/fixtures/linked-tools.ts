@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { LinkedHandoffs } from '../../src/linked-handoffs.js';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConversationLinks } from '../../src/conversation-links.js';
@@ -15,6 +16,11 @@ export const event = (thread: string | null = '$shared-thread', id = '$source'):
   type: 'm.room.message', event_id: id, sender: owner, origin_server_ts: Date.now(),
   content: { msgtype: 'm.text', body: 'Check the saved task',
     ...(thread ? { 'm.relates_to': { rel_type: 'm.thread', event_id: thread } } : {}) },
+});
+export const executorCompletion = (request: string, jobId: string, state?: string) => ({
+  msgtype: 'm.text', body: 'Done', 'm.mentions': { user_ids: [bot] },
+  'm.relates_to': { rel_type: 'm.thread', event_id: request, is_falling_back: true, 'm.in_reply_to': { event_id: request } },
+  'riftjack.executor_result': { reason: 'completed', jobId, request, ...(state !== undefined && { state }) },
 });
 export const target = (context: ToolContext): BackgroundTarget => ({ room: context.room,
   sender: context.event.sender!, key: context.key, session: 'pinned-session',
@@ -36,4 +42,34 @@ export function linkedToolsFixture(t: { after(fn: () => void): void }, extraRoom
     [bot, peer].map(userId => ({ userId, kind: 'codex' as const, name: 'Builder', accessToken: 'test' })), state, owner);
   const queueFile = join(dir, 'tasks.json'), background = new BackgroundTasks(queueFile, dir);
   return { dir, state, links, queueFile, background };
+}
+
+export function evidenceSetup(t: { after(fn: () => void): void }, room: string, executor: string,
+  extra?: { worker: string; alternate: string }) {
+  const f = linkedToolsFixture(t), stateFile = join(f.dir, 'dispatch.json'), ledger = join(f.dir, 'dispatch-evidence.json');
+  const linksFile = join(f.dir, 'links.json'), config = JSON.parse(readFileSync(linksFile, 'utf8'));
+  const executors = extra ? [executor, extra.alternate] : [executor];
+  if (extra) {
+    const home = '!external:example.com';
+    config.agents.push({ bot: extra.worker, owner, home, session: 'worker-session' });
+    f.state.update(JSON.stringify([home, owner, null]), { grok: 'worker-session' });
+  }
+  config.rooms.push({ room, owner, bots: extra ? [bot, peer, extra.worker] : [bot], observers: executors, executors });
+  writeFileSync(linksFile, JSON.stringify(config));
+  const accounts = [bot, peer, ...extra ? [extra.worker] : []].map(userId => ({
+    userId, kind: userId === extra?.worker ? 'grok' as const : 'codex' as const, name: userId, accessToken: 'test' }));
+  const links = new ConversationLinks(linksFile, join(f.dir, 'history.json'), accounts, f.state, owner);
+  const policyFile = join(f.dir, 'linked-handoffs.json'), handoffs = join(f.dir, 'linked-handoff-ledger.json');
+  const policy = { state: stateFile, room: shared, participants: [bot, peer], phases: [{ name: 'build', room: shared, from: bot, to: peer }],
+    executorEvidence: { room, executor, requesters: extra ? [bot, extra.worker] : [bot] } };
+  writeFileSync(policyFile, JSON.stringify(policy));
+  writeFileSync(handoffs, '{}');
+  writeFileSync(ledger, JSON.stringify({ requests: {}, pending: {}, retired: [] }));
+  const read = () => JSON.parse(readFileSync(ledger, 'utf8'));
+  const inspect = () => LinkedHandoffs.load(f.dir)!;
+  const start = (registry = inspect()) => {
+    registry.validateLinks(links, accounts, f.state);
+    return registry;
+  };
+  return { ...f, links, stateFile, ledger, policy, policyFile, handoffs, read, inspect, start };
 }

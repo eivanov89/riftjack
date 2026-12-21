@@ -2,6 +2,9 @@
 // Owner diagnostics separately retain original exceptions and provider details.
 export class PublicError extends Error {}
 
+// A concurrent room update invalidated an access check before admission.
+export class StaleRoomAccessError extends Error {}
+
 export class PublicTimeoutError extends PublicError {
   override readonly name = 'TimeoutError';
 }

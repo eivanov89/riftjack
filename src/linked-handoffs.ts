@@ -1,7 +1,9 @@
 import { criticalWrite } from './disk-ballast.js';
+import { DispatchEvidence, type EvidenceMatch, type EvidencePolicy } from './dispatch-evidence.js';
+import { readHandoffSnapshot, replaceHandoffSnapshot } from './handoff-storage.js';
 import { deliveryId } from './delivery-receipts.js';
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { syncDirectory } from '../scripts/executor-storage.mjs';
 import { operatorFileOutsideWorkspace } from './operator-file.js';
@@ -16,11 +18,12 @@ export const LINKED_HANDOFF = 'riftjack.linked_handoff';
 export type Handoff = { dispatch: string };
 type Route = { from: string; to: string; room: string };
 type Phase = Route & { name: string };
-type Active = Handoff & Route & { phase?: string };
+export type Active = Handoff & Route & { phase?: string };
 type Grant = Handoff & { id: string };
 type Receipt = Route & { grant: Grant; phase?: string; textHash: string; event: string | null; notified?: boolean;
   target: BackgroundTarget; cancelled?: boolean; pending?: { body: string } };
-type Policy = { participants: string[]; room: string; state: string; phases?: Phase[] };
+type Reservation = Pick<Receipt, keyof Route | 'grant' | 'phase' | 'target' | 'cancelled'>;
+type Policy = { participants: string[]; room: string; state: string; phases?: Phase[]; executorEvidence?: EvidencePolicy };
 type RoomCheck = (room: string, owner: string) => Promise<boolean>;
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -28,14 +31,7 @@ function sameTarget(a?: BackgroundTarget, b?: BackgroundTarget) {
   return !!a && !!b && a.room === b.room && a.sender === b.sender && a.key === b.key &&
     a.session === b.session && a.thread === b.thread;
 }
-function read(file: string) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Linked handoff data requires a single-link regular file.');
-    return JSON.parse(readFileSync(fd, 'utf8'));
-  } finally { closeSync(fd); }
-}
+function read(file: string) { return readHandoffSnapshot(file).value; }
 function readOptional(file: string) {
   try { return read(file); }
   catch (error) {
@@ -59,18 +55,26 @@ function matchesRoute(route: Route | undefined, from: string, room: string, to: 
 }
 
 export class LinkedHandoffs {
+  readonly evidence?: DispatchEvidence;
+  private readonly evidenceFile?: string;
   private pendingRecipients?: Map<string, string>;
+  private readonly reservations = new Map<string, Reservation>();
   private readonly phases = new Map<string, Route>();
   private currentSession: (id: string, target: BackgroundTarget) => boolean = () => true;
   private readonly withdrawals = new Set<string>();
   private readonly targets = new Map<string, BackgroundTarget>();
   private readonly roomChecks = new Map<string, symbol>();
   constructor(private policy: Policy, private ledger: string) {
-    if (!object(policy) || Object.keys(policy).some(key => !['participants', 'room', 'state', 'phases'].includes(key))
+    if (!object(policy) || Object.keys(policy).some(key => !['participants', 'room', 'state', 'phases', 'executorEvidence'].includes(key))
       || !Array.isArray(policy.participants) || policy.participants.length !== 2
       || !validRoute(policy.participants[0], policy.participants[1], policy.room)
       || typeof policy.state !== 'string' || !isAbsolute(policy.state)
       || (policy.phases !== undefined && !Array.isArray(policy.phases))) throw new Error('Invalid linked handoff configuration.');
+    if (policy.executorEvidence !== undefined) {
+      this.evidence = new DispatchEvidence(policy.executorEvidence, join(dirname(ledger), 'dispatch-evidence.json'),
+        match => this.observe(undefined, 'evidence', match), (owner, room) => this.guardRooms(owner, room));
+    }
+    this.evidenceFile = this.evidence?.file ?? DispatchEvidence.retained(dirname(ledger))?.file;
     for (const phase of policy.phases ?? []) {
       if (!object(phase) || Object.keys(phase).some(key => !['name', 'from', 'to', 'room'].includes(key))
         || !deliveryId(phase.name) || this.phases.has(phase.name) || !validRoute(phase.from, phase.to, phase.room)) {
@@ -85,10 +89,18 @@ export class LinkedHandoffs {
     if (policy === undefined) return;
     const registry = new LinkedHandoffs(policy, join(dataDir, 'linked-handoff-ledger.json'));
     registry.receipts();
+    registry.evidence?.inspect();
     return registry;
   }
 
+  static workspaceGuard(dataDir: string, handoffs?: LinkedHandoffs) {
+    if (handoffs) return (workspace: string) => handoffs.assertOutsideWorkspace(workspace);
+    const file = DispatchEvidence.retained(dataDir)?.file;
+    if (file) return (workspace: string) => DispatchEvidence.checkFiles(file, workspace);
+  }
+
   assertOutsideWorkspace(workspace: string) {
+    if (this.evidenceFile) DispatchEvidence.checkFiles(this.evidenceFile, workspace);
     for (const file of [this.policy.state, this.ledger, join(dirname(this.ledger), 'linked-handoffs.json')]) {
       operatorFileOutsideWorkspace(file, workspace, 'Linked handoff files');
     }
@@ -98,7 +110,8 @@ export class LinkedHandoffs {
 
   // Start only once the instance lock is held. A removed phase can leave a
   // reservation with no online participants and no decrypted echo yet.
-  validateLinks(links: ConversationLinks, accounts: Pick<Account, 'kind' | 'userId'>[], state: State) {
+  validateLinks(links: ConversationLinks, accounts: Pick<Account, 'kind' | 'userId'>[], state: State,
+    runtime?: { executionRooms: Set<string>; workerPort: number; checkOnly: boolean; workspaces?: Iterable<string> }) {
     const kinds = new Map<string, 'codex' | 'claude' | 'pi'>();
     for (const { userId, kind } of accounts) {
       if (kind === 'codex' || kind === 'claude' || kind === 'pi') kinds.set(userId, kind);
@@ -109,6 +122,10 @@ export class LinkedHandoffs {
         key: links.key(id, agent.home, { sender: agent.owner }), ...(agent.thread && { thread: agent.thread }) };
     };
     this.validateParticipants((id, room) => links.room(id, room) ? home(id) : undefined);
+    this.evidence?.validate(links, accounts, runtime);
+    if (runtime?.checkOnly) return;
+    if (this.evidence) this.evidence.start(({ from, room, to, phase }) => matchesRoute(this.route(from, phase), from, room, to));
+    else DispatchEvidence.retireDisabled(dirname(this.ledger), runtime?.workspaces);
     this.currentSession = (id, target) => {
       const kind = kinds.get(id);
       return !!kind && state.session(target.key)[kind] === target.session;
@@ -120,7 +137,7 @@ export class LinkedHandoffs {
       const target = home(to);
       if (target) this.targets.set(to, target);
     }
-    this.observe(records, 'recover');
+    this.observe(records, 'startup');
     this.indexPending(records);
   }
 
@@ -190,7 +207,16 @@ export class LinkedHandoffs {
   // for withdrawal from reservation onward, even while waiting for an echo.
   private indexPending(records: Record<string, Receipt>) {
     this.pendingRecipients = new Map();
-    for (const r of Object.values(records)) if (!r.notified && !r.cancelled) this.pendingRecipients.set(r.to, r.room);
+    this.reservations.clear();
+    for (const [id, r] of Object.entries(records)) {
+      if (r.cancelled) continue;
+      if (!r.notified) this.pendingRecipients.set(r.to, r.room);
+      // A notified receipt may still be queued. Keep its identity, never the body.
+      if (this.evidence) {
+        const { grant, phase, from, to, room, target } = r;
+        this.reservations.set(id, { grant, phase, from, to, room, target });
+      }
+    }
   }
   pendingRoom(to: string) {
     // A failed directory sync invalidates the index. Reopen the live journal before retrying.
@@ -199,20 +225,12 @@ export class LinkedHandoffs {
   }
 
   private save(records: Record<string, Receipt>) {
-    const ledger = realpathSync.native(this.ledger), temp = ledger + '.' + randomUUID() + '.tmp';
-    criticalWrite(() => {
-      const fd = openSync(temp, 'wx', 0o600);
-      try {
-        try { writeFileSync(fd, JSON.stringify(records)); fsyncSync(fd); } finally { closeSync(fd); }
-        renameSync(temp, ledger);
-      } catch (error) {
-        rmSync(temp, { force: true });
-        throw error;
-      }
-    });
-    this.pendingRecipients = undefined;
-    criticalWrite(() => syncDirectory(dirname(ledger)));
+    const ledger = realpathSync.native(this.ledger);
+    criticalWrite(() => replaceHandoffSnapshot(ledger, records));
+    // A visible reservation must be watched even if the directory flush fails.
     this.indexPending(records);
+    try { criticalWrite(() => syncDirectory(dirname(ledger))); }
+    catch (error) { this.pendingRecipients = undefined; throw error; }
   }
 
   private route(from: string, phase?: string): Route | undefined {
@@ -248,21 +266,47 @@ export class LinkedHandoffs {
 
   // A changed route, dispatch or home retires the receipt permanently. Both
   // the sender and the recipient can observe the change while the other is offline.
-  private observe(records: Record<string, Receipt>, mode: 'admit' | 'recover' = 'admit'): Active | undefined {
+  private observe(records: Record<string, Receipt> | undefined, mode: 'admit' | 'recover' | 'startup' | 'evidence' = 'admit',
+    match?: EvidenceMatch): Active | undefined {
     let state, failure;
     try { state = read(this.policy.state); }
     catch (error) { failure = error; }
     const active = this.active(state?.active);
-    for (const [id, r] of Object.entries(records)) {
-      if (r.cancelled) continue;
-      // Even if the dispatch file is unavailable, the route and session
-      // come from local links and can still be checked independently.
-      const withdrawn = state !== undefined && (!active || active.dispatch !== r.grant.dispatch
-        || active.phase !== r.phase || active.from !== r.from);
-      if (withdrawn || !matchesRoute(this.route(r.from, r.phase), r.from, r.room, r.to)
-          || !sameTarget(r.target, this.target(r.to)) || !this.currentSession(r.to, r.target)) this.withdrawals.add(id);
+    const request = this.evidence?.selection(state?.executorRequest);
+    const available = state !== undefined;
+    const watch = (entries: Iterable<[string, Reservation]>) => {
+      for (const [id, r] of entries) {
+        if (r.cancelled) continue;
+        // The route and session remain checkable without a dispatch file.
+        const withdrawn = available && (!active || active.dispatch !== r.grant.dispatch
+          || active.phase !== r.phase || active.from !== r.from);
+        if (withdrawn || !matchesRoute(this.route(r.from, r.phase), r.from, r.room, r.to)
+            || !sameTarget(r.target, this.target(r.to)) || !this.currentSession(r.to, r.target)) this.withdrawals.add(id);
+      }
+    };
+    // Remember both withdrawals before a failed read of either ledger can hide one.
+    watch(records ? Object.entries(records) : this.reservations);
+    const id = this.evidence && active && transactionId(active.dispatch);
+    if (available) this.evidence?.reconcile(id && this.withdrawals.has(id) ? undefined : active, request, false);
+    if (match && (!active || !request || !match(request))) {
+      if (this.withdrawals.size) {
+        try { this.receipts(); } catch { /* Retry before any receipt can be reused. */ }
+      }
+      return;
+    }
+    if (!records) {
+      records = this.receipts();
+      watch(Object.entries(records));
     }
     this.flushWithdrawals(records);
+    // A verified executor event may outlive the handoff itself. Reconcile
+    // permanent withdrawals even if a different recipient noticed them first.
+    if (this.evidence && available) {
+      const live = id && records[id]?.cancelled ? undefined : active;
+      const required = mode === 'startup' || (!!match && !!live && !state?.pause);
+      if (required || live !== active) this.evidence.reconcile(live, request, required, !!state?.pause);
+      if (mode === 'evidence' && (!live || !request || state?.pause)) return;
+    }
     // Recovery can record a verified event while dispatches are on hold.
     // Ledger failures must still propagate before startup or a sync checkpoint.
     if (mode === 'admit') {

@@ -127,3 +127,174 @@ Ordinary mentions still use peer credit.
   its outcome. Deleting receipts can allow duplicates. This setup targets one
   active dispatch and a small history. The connector scans the ledger while a
   handoff is pending and rewrites it on each change.
+
+## Record executor work for a dispatch
+
+An operator or scheduler can collect evidence for **one** linked
+[executor](executor.md) request per dispatch. This is optional. It grants no
+approval, sends no notice and never advances the dispatch. The executor checks
+its own policy before accepting work.
+
+For example, a Codex agent can run two builds of the same revision and receive
+both ordinary executor notifications. A trusted scheduler can share the
+selected build’s outcome with an authorized coordinator outside the build room
+without disclosing the command or output.
+
+Add this field to `linked-handoffs.json`, keeping the existing pair or named routes.
+
+```json
+{
+  "executorEvidence": {
+    "room": "!compute:example.com",
+    "executor": "@runner:example.com",
+    "requesters": ["@alice:example.com"]
+  }
+}
+```
+
+Every allowed requester must be a local linked agent in this shared, encrypted
+room. List the executor in the room’s `observers` and `executors` in
+`conversation-links.json`. Use a room separate from dedicated execution rooms.
+The requester can be a different agent from either handoff participant. Codex,
+Claude and Pi requesters retain ordinary background notifications. When
+the request correlates only through a decrypted echo after a lost send
+response, the notification uses the configured private home. Evidence
+does not recover an arbitrary originating thread. Grok requesters need `WORKER_PORT` and can submit
+evidence, but do not receive those notifications. Private notice restrictions
+still apply.
+
+Stop the connector and initialize the private evidence ledger **once** in the
+connector data directory. Keep it outside every agent workspace. Only the
+running connector should write it.
+
+```sh
+node -e "require('node:fs').writeFileSync('dispatch-evidence.json', JSON.stringify({requests:{},pending:{},retired:[]}), {flag:'wx',mode:0o600})"
+```
+
+Before restarting, return to the instance directory containing `.env` and
+run `npm --prefix riftjack run check:config` with the standard layout.
+
+Before sending, select the exact request alongside `active` in the live state
+file. Omit `executorRequest` for ordinary dispatches.
+
+```json
+{
+  "active": {"dispatch":"demo-4","from":"@alice:example.com"},
+  "executorRequest": {
+    "sender":"@alice:example.com",
+    "room":"!compute:example.com",
+    "id":"check-4",
+    "requestedRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "text":"!exec @runner:example.com {\"action\":\"run\",\"id\":\"test-4\",\"argv\":[\"/usr/bin/git\",\"show\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}"
+  }
+}
+```
+
+Give Alice the exact `room`, `id` and `text` for a normal `room_messages` send
+without mentions. Use fresh IDs for both the delivery (`check-4`) and job
+(`test-4`). The entire rendered command must match, including JSON spacing,
+argument order and options. For a revision summary, set `requestedRevision`
+to a full 40- or 64-digit hexadecimal Git object ID. Include it exactly as
+a separate `argv` argument. Only the scheduler selects which argument names
+the revision. Omit this field for other requests, including named actions.
+
+```json
+{"action":"send","room":"!compute:example.com","id":"check-4","text":"!exec @runner:example.com {\"action\":\"run\",\"id\":\"test-4\",\"argv\":[\"/usr/bin/git\",\"show\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}"}
+```
+
+You can edit or remove the selection until the first matching send. At that
+point the connector saves the selection and a unique tag together, before
+sending. The handoff itself remains available. Another send cannot claim
+the same dispatch. A missing or mismatched selection leaves normal messages
+untagged. After an uncertain send, check delivery status and inspect the room.
+
+Keep the dispatch active and unpaused until the result appears. After verified
+decryption, `requests` records the original Matrix event ID as the key, along
+with the dispatch, room, sender, executor, delivery ID, job, requested options
+and timestamp. The first matching threaded completion adds `result` with its
+event ID, timestamp and any recognized terminal state. The connector keeps
+captions and logs out of the evidence ledger. Ordinary requester notifications
+still carry details where supported.
+
+### Share only the selected outcome
+
+On the operator side, pass the parsed private ledger and the assigned dispatch
+ID to `dispatchOutcome(snapshot, dispatch)` from `src/dispatch-evidence.ts`.
+Run the importing script with `node --import tsx` from the repository directory.
+This read-only function validates the snapshot and returns only these fields.
+
+```json
+{"dispatch":"demo-4","requestedRevision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","outcome":"failed"}
+```
+
+A confirmed completion can carry `succeeded`, `failed`, `cancelled`,
+`timed_out` or `output_limit`. A reported cancellation needs no exit code.
+Executors that send only the completion reason and job ID give `unknown`,
+as does an unrecognized state. An `uncertain` wake leaves the request open. Never
+infer success from a caption. A malformed ledger raises an error.
+
+Without a confirmed completion for a selected revision, the lookup returns
+`undefined` (no summary). After the selected send, wait only if the ledger's
+`active.dispatch` matches the assigned dispatch ID. A send during a pause or
+after handoff cancellation can be untagged. Stop waiting if the dispatch is
+withdrawn, replaced or listed in `retired`, even if the live file still names
+it. A recorded outcome remains readable in history. Two dispatches for the
+same revision can have different outcomes. The requested revision does not
+prove which revision ran.
+
+The scheduler must check the current assignment and recipient before sharing
+only this object. Keep the ledger private. No room tool exposes this lookup
+and no outcome authorizes further work.
+
+### Recover and withdraw
+
+A completion can arrive before the original or its decryption key. Until
+the connector verifies the tagged original, `pending` retains the first
+matching completion per thread for up to 1,000 threads. Extra threads are
+skipped. Confirming the original clears these provisional entries. Restart
+and replay preserve the first matching result. The authenticated thread
+links the events even when the homeservers' clocks disagree.
+
+The connector uses ordinary verified decryption and its existing missing-key
+recovery. It checks room access and the live assignment before recording an
+event. A denial skips that observation. Repeated changes during the access
+check make that bot retry from its last checkpoint after a delay.
+Pausing or removing the live file, or leaving it unreadable, suspends
+collection. Resuming does not replay a checkpointed batch or reconstruct
+a lost notification destination.
+
+If the evidence ledger becomes unavailable after tagging, the connector can
+continue ordinary delivery by saving verified facts in one private file,
+`dispatch-evidence.json.pending`. This bounded snapshot contains the tag,
+event IDs, timestamps and any recognized outcome. Keep it alongside the
+ledger and outside every workspace. After restoring storage, restart with
+the same active assignment or let the next matching observation apply the
+snapshot. Applying it requires no repeated retrieval of the Matrix events.
+The observer checks live room access separately. A pause preserves the
+snapshot. Withdrawal discards it. A delayed ledger update or retirement
+produces a `dispatch.evidence` host diagnostic once per outage.
+If both writes fail or a directory flush cannot be confirmed while
+processing a relevant event, sync stops before advancing the checkpoint.
+Restore storage and restart. Startup requires
+readable, valid ledgers and checks any recovery facts for the active tag
+against the ledger.
+
+After tagging, changing or withdrawing the route or request permanently
+retires collection for that dispatch once recorded. After a handoff has
+been reserved, replacing the recipient's home session also retires collection.
+The connector checks live state at startup, during handoff checks, on
+eligible sends and on relevant verified events. It does not poll the file.
+
+**Keep the withdrawal in place through a successful connector restart.**
+Then verify that the dispatch appears in `retired`. When withdrawing a
+reserved handoff, also verify cancellation in the handoff ledger. Changing
+only `executorRequest` leaves the handoff valid. A configuration check or
+a visible file replacement alone cannot confirm durability. Unrelated work
+can continue during evidence storage failures.
+
+Keep the ledger available outside every agent workspace, even after removing
+`executorEvidence` or `linked-handoffs.json`. Even without a live state file,
+the next connector startup retires a binding whose route or executor policy
+no longer permits it. Configuration checks leave the ledger unchanged. After
+storage loss, stop the connector and restore the evidence ledger, its
+pending file if present, the handoff ledger and Matrix storage together.

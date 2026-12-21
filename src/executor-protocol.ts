@@ -7,7 +7,11 @@ export type ExecutorPolicy = {
   sudoActions: Record<string, string[]>;
 };
 export type RunRequest = { action: 'run'; id: string; argv: string[]; cwd: string; timeoutSeconds: number; wakeIntervalSeconds: number };
-export type Request = RunRequest | { action: 'status' | 'cancel' | 'log'; id: string };
+type ControlRequest = { action: 'status' | 'cancel' | 'log'; id: string };
+export type Request = RunRequest | ControlRequest;
+export type ExecutorRunOptions = { cwd?: string; timeoutSeconds?: number | null; wakeIntervalSeconds?: number | null } &
+  ({ argv: string[]; sudo?: boolean; sudoAction?: never } | { sudoAction: string; argv?: never; sudo?: never });
+type WireRun = { action: 'run'; id: string } & ExecutorRunOptions;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 export const validId = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(v);
 export function executorPolicy(value: unknown): ExecutorPolicy {
@@ -21,7 +25,8 @@ export function executorPolicy(value: unknown): ExecutorPolicy {
   return { workspace: realpathSync(value.workspace), mode: value.mode as ExecutorPolicy['mode'],
     senders: value.senders as string[], rooms: value.rooms as string[], sudoActions: value.sudoActions as Record<string, string[]> ?? {} };
 }
-export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy, accepted?: RunRequest): Request | undefined {
+// Decode the requested operation before applying host-owned command and workspace policy.
+export function parseExecutorWire(body: string, bot: string): WireRun | ControlRequest | undefined {
   const prefix = `!exec ${bot} `;
   if (!body.startsWith(prefix)) return;
   if (body.length > 16_000) throw new Error('Executor request exceeds 16000 characters.');
@@ -30,7 +35,7 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
   if (!record(v) || !validId(v.id)) throw new Error('Supply an id of 1–64 letters, digits, underscores or hyphens.');
   if (['status', 'cancel', 'log'].includes(String(v.action))) {
     if (Object.keys(v).some(k => !['action', 'id'].includes(k))) throw new Error('Unexpected control field.');
-    return v as Request;
+    return v as ControlRequest;
   }
   if (v.action !== 'run' || Object.keys(v).some(k => !['action', 'id', 'argv', 'cwd', 'timeoutSeconds', 'sudo', 'sudoAction', 'wakeIntervalSeconds'].includes(k))) throw new Error('Unknown executor action or field.');
   const wakeIntervalSeconds = v.wakeIntervalSeconds ?? 0;
@@ -38,7 +43,18 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
   const timeoutSeconds = v.timeoutSeconds ?? 3600;
   if (!Number.isInteger(timeoutSeconds) || (timeoutSeconds as number) < 1 || (timeoutSeconds as number) > 86400) throw new Error('timeoutSeconds must be 1–86400.');
   if (v.cwd !== undefined && typeof v.cwd !== 'string') throw new Error('cwd must be a workspace directory.');
-  const path = resolve(policy.workspace, v.cwd as string ?? '.');
+  if (v.sudoAction !== undefined) {
+    if (!validId(v.sudoAction) || v.argv !== undefined || v.sudo !== undefined) throw new Error('Use an owner-configured sudoAction without argv or sudo.');
+  } else if (!validCommandArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) {
+    throw new Error('argv must start with an absolute executable path.');
+  }
+  return v as WireRun;
+}
+
+export function parseExecutorRequest(body: string, bot: string, policy: ExecutorPolicy, accepted?: RunRequest): Request | undefined {
+  const v = parseExecutorWire(body, bot);
+  if (v?.action !== 'run') return v;
+  const path = resolve(policy.workspace, v.cwd ?? '.');
   // Older receipts kept only the canonical cwd. An exact match can compare
   // the saved run even after that directory disappears. New runs always resolve it.
   const cwd = accepted?.id === v.id && accepted.cwd === path ? accepted.cwd : realpathSync(path);
@@ -46,14 +62,14 @@ export function parseExecutorRequest(body: string, bot: string, policy: Executor
   if (rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new Error('cwd must be inside the workspace.');
   let command: string[];
   if (v.sudoAction !== undefined) {
-    if (typeof v.sudoAction !== 'string' || !Object.hasOwn(policy.sudoActions, v.sudoAction) || v.argv !== undefined || v.sudo !== undefined) throw new Error('Use an owner-configured sudoAction without argv or sudo.');
+    if (!Object.hasOwn(policy.sudoActions, v.sudoAction)) throw new Error('Use an owner-configured sudoAction without argv or sudo.');
     command = ['/usr/bin/sudo', '-n', '--', ...policy.sudoActions[v.sudoAction]];
   } else {
-    if (!validCommandArgv(v.argv) || (v.sudo !== undefined && typeof v.sudo !== 'boolean')) throw new Error('argv must start with an absolute executable path.');
     if (v.sudo && policy.mode !== 'full') throw new Error('Arbitrary sudo is disabled by the owner.');
     command = v.sudo ? ['/usr/bin/sudo', '-n', '--', ...v.argv] : v.argv;
   }
-  return { action: 'run', id: v.id, argv: command, cwd, timeoutSeconds: timeoutSeconds as number, wakeIntervalSeconds: wakeIntervalSeconds as number };
+  return { action: 'run', id: v.id, argv: command, cwd, timeoutSeconds: v.timeoutSeconds ?? 3600,
+    wakeIntervalSeconds: v.wakeIntervalSeconds ?? 0 };
 }
 
 export function executorRoomAllowed(state: any[], bot: string, sender: string, policy: ExecutorPolicy): boolean {
@@ -69,7 +85,10 @@ export type ExecutorObservation = ExecutorOperation & { request: string; origina
 export function executorOperation(v: unknown): v is ExecutorOperation {
   return record(v) && validId(v.jobId) && validId(v.token) && typeof v.action === 'string' && ['run', 'status', 'log', 'cancel'].includes(v.action);
 }
-export const executorTerminal = new Set(['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit', 'rejected']);
+const outcomes = ['succeeded', 'failed', 'cancelled', 'timed_out', 'output_limit'] as const;
+export type ExecutorOutcome = typeof outcomes[number];
+export const isExecutorOutcome = (value: unknown): value is ExecutorOutcome => outcomes.some(state => value === state);
+export const executorTerminal = new Set([...outcomes, 'rejected']);
 
 export function executorObservation(v: unknown): v is ExecutorObservation {
   if (!record(v)) return false;
