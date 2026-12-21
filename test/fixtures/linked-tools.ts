@@ -71,5 +71,5 @@ export function evidenceSetup(t: { after(fn: () => void): void }, room: string, 
     registry.validateLinks(links, accounts, f.state);
     return registry;
   };
-  return { ...f, links, stateFile, ledger, policy, policyFile, handoffs, read, inspect, start };
+  return { ...f, links, accounts, stateFile, ledger, policy, policyFile, handoffs, read, inspect, start };
 }

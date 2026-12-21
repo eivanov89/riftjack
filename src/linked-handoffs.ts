@@ -286,25 +286,34 @@ export class LinkedHandoffs {
     };
     // Remember both withdrawals before a failed read of either ledger can hide one.
     watch(records ? Object.entries(records) : this.reservations);
-    const id = this.evidence && active && transactionId(active.dispatch);
-    if (available) this.evidence?.reconcile(id && this.withdrawals.has(id) ? undefined : active, request, false);
-    if (match && (!active || !request || !match(request))) {
+    const selection = available ? { active, request, paused: !!state?.pause } : undefined;
+    const cancelled = (dispatch: string) => {
+      const id = transactionId(dispatch);
+      return this.withdrawals.has(id) || !!records?.[id]?.cancelled;
+    };
+    if (match && (!active || !request || !match(request, active.dispatch))) {
+      this.evidence?.reconcile(selection, cancelled, false);
       if (this.withdrawals.size) {
         try { this.receipts(); } catch { /* Retry before any receipt can be reused. */ }
       }
       return;
     }
-    if (!records) {
-      records = this.receipts();
-      watch(Object.entries(records));
+    try {
+      if (!records) {
+        records = this.receipts();
+        watch(Object.entries(records));
+      }
+      this.flushWithdrawals(records);
+    } catch (error) {
+      // Retain a withdrawal observed before the failed receipt read or write.
+      if (mode !== 'startup') this.evidence?.reconcile(selection, cancelled, false);
+      throw error;
     }
-    this.flushWithdrawals(records);
-    // A verified executor event may outlive the handoff itself. Reconcile
-    // permanent withdrawals even if a different recipient noticed them first.
-    if (this.evidence && available) {
-      const live = id && records[id]?.cancelled ? undefined : active;
+    // Decide once, after checking whether a matching send is still eligible.
+    if (this.evidence) {
+      const live = active && !cancelled(active.dispatch) ? active : undefined;
       const required = mode === 'startup' || (!!match && !!live && !state?.pause);
-      if (required || live !== active) this.evidence.reconcile(live, request, required, !!state?.pause);
+      this.evidence.reconcile(selection, cancelled, required);
       if (mode === 'evidence' && (!live || !request || state?.pause)) return;
     }
     // Recovery can record a verified event while dispatches are on hold.
@@ -363,6 +372,12 @@ export class LinkedHandoffs {
     if (entry.event !== event) { entry.event = event; this.save(records); }
   }
 
+  // A mismatched delivery target can cancel a receipt outside observe().
+  private cancel(entry: Receipt) {
+    entry.cancelled = true;
+    this.evidence?.reconcile(undefined, dispatch => dispatch === entry.grant.dispatch, false);
+  }
+
   // Journal a decrypted, ledger-bound echo before sync checkpoints. Current authority
   // and access to both rooms are checked separately before exposing the notice.
   receive(room: string, to: string, event: MatrixEvent, target: BackgroundTarget) {
@@ -380,7 +395,7 @@ export class LinkedHandoffs {
     if (!entry.cancelled) this.observe(records, 'recover');
     if (entry.cancelled && entry.event) return;
     entry.event = event.event_id;
-    if (!sameTarget(entry.target, target)) entry.cancelled = true;
+    if (!sameTarget(entry.target, target)) this.cancel(entry);
     if (!entry.cancelled) entry.pending = { body: c.body };
     this.save(records);
   }
@@ -435,7 +450,7 @@ export class LinkedHandoffs {
         try { notify(entry.grant.id, message); }
         catch (error) { if (error instanceof NotificationQueueFullError) return; throw error; }
         entry.notified = true;
-      } else entry.cancelled = true;
+      } else this.cancel(entry);
       delete entry.pending;
       this.save(records);
     }

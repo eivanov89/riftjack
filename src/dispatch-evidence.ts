@@ -17,7 +17,7 @@ import { operatorFileOutsideWorkspace } from './operator-file.js';
 
 export type EvidencePolicy = { room: string; executor: string; requesters: string[] };
 type Selection = { room: string; executor: string; sender: string; message: string; job: string; text: string; requestedRevision?: string };
-export type EvidenceMatch = (request: Selection) => boolean;
+export type EvidenceMatch = (request: Selection, dispatch: string) => boolean;
 type Binding = Active & { request: Selection; tag: string; event?: string };
 type Result = { event: string; ended: number; outcome?: ExecutorOutcome };
 type Run = { job: string } & ExecutorRunOptions;
@@ -27,6 +27,11 @@ type Ledger = {
   requests: Record<string, Receipt>; pending: Record<string, Result>;
 };
 type Facts = { tag: string; pending: Ledger['pending']; event?: string; started?: number; result?: Result };
+type Snapshot = { revision?: string; data: Ledger };
+type Change = { path: string } & (
+  { kind: 'primary'; snapshot: Snapshot } | { kind: 'pending'; facts: Facts } |
+  { kind: 'remove'; snapshot: Snapshot; unlinked: boolean }
+);
 type Candidate = { time: number } & (
   { kind: 'request'; tag: string; run: Run; body: string } |
   { kind: 'completion'; request: string; job: string; outcome?: ExecutorOutcome }
@@ -111,13 +116,22 @@ function validLedger(v: unknown): v is Ledger {
     && consistentEvents(v as Ledger);
 }
 
+// JSON.parse may quote private command arguments in its error message.
+function readEvidenceSnapshot(file: string) {
+  try { return readHandoffSnapshot(file); }
+  catch (error) {
+    if (error instanceof SyntaxError) throw new SyntaxError('Invalid dispatch evidence JSON.');
+    throw error;
+  }
+}
+
 // A bounded snapshot of the verified facts for one tag. It has no command,
 // message body, room destination or authority to create a binding.
 function readFacts(file: string): Facts | undefined {
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return;
   if (!stat.isFile()) throw Error('Expected a private dispatch facts file.');
-  const v = readHandoffSnapshot(file).value;
+  const v = readEvidenceSnapshot(file).value;
   if (object(v) && validTag(v.tag) && Object.keys(v).every(k => ['tag', 'pending', 'event', 'started', 'result'].includes(k))
       && validPending(v.pending) && (v.event === undefined ? v.started === undefined && v.result === undefined
         && consistentEvents({ requests: {}, pending: v.pending })
@@ -169,6 +183,14 @@ function readPair(file: string, primary: () => Ledger | undefined) {
   }
 }
 
+// Startup can follow an interrupted primary rename or fallback removal.
+// Confirm both directories even when the pending file is already gone.
+function confirmDirectories(file: string, path = realpathSync.native(file)) {
+  const directory = dirname(path);
+  syncDirectory(directory);
+  if (dirname(file) !== directory) syncDirectory(dirname(file));
+}
+
 // Operator-side history lookup. Never forward a ledger row to a coordinator.
 export function dispatchOutcome(snapshot: unknown, dispatch: string) {
   if (!validLedger(snapshot)) throw Error('Invalid dispatch evidence ledger.');
@@ -209,10 +231,10 @@ function candidate(bot: string, event: MatrixEvent, executor: string): Candidate
 
 export class DispatchEvidence {
   private started = false;
-  private unflushed?: string;
+  private unflushed?: Change;
   private storageWarning = false;
   private retiring = new Set<string>();
-  private snapshot?: { revision: string; data: Ledger };
+  private snapshot?: Snapshot;
   private facts?: Facts;
   private disproved = new Set<string>();
 
@@ -262,8 +284,7 @@ export class DispatchEvidence {
       const next = retire(data, data.active.dispatch);
       criticalWrite(() => replaceHandoffSnapshot(path, next));
     }
-    // A previous startup may have stopped between rename and directory sync.
-    criticalWrite(() => syncDirectory(dirname(path)));
+    criticalWrite(() => confirmDirectories(file, path));
     if (facts) {
       unlinkSync(file + '.pending');
       criticalWrite(() => syncDirectory(dirname(file)));
@@ -276,23 +297,52 @@ export class DispatchEvidence {
 
   inspect() { readPair(this.file, () => this.load()); }
 
-  private confirmFlush() {
-    if (this.unflushed) {
-      syncDirectory(this.unflushed);
-      // Either file may have been replaced before its directory flush failed.
-      this.facts = readFacts(this.file + '.pending');
-      this.unflushed = undefined;
-    }
+  private removeFacts(snapshot: Snapshot) {
+    this.confirmFlush({ kind: 'remove', path: this.file + '.pending', snapshot, unlinked: false });
   }
 
-  private current() {
+  // Keep the previous binding visible to replay until both retirement and
+  // fallback cleanup are durable. An unrelated job still skips this work.
+  private confirmFlush(change?: Change): void {
+    if (change) this.unflushed = change;
+    const pending = this.unflushed;
+    if (!pending) return;
+    if (pending.kind === 'remove' && !pending.unlinked) {
+      criticalWrite(() => unlinkSync(pending.path));
+      pending.unlinked = true;
+    }
+    criticalWrite(() => syncDirectory(dirname(pending.path)));
+    this.unflushed = undefined;
+    if (pending.kind === 'pending') {
+      this.facts = pending.facts;
+      return;
+    }
+    const { snapshot } = pending;
+    if (pending.kind === 'primary') {
+      // A retry cannot associate current file metadata with an earlier rename.
+      if (change) {
+        try { snapshot.revision = version(statSync(pending.path, { bigint: true })); }
+        catch { /* Already committed. Reopen the ledger on the next read. */ }
+      }
+      if (this.facts) return this.removeFacts(snapshot);
+    }
+    this.facts = undefined;
+    this.snapshot = snapshot;
+    for (const id of this.retiring) if (snapshot.data.retired.includes(id)) this.retiring.delete(id);
+    if (!this.retiring.size) this.storageWarning = false;
+  }
+
+  private current(dispatch: string | undefined) {
     this.confirmFlush();
-    if (this.snapshot && this.snapshot.revision === version(statSync(this.file, { bigint: true }))) return this.snapshot.data;
+    const snapshot = this.snapshot!;
+    // Confirmation can finish an optional retirement or rule out this send.
+    if (!this.retiring.size && !this.facts && (!dispatch || snapshot.data.retired.includes(dispatch))) return snapshot.data;
+    if (snapshot.revision !== undefined && snapshot.revision === version(statSync(this.file, { bigint: true }))) return snapshot.data;
     return this.load();
   }
 
   private load() {
-    const { value, stat } = readHandoffSnapshot(this.file);
+    const { value, stat } = readEvidenceSnapshot(this.file);
     if (!validLedger(value)) throw Error('Invalid dispatch evidence ledger.');
     this.snapshot = { revision: version(stat), data: value };
     return value;
@@ -302,22 +352,10 @@ export class DispatchEvidence {
     // Always reopen after acquiring the instance lock.
     const { data: { active }, facts } = readPair(this.file, () => this.load())!;
     this.facts = facts;
-    syncDirectory(dirname(realpathSync.native(this.file)));
-    if (this.facts) syncDirectory(dirname(this.file));
+    confirmDirectories(this.file);
     this.started = true;
     // A missing dispatch file only suspends an otherwise valid route.
-    if (active && (!routeValid(active) || !this.configured(active.request))) this.reconcile(undefined, undefined);
-  }
-
-  private flush(path: string) {
-    this.unflushed = dirname(path);
-    criticalWrite(() => syncDirectory(dirname(path)));
-    this.unflushed = undefined;
-  }
-
-  private write(path: string, data: Ledger | Facts) {
-    criticalWrite(() => replaceHandoffSnapshot(path, data));
-    this.flush(path);
+    if (active && (!routeValid(active) || !this.configured(active.request))) this.reconcile(undefined, () => true, true);
   }
 
   private warnStorage(error: unknown) {
@@ -330,23 +368,21 @@ export class DispatchEvidence {
     withoutOwnerDiagnostics(() => reportDiagnostic(warning, { operation: 'dispatch.evidence' }));
   }
 
-  private save(data: Ledger, allowFallback = false) {
-    let path;
+  private save(ledger: Ledger, allowFallback = false) {
+    if (this.facts && this.snapshot?.data === ledger) {
+      this.removeFacts(this.snapshot);
+      return;
+    }
+    let path: string;
     try {
       path = realpathSync.native(this.file);
-      this.write(path, data);
+      criticalWrite(() => replaceHandoffSnapshot(path, ledger));
     } catch (error) {
-      // Never fall back after a visible rename with an uncertain directory flush.
-      if (!allowFallback || this.unflushed) throw error;
+      if (!allowFallback) throw error;
       return { error };
     }
-    this.snapshot = { revision: version(statSync(path, { bigint: true })), data };
-    if (this.facts) {
-      unlinkSync(this.file + '.pending');
-      this.facts = undefined;
-      this.flush(this.file);
-    }
-    this.storageWarning = false;
+    // Never fall back after a visible rename with an uncertain directory flush.
+    this.confirmFlush({ kind: 'primary', path, snapshot: { data: ledger } });
   }
 
   private configured({ room, executor, sender }: Pick<Selection, 'room' | 'executor' | 'sender'>) {
@@ -364,30 +400,34 @@ export class DispatchEvidence {
       ...(typeof requestedRevision === 'string' && { requestedRevision }) };
   }
 
-  // Called on every observed handoff state. A pause preserves the route.
-  // Remember a failed withdrawal until it has been durably recorded.
-  reconcile(active: Active | undefined, request: Selection | undefined, required = true, paused = false) {
+  // A missing dispatch file suspends selection, but a cancelled reservation
+  // still withdraws its own binding. Never infer cancellation from absence.
+  reconcile(live: { active?: Active; request?: Selection; paused: boolean } | undefined,
+    cancelled: (dispatch: string) => boolean, required: boolean) {
     if (!this.started) throw Error('Dispatch evidence has not started.');
     const withdraw = (previous?: Binding) => {
-      if (previous && (previous.dispatch !== active?.dispatch || previous.phase !== active.phase ||
-          previous.from !== active.from || previous.to !== active.to || previous.room !== active.room ||
-          !isDeepStrictEqual(previous.request, request))) {
-        this.retiring.add(previous.dispatch);
-      }
+      if (!previous) return;
+      const active = live?.active;
+      const changed = live && (previous.dispatch !== active?.dispatch || previous.phase !== active.phase ||
+        previous.from !== active.from || previous.to !== active.to || previous.room !== active.room ||
+        !isDeepStrictEqual(previous.request, live.request));
+      if (changed || cancelled(previous.dispatch)) this.retiring.add(previous.dispatch);
     };
-    // Retain a known withdrawal even when reopening the file fails.
+    // A visible tag can be withdrawn before its directory sync succeeds.
     withdraw(this.snapshot?.data.active);
+    if (this.unflushed && this.unflushed.kind !== 'pending') withdraw(this.unflushed.snapshot.data.active);
     // A selector is editable until the first matching send reserves its tag.
     if (!required && !this.retiring.size) return;
     try {
-      const saved = this.current();
+      const saved = this.current(required ? live?.active?.dispatch : undefined);
       withdraw(saved.active);
       let data = saved;
       for (const id of this.retiring) data = retire(data, id);
       // A verified snapshot can wait through another failed primary write.
       // Retirements must be committed before any new send can reserve a tag.
-      if (this.facts && (!paused || this.facts.tag !== data.active?.tag)) {
-        const deferred = this.save(restore(data, this.facts), data === saved);
+      const matching = this.facts?.tag === data.active?.tag;
+      if (this.facts && (!matching || live?.paused === false)) {
+        const deferred = this.save(restore(data, this.facts), matching && data === saved);
         if (deferred) this.warnStorage(deferred.error);
       } else if (data !== saved) this.save(data);
       // A retry can confirm a visible retirement without another write.
@@ -413,13 +453,16 @@ export class DispatchEvidence {
     if (!this.started) throw Error('Dispatch evidence has not started.');
     if (!this.configured({ room, executor: this.policy.executor, sender }) || !parseRun(body, this.policy.executor)) return;
     let selected: Selection | undefined;
-    const active = this.live(request => {
+    const active = this.live((request, dispatch) => {
       if (request.sender !== sender || request.message !== id || request.text !== body) return false;
+      // A pending flush for another dispatch cannot undo a confirmed retirement.
+      if (!this.retiring.has(dispatch) && this.snapshot!.data.retired.includes(dispatch)) return false;
       selected = request;
       return true;
     });
     if (!active || !selected) return;
-    const saved = this.current();
+    // A matching live() has just reconciled the ledger synchronously.
+    const saved = this.snapshot!.data;
     if (saved.active || saved.retired.includes(active.dispatch)) return;
     const tag = randomBytes(32).toString('hex');
     this.save({ ...saved, active: { ...active, request: selected, tag } });
@@ -446,6 +489,10 @@ export class DispatchEvidence {
     }
     if (!relevant && !pending[id]) return;
 
+    const retained = () => {
+      const active = this.snapshot!.data.active;
+      return active?.dispatch === known.dispatch && active.tag === known.tag;
+    };
     // Always observe withdrawal after the room check, including denial or
     // disconnection. Never carry a successful access check across another await.
     let live;
@@ -453,10 +500,15 @@ export class DispatchEvidence {
       const current = owner && this.guardRoom(owner, room);
       try { if (!await allowed()) return; }
       finally {
-        live = this.live();
-        // An observed withdrawal can itself leave a rename unconfirmed.
-        this.confirmFlush();
+        if (retained()) {
+          live = this.live();
+          this.confirmFlush();
+        } else {
+          // A stale event observes withdrawals like an unrelated send.
+          this.live(() => false);
+        }
       }
+      if (!retained()) return;
       if (!current || current()) break;
       if (attempt) throw new StaleRoomAccessError('Room access changed repeatedly while recording executor evidence.');
     }
@@ -467,7 +519,7 @@ export class DispatchEvidence {
   private record(known: Binding, id: string, observed: Candidate | undefined, live: boolean) {
     // A failed read can be a harmless replay. Warn only for outstanding facts.
     let saved = this.snapshot!.data, deferred: { error: unknown } | undefined;
-    try { saved = this.current(); }
+    try { saved = this.current(known.dispatch); }
     catch (error) {
       if (this.unflushed) throw error;
       deferred = { error };
@@ -488,8 +540,9 @@ export class DispatchEvidence {
     if (!consistentEvents(previous, facts)) return;
     deferred ??= this.save(next, true);
     if (!deferred || !live || (previous !== saved && !consistentEvents(saved, facts))) return;
-    this.write(this.file + '.pending', facts);
-    this.facts = facts;
+    const path = this.file + '.pending';
+    criticalWrite(() => replaceHandoffSnapshot(path, facts));
+    this.confirmFlush({ kind: 'pending', path, facts });
     this.warnStorage(deferred.error);
   }
 }

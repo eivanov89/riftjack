@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { LinkedHandoffs, LINKED_HANDOFF } from '../src/linked-handoffs.js';
 import { DispatchEvidence, dispatchOutcome } from '../src/dispatch-evidence.js';
 import { executorPolicy, parseExecutorRequest } from '../src/executor-protocol.js';
+import { ConversationLinks } from '../src/conversation-links.js';
 import { State } from '../src/state.js';
 import { configureHostDiagnostics, configureOwnerDiagnostics } from '../src/diagnostics.js';
 import { BackgroundTasks } from '../src/background-tasks.js';
@@ -358,6 +359,38 @@ test('a completion waiting on room access cannot seed another selection for the 
   assert.deepEqual(read().requests, {});
 });
 
+for (const failed of ['ledger', 'handoffs'] as const) {
+  test('a matching replacement retries a failed ' + failed + ' write only on another send', t => {
+    const { registry, evidence, select, read, start, [failed]: path } = fixture(t);
+    const entry = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
+    select({ ...active, dispatch: 'next' });
+    const send = () => evidence.tag(bot, room, body, selected.id);
+    const warnings: string[] = [], rename = fs.renameSync;
+    t.mock.method(console, 'error', (line: string) => warnings.push(line));
+    let writes = 0;
+    const fault = t.mock.method(fs, 'renameSync', (...args: Parameters<typeof rename>) => {
+      if (args[1] === path && ++writes === 1) throw Object.assign(Error('Write unavailable'), { code: 'EIO' });
+      rename(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(send, { code: 'EIO' });
+      assert.equal(writes, 1);
+      assert.deepEqual(warnings, []);
+      assert.deepEqual(read().retired, failed === 'handoffs' ? [active.dispatch] : []);
+      const tag = send();
+      assert.ok(tag);
+      assert.equal(read().active.tag, tag);
+      assert.deepEqual(read().retired, [active.dispatch]);
+      const reopened = start();
+      assert.equal(reopened.validNotice(bot, entry.grant.id), false);
+      assert.equal(reopened.evidence!.tag(bot, room, body, selected.id), undefined);
+      assert.equal(read().active.tag, tag);
+      assert.deepEqual(warnings, []);
+    } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
 test('an unrelated send observes withdrawal and a newly selected send still requires storage', t => {
   const { stateFile, evidence, read, ledger } = fixture(t);
   const next = { ...selected, id: 'next', text: wire({ id: 'next', argv: ['/bin/false'] }) };
@@ -370,7 +403,7 @@ test('an unrelated send observes withdrawal and a newly selected send still requ
   assert.ok(evidence.tag(bot, room, next.text, next.id));
 });
 
-for (const queued of [false, true]) for (const change of ['withdraw', 'unavailable ledger', 'home session', 'selector only']) {
+for (const queued of [false, true]) for (const change of ['withdraw', 'unavailable ledger', 'home session', 'suspended home', 'selector only']) {
   test('an unrelated send observes the handoff change across restart, queued=' + queued + ', ' + change, async t => {
     const { registry, start, state, stateFile, select, read, handoffs, background, queueFile, dir } = fixture(t);
     const target = registry.target(bot)!;
@@ -382,13 +415,15 @@ for (const queued of [false, true]) for (const change of ['withdraw', 'unavailab
     const observer = queued ? start() : registry;
     const retained = change === 'selector only';
     if (retained) writeFileSync(stateFile, JSON.stringify({ active }));
-    else if (change === 'home session') state.update(key, { codex: 'new-session' });
-    else select(null);
+    else if (change === 'home session' || change === 'suspended home') {
+      state.update(key, { codex: 'new-session' });
+      if (change === 'suspended home') fs.unlinkSync(stateFile);
+    } else select(null);
     if (change === 'unavailable ledger') renameSync(handoffs, handoffs + '.saved');
     assert.equal(observer.evidence!.tag(bot, room, body, 'other'), undefined);
     assert.deepEqual(read().retired, [active.dispatch]);
     select(active);
-    if (change === 'home session') state.update(key, { codex: target.session });
+    if (change === 'home session' || change === 'suspended home') state.update(key, { codex: target.session });
     if (change === 'unavailable ledger') {
       renameSync(handoffs + '.saved', handoffs);
       assert.equal(observer.validNotice(bot, grant.id), false);
@@ -507,6 +542,144 @@ test('recording a verified result never reserves a handoff, queues a notice or a
   const reservation = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
   assert.equal(reservation.event, null);
 });
+
+for (const state of ['missing', 'malformed']) for (const replaced of [false, true]) {
+  test('recipient home replacement during ' + state + ' dispatch, replaced=' + replaced, async t => {
+    const f = fixture(t, { ...selected, sender: worker });
+    const { dir, accounts, registry, stateFile, handoffs, read, select, original } = f;
+    const entry = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
+    const result = { ...f.result, content: { ...f.result.content, 'm.mentions': { user_ids: [worker] } } };
+    await f.evidence.observe(worker, room, result, permit);
+    const before = read();
+    assert.equal(before.pending.$request.event, '$done');
+    if (state === 'missing') fs.unlinkSync(stateFile);
+    else writeFileSync(stateFile, '{');
+    const reopen = (session: string) => {
+      const pin = join(dir, 'links.json'), config = JSON.parse(readFileSync(pin, 'utf8'));
+      config.agents.find((a: { bot: string }) => a.bot === bot).session = session;
+      writeFileSync(pin, JSON.stringify(config));
+      const state = new State(join(dir, 'state.json'));
+      state.update(key, { codex: session });
+      const links = new ConversationLinks(pin, join(dir, 'history.json'), accounts, state, owner);
+      const next = f.inspect();
+      next.validateLinks(links, accounts, state);
+      assert.equal(next.target(bot)!.session, session);
+      return next;
+    };
+    reopen(replaced ? 'new-session' : entry.target.session);
+    assert.equal(!!JSON.parse(readFileSync(handoffs, 'utf8'))[entry.grant.id].cancelled, replaced);
+    assert.deepEqual(read(), replaced ? { ...empty, retired: [active.dispatch] } : before);
+    select(active);
+    const resumed = reopen(entry.target.session);
+    for (const event of [original, result, original]) await resumed.evidence!.observe(worker, room, event, permit);
+    assert.equal(read().requests.$request?.result.event, replaced ? undefined : '$done');
+    assert.equal(resumed.validNotice(bot, entry.grant.id), !replaced);
+  });
+}
+
+test('an unrelated send retries retirement after a cancelled echo and evidence outage', async t => {
+  const { registry, evidence, original, result, read, stateFile, ledger } = fixture(t);
+  const { grant, target } = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
+  await evidence.observe(bot, room, original, permit);
+  await evidence.observe(bot, room, result, permit);
+  const history = read().requests;
+  writeFileSync(stateFile, '{');
+  renameSync(ledger, ledger + '.saved');
+  registry.receive(shared, bot, { type: 'm.room.message', sender: peer, event_id: '$echo',
+    content: { msgtype: 'm.text', body: 'Ready', 'm.mentions': { user_ids: [bot] }, [LINKED_HANDOFF]: grant } },
+    { ...target, session: 'new-session' });
+  assert.equal(registry.validNotice(bot, grant.id), false);
+  assert.equal(evidence.tag(bot, room, body, 'other'), undefined);
+  renameSync(ledger + '.saved', ledger);
+  assert.equal(evidence.tag(bot, room, body, 'other'), undefined);
+  assert.deepEqual(read(), { ...empty, requests: history, retired: [active.dispatch] });
+});
+
+for (const suspended of [false, true]) test('cancellation retires an interrupted tag without restart, suspended=' + suspended, t => {
+  const { registry, evidence, read, select, state, stateFile, handoffs } = fixture(t, selected, false);
+  const entry = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
+  const sync = fs.fsyncSync;
+  const fault = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.fstatSync(fd).isDirectory() && read().active) throw Error('Interrupted tag');
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  try { assert.throws(() => evidence.tag(bot, room, body, selected.id), /Interrupted tag/); }
+  finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(read().active.dispatch, active.dispatch);
+  if (suspended) {
+    fs.unlinkSync(stateFile);
+    state.update(key, { codex: 'new-session' });
+  } else select(null);
+  assert.throws(() => registry.recheck(entry));
+  assert.equal(JSON.parse(readFileSync(handoffs, 'utf8'))[entry.grant.id].cancelled, true);
+  assert.deepEqual(read(), { ...empty, retired: [active.dispatch] });
+});
+
+test('a different cancelled reservation cannot retire a suspended binding', t => {
+  const { registry, select, evidence, start, read, stateFile } = fixture(t, selected, false);
+  select({ ...active, dispatch: 'other' });
+  const entry = registry.reserve(peer, shared, bot, { dispatch: 'other' }, 'Ready');
+  select(active);
+  assert.ok(evidence.tag(bot, room, body, selected.id));
+  const before = read();
+  fs.unlinkSync(stateFile);
+  assert.equal(start().validNotice(bot, entry.grant.id), false);
+  assert.deepEqual(read(), before);
+});
+
+for (const enabled of [true, false]) for (const failure of ['rename', 'flush', 'cleanup', 'cleanup flush']) {
+  test('startup finishes a suspended retirement after interrupted ' + failure + ', enabled=' + enabled, async t => {
+    const { dir, registry, evidence, ledger, handoffs, stateFile, original, result, read, start, policyFile, policy } = fixture(t);
+    const { grant } = registry.reserve(peer, shared, bot, { dispatch: active.dispatch }, 'Ready');
+    await evidence.observe(bot, room, original, permit);
+    const history = read().requests, held = ledger + '.pending';
+    renameSync(ledger, ledger + '.saved');
+    await evidence.observe(bot, room, result, permit);
+    renameSync(ledger + '.saved', ledger);
+    assert.equal(JSON.parse(readFileSync(held, 'utf8')).result.event, '$done');
+    const records = JSON.parse(readFileSync(handoffs, 'utf8'));
+    records[grant.id].cancelled = true;
+    writeFileSync(handoffs, JSON.stringify(records));
+    fs.unlinkSync(stateFile);
+    if (!enabled) writeFileSync(policyFile, JSON.stringify({ ...policy, executorEvidence: undefined }));
+    // After unlink, only the fallback directory still needs confirmation.
+    if (failure === 'cleanup flush') {
+      mkdirSync(join(dir, 'ledgers'));
+      for (const file of [ledger, handoffs]) {
+        const path = join(dir, 'ledgers', file === ledger ? 'evidence' : 'receipts');
+        renameSync(file, path);
+        fs.symlinkSync(path, file);
+      }
+    }
+    const root = fs.statSync(dir), sync = fs.fsyncSync, unlink = fs.unlinkSync, rename = fs.renameSync;
+    const fault = failure === 'rename' ? t.mock.method(fs, 'renameSync', (...args: Parameters<typeof renameSync>) => {
+      if (args[1] === ledger) throw Error('Interrupted retirement');
+      rename(...args);
+    }) : failure !== 'cleanup' ? t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fs.fstatSync(fd).ino === root.ino && !read().active && fs.existsSync(held) === (failure === 'flush')) {
+        throw Error('Interrupted retirement');
+      }
+      sync(fd);
+    }) : t.mock.method(fs, 'unlinkSync', (path: fs.PathLike) => {
+      if (path === held) throw Error('Interrupted retirement');
+      unlink(path);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(start, /Interrupted retirement/);
+      assert.equal(!!read().active, failure === 'rename');
+      assert.equal(fs.existsSync(held), failure !== 'cleanup flush');
+      const committed = fs.statSync(ledger);
+      assert.throws(start, /Interrupted retirement/);
+      if (failure === 'cleanup') assert.equal(fs.statSync(ledger).ino, committed.ino);
+    } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+    start();
+    start();
+    assert.deepEqual(read(), { ...empty, requests: history, retired: [active.dispatch] });
+    assert.equal(fs.existsSync(held), false);
+  });
+}
 
 test('a cancelled handoff blocks evidence even after the operator restores the old state', async t => {
   const { registry, select, evidence, read, original, result, start } = fixture(t);
@@ -766,6 +939,16 @@ test('offline configuration checks the evidence route before replacing a running
   const valid = check();
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'dispatch-evidence.json'), 'utf8')), empty);
   assert.equal(valid.status, 0, valid.stderr);
+  for (const suffix of ['.pending', '']) {
+    const file = join(dir, 'dispatch-evidence.json' + suffix);
+    writeFileSync(file, 'MARKER42');
+    const invalid = check();
+    assert.equal(invalid.status, 78);
+    assert.doesNotMatch(invalid.stderr + invalid.stdout, /MARKER42/);
+    assert.match(invalid.stderr, /dispatch evidence/i);
+    if (suffix) fs.unlinkSync(file);
+    else writeFileSync(file, JSON.stringify(empty));
+  }
   const dedicated = join(dir, 'executor-clients.json');
   const route = (bot: string, target: string) => writeFileSync(dedicated, JSON.stringify({ executors: { build: executor },
     bots: { [bot]: { grants: { build: target } } } }));

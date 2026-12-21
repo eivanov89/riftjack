@@ -1,5 +1,7 @@
 import { Bridge, sessionKey, type MatrixEvent } from '../src/bridge.js';
 import { State } from '../src/state.js';
+import { BackgroundTasks } from '../src/background-tasks.js';
+import { createHash } from 'node:crypto';
 import { detachedApproval } from './fixtures/detached-approval.js';
 import { test, type TestContext } from 'node:test';
 import fs from 'node:fs';
@@ -8,9 +10,10 @@ import type { ExecutorRunOptions } from '../src/executor-protocol.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
 import { MatrixStorage } from '../src/matrix-storage.js';
+import { configureBallast, DiskBallast } from '../src/disk-ballast.js';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { LINKED_HANDOFF, LinkedHandoffs, linkedNotices } from '../src/linked-handoffs.js';
 import { ConversationLinks } from '../src/conversation-links.js';
@@ -721,13 +724,135 @@ function unrelatedDelivery(f: ReturnType<typeof evidenceSetup>, body: string,
   let sends = 0;
   const deliver = () => roomMessageDelivery(linkedRoomMessages(f.links, bot, { room: home, event: event('$home-thread'), key }, {
     allowed: async () => true, stopping: () => false, evidenceTag,
-    send: async () => { sends++; return '$other'; },
+    send: async (_room, content) => { assert.ok(!('riftjack.dispatch' in content)); sends++; return '$other'; },
   }), () => new DeliveryReceipts(join(f.dir, 'deliveries.json')).scoped(homeTarget, 'rooms'));
   const other = { action: 'send', room, id: 'send-b', text: body.replace('"build"', '"other"') };
   return { deliver, other, sends: () => sends };
 }
 
-test('an unconfirmed retirement lets an unrelated delivery finish but holds the evidence checkpoint', async t => {
+for (const restart of [false, true]) test('a retired dispatch sends an edited selection without storage, restart=' + restart, async t => {
+  const { start, f, original, state, ledger, read } = evidenceFixture(t);
+  const initial = readFileSync(state, 'utf8');
+  let client = start();
+  const entry = client.registry.reserve(peer, shared, bot, { dispatch: 'one' }, 'Ready');
+  const { deliver, other, sends } = unrelatedDelivery(f, original.content.body, (...args) => client.evidenceTag(...args));
+  const select = (dispatch: string, id = other.id) => writeFileSync(state, JSON.stringify({ active: { dispatch, from: peer },
+    executorRequest: { room, sender: bot, id, text: other.text } }));
+  select('one');
+  client.registry.recheck(entry);
+  if (restart) client = start();
+  assert.deepEqual(read().retired, ['one']);
+  renameSync(ledger, ledger + '.saved');
+  assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+  const receipt = JSON.parse(await deliver()({ action: 'status', id: other.id }, signal()));
+  assert.equal(receipt.status, 'sent');
+  assert.equal(receipt.result.event_id, '$other');
+  assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+  assert.equal(sends(), 1);
+  renameSync(ledger + '.saved', ledger);
+  assert.equal(client.evidenceTag(room, other.text, other.id), undefined);
+  client.registry.recheck(entry);
+  writeFileSync(state, initial);
+  assert.equal(client.evidenceTag(room, original.content.body, 'send-run'), undefined);
+  select('fresh', 'fresh-run');
+  renameSync(ledger, ledger + '.saved');
+  assert.throws(() => client.evidenceTag(room, other.text, 'fresh-run'), { code: 'ENOENT' });
+  renameSync(ledger + '.saved', ledger);
+  assert.ok(client.evidenceTag(room, other.text, 'fresh-run'));
+  assert.equal(read().active.dispatch, 'fresh');
+  assert.deepEqual(read().retired, ['one']);
+});
+
+test('a confirmed retirement retry allows the edited send during a subsequent outage', async t => {
+  const { start, original, f, ledger, state, read } = evidenceFixture(t);
+  const client = start(), { deliver, other, sends } = unrelatedDelivery(f, original.content.body, client.evidenceTag);
+  writeFileSync(state, JSON.stringify({ active: { dispatch: 'one', from: peer },
+    executorRequest: { room, sender: bot, id: other.id, text: other.text } }));
+  const sync = fs.fsyncSync;
+  let attempts = 0;
+  const fault = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fs.fstatSync(fd).isDirectory() && read().retired.length && ++attempts === 1) throw Error('Interrupted retirement');
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  try { await client.protocol!(room, original); }
+  finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(attempts, 2);
+  assert.deepEqual(read().retired, ['one']);
+  renameSync(ledger, ledger + '.saved');
+  assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+  assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+  assert.equal(sends(), 1);
+});
+
+test('the edited send confirms a retirement without reopening the ledger', async t => {
+  const { start, original, f, ledger, state, read } = evidenceFixture(t);
+  const client = start(), { deliver, other, sends } = unrelatedDelivery(f, original.content.body, client.evidenceTag);
+  const entry = client.registry.reserve(peer, shared, bot, { dispatch: 'one' }, 'Ready');
+  const select = (dispatch: string) => writeFileSync(state, JSON.stringify({ active: { dispatch, from: peer },
+    executorRequest: { room, sender: bot, id: other.id, text: other.text } }));
+  select('one');
+  const sync = fs.fsyncSync, stat = fs.fstatSync;
+  let interrupted = false, reads = 0;
+  const fault = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (!interrupted && stat(fd).isDirectory() && read().retired.length) {
+      interrupted = true;
+      throw Error('Interrupted retirement');
+    }
+    sync(fd);
+  });
+  const metadata = t.mock.method(fs, 'fstatSync', (...args: Parameters<typeof stat>) => {
+    if (interrupted && stat(args[0]).ino === fs.statSync(ledger).ino) {
+      reads++;
+      throw Object.assign(Error('Reopen failed'), { code: 'EIO' });
+    }
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    client.registry.recheck(entry);
+    assert.ok(interrupted);
+    assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+    assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+    assert.equal(sends(), 1);
+    assert.equal(reads, 0);
+    select('fresh');
+    assert.throws(() => client.evidenceTag(room, other.text, other.id), { code: 'EIO' });
+    assert.equal(reads, 1);
+  } finally { metadata.mock.restore(); fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(read().retired, ['one']);
+  assert.ok(client.evidenceTag(room, other.text, other.id));
+});
+
+test('the send that retires a selector needs no second ledger read', async t => {
+  const { start, original, f, ledger, state, read } = evidenceFixture(t);
+  const client = start(), { deliver, other, sends } = unrelatedDelivery(f, original.content.body, client.evidenceTag);
+  const select = (dispatch: string, id: string) => writeFileSync(state, JSON.stringify({ active: { dispatch, from: peer },
+    executorRequest: { room, sender: bot, id, text: other.text } }));
+  select('one', other.id);
+  const stat = fs.statSync, before = stat(ledger);
+  let reads = 0;
+  const fault = t.mock.method(fs, 'statSync', (...args: Parameters<typeof stat>) => {
+    if (args[0] === ledger && stat(ledger).ino !== before.ino && ++reads > 1) {
+      throw Object.assign(Error('Ledger unavailable after refresh'), { code: 'EIO' });
+    }
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+    assert.deepEqual(read().retired, ['one']);
+    assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
+    assert.equal(sends(), 1);
+    assert.equal(reads, 1);
+    select('fresh', 'fresh-run');
+    assert.throws(() => client.evidenceTag(room, other.text, 'fresh-run'), { code: 'EIO' });
+    assert.equal(reads, 2);
+  } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.ok(client.evidenceTag(room, other.text, 'fresh-run'));
+});
+
+for (const retired of [false, true]) test('an unconfirmed retirement lets an unrelated delivery finish but holds the evidence checkpoint, already retired=' + retired, async t => {
   const { start, original, f, ledger, store, state, read } = evidenceFixture(t);
   // Fail only the evidence directory, leaving actual receipt storage available.
   const dir = join(f.dir, 'evidence'), path = join(dir, 'ledger');
@@ -736,8 +861,15 @@ test('an unconfirmed retirement lets an unrelated delivery finish but holds the 
   fs.symlinkSync(path, ledger);
   const client = start(), text = original.content.body;
   const { deliver, other, sends } = unrelatedDelivery(f, text, client.evidenceTag);
-  writeFileSync(state, JSON.stringify({ active: { dispatch: 'next', from: peer },
-    executorRequest: { room, sender: bot, id: 'next', text } }));
+  const select = (dispatch: string, id = 'next', body = text) => writeFileSync(state, JSON.stringify({ active: { dispatch, from: peer },
+    executorRequest: { room, sender: bot, id, text: body } }));
+  const pending = retired ? 'second' : 'one', expected = retired ? ['one', 'second'] : ['one'];
+  if (retired) {
+    select('second');
+    assert.ok(client.evidenceTag(room, text, 'next'));
+    assert.deepEqual(read().retired, ['one']);
+    select('one', other.id, other.text);
+  } else select('next');
   const sync = fs.fsyncSync, target = fs.statSync(dir);
   const fault = t.mock.method(fs, 'fsyncSync', (fd: number) => {
     if (fs.fstatSync(fd).ino === target.ino) throw Error('Unconfirmed retirement');
@@ -745,13 +877,17 @@ test('an unconfirmed retirement lets an unrelated delivery finish but holds the 
   });
   syncBuiltinESMExports();
   try {
+    if (retired) assert.equal(client.evidenceTag(room, text, 'unrelated'), undefined);
     await deliver()(other, signal());
     const receipt = JSON.parse(await deliver()({ action: 'status', id: other.id }, signal()));
     assert.equal(receipt.status, 'sent');
     assert.equal(receipt.result.event_id, '$other');
     assert.equal(JSON.parse(await deliver()(other, signal())).status, 'sent');
     assert.equal(sends(), 1);
-    assert.deepEqual(read().retired, ['one']);
+    assert.deepEqual(read().retired, expected);
+    select(pending);
+    assert.throws(() => client.evidenceTag(room, text, 'next'), /Unconfirmed retirement/);
+    select('next');
     assert.ok(client.registry.reserve(peer, shared, bot, { dispatch: 'next' }, 'Ready'));
     assert.throws(() => client.evidenceTag(room, text, 'next'), /Unconfirmed retirement/);
     let failure: Error | undefined;
@@ -762,7 +898,7 @@ test('an unconfirmed retirement lets an unrelated delivery finish but holds the 
     assert.equal(new MatrixStorage(store.filePath).getSyncToken(), null);
   } finally { fault.mock.restore(); syncBuiltinESMExports(); }
   assert.ok(client.evidenceTag(room, text, 'next'));
-  assert.deepEqual(read().retired, ['one']);
+  assert.deepEqual(read().retired, expected);
 });
 
 for (const outage of ['send', 'completion', 'withdrawal', 'handoffs', 'malformed state']) test('unrelated work survives evidence storage failure during ' + outage, async t => {
@@ -794,8 +930,10 @@ for (const outage of ['send', 'completion', 'withdrawal', 'handoffs', 'malformed
   }
 });
 
+const notificationId = (id: string) => 'executor:' + createHash('sha256').update(id + bot).digest('hex');
+
 function requesterSession(f: ReturnType<typeof linkedToolsFixture>, links: ConversationLinks) {
-  const prompts: string[] = [];
+  const prompts: string[] = [], admitted: (string | undefined)[] = [];
   const bridge = new Bridge({ botId: bot, kind: 'codex', state: f.state, since: 0, timeoutMs: 2000,
     linkedSession: (room, event) => links.key(bot, room, event), isAuthorized: sender => sender === owner,
     isPrivateRoom: async () => true, reply: async () => {}, report: error => { throw error; },
@@ -806,16 +944,14 @@ function requesterSession(f: ReturnType<typeof linkedToolsFixture>, links: Conve
       assert.deepEqual({ room, sender, key, session, thread }, homeTarget);
       return bridge.resumeBackground(room, event, session, admitted, ready, completed);
     } });
+  // These synthetic events assume permitted access to the shared room and home.
   const inbox = async (target: string, observed: MatrixEvent) => {
+    admitted.push(observed.event_id);
     links.observe(bot, target, observed);
     const notice = links.executorResult(bot, target, observed);
-    if (notice) f.background.notify(notice.id, notice.target, notice.body, { group: notice.group, progress: notice.progress });
+    if (notice) f.background.notify(notificationId(notice.id), notice.target, notice.body, { group: notice.group, progress: notice.progress });
   };
-  return { inbox, flush: async () => { await pump(); await pump(); return prompts; } };
-}
-
-async function requesterPrompts(f: ReturnType<typeof linkedToolsFixture>, links: ConversationLinks) {
-  return requesterSession(f, links).flush();
+  return { inbox, admitted, flush: async () => { await pump(); await pump(); return prompts; } };
 }
 
 for (const origin of [home, shared]) for (const enabled of [false, true]) test(
@@ -869,43 +1005,291 @@ for (const origin of [home, shared]) for (const enabled of [false, true]) test(
   }
 });
 
-test('a mixed batch admits both ordinary notices and recovers evidence without refetch', async t => {
+async function failRevisionRead<T>(t: TestContext, ledger: string, run: () => Promise<T>) {
+  const stat = fs.statSync, sync = fs.fsyncSync, directory = stat(dirname(ledger)), before = stat(ledger);
+  let committed = false, hit = false;
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    sync(fd);
+    if (fs.fstatSync(fd).ino === directory.ino && stat(ledger).ino !== before.ino) committed = true;
+  });
+  const fault = t.mock.method(fs, 'statSync', (...args: Parameters<typeof stat>) => {
+    if (args[0] === ledger && committed && !hit) {
+      hit = true;
+      throw Object.assign(Error('Missing cache revision'), { code: 'EIO' });
+    }
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  try { return await run(); }
+  finally {
+    fault.mock.restore(); flush.mock.restore(); syncBuiltinESMExports();
+    assert.ok(hit);
+  }
+}
+
+test('a failed revision read after committing a tag still sends the selected request once', async t => {
+  const { start, original, f, ledger, read } = evidenceFixture(t, undefined, false);
+  const client = start(), sent: MatrixEvent[] = [];
+  const deliver = () => roomMessageDelivery(linkedRoomMessages(f.links, bot, { room: home, event: event('$home-thread'), key }, {
+    allowed: async () => true, stopping: () => false, evidenceTag: client.evidenceTag,
+    send: async (_room, content) => { sent.push({ ...original, content }); return '$original'; },
+  }), () => new DeliveryReceipts(join(f.dir, 'deliveries.json')).scoped(homeTarget, 'rooms'));
+  const request = { action: 'send', room, id: 'send-run', text: original.content.body };
+  const receipt = await failRevisionRead(t, ledger, () => deliver()(request, signal()));
+  const tag = read().active.tag;
+  assert.ok(tag);
+  assert.equal(JSON.parse(receipt).status, 'sent');
+  assert.equal(await deliver()(request, signal()), receipt);
+  assert.deepEqual(sent.map(e => e.content?.['riftjack.dispatch']), [tag]);
+  await client.protocol!(room, sent[0]);
+  assert.equal(read().requests.$original.dispatch, 'one');
+});
+
+for (const recovered of [true, false]) test('fallback removal before requester delivery, confirmed=' + recovered, async t => {
+  const { start, original, f, ledger, state, read, store } = evidenceFixture(t);
+  const client = start(), held = ledger + '.pending';
+  client.links.observe(bot, room, original);
+  renameSync(ledger, ledger + '.saved');
+  await client.protocol!(room, original);
+  renameSync(ledger + '.saved', ledger);
+  assert.ok(fs.existsSync(held));
+  writeFileSync(state, JSON.stringify({ active: null }));
+  const { inbox, admitted, flush } = requesterSession(f, client.links);
+  client.inbox = inbox;
+  client.raw = { next_batch: 'completed', ...timeline([encrypted('$done')]) };
+  let failure: Error | undefined, attempts = 0, reads = 0;
+  client.once('worker.inbox_failure', error => { failure = error; });
+  const sync = fs.fsyncSync, stat = fs.lstatSync;
+  const fault = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (!admitted.length && fs.fstatSync(fd).isDirectory() && !fs.existsSync(held)) {
+      if (++attempts === 1 || !recovered) throw Error('Interrupted removal');
+    }
+    sync(fd);
+  });
+  const metadata = t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof stat>) => {
+    if (args[0] === held && attempts) { reads++; throw Error('Lookup after removal'); }
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+  try { await client.run(); }
+  finally { metadata.mock.restore(); fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(admitted, recovered ? ['$done'] : []);
+  assert.equal((await flush()).length, Number(recovered));
+  assert.equal(new MatrixStorage(store.filePath).getSyncToken(), recovered ? 'completed' : null);
+  assert.equal(failure?.message, recovered ? undefined : 'Interrupted removal');
+  assert.equal(attempts, 2);
+  assert.equal(reads, 0);
+  assert.deepEqual(read().retired, ['one']);
+  assert.deepEqual(read().requests, {});
+});
+
+for (const stage of ['cleanup', 'receipt']) test('a late room check cannot block one requester on another dispatch’s ' + stage, async t => {
+  const worker = '@external:example.com', executor = '@runner:example.com';
+  const f = evidenceSetup(t, room, executor, { worker, alternate: '@backup:example.com' });
+  const registry = f.start(), evidence = registry.evidence!, held = f.ledger + '.pending';
+  const request = (sender: string, id: string) => {
+    const body = '!exec ' + executor + ' ' + JSON.stringify({ action: 'run', id, argv: ['/bin/true'] });
+    writeFileSync(f.stateFile, JSON.stringify({ active: { dispatch: id, from: peer }, executorRequest: { room, sender, id, text: body } }));
+    const original = { ...message('$' + id), sender, content: { msgtype: 'm.text', body,
+      'riftjack.dispatch': evidence.tag(sender, room, body, id) } };
+    f.links.observe(sender, room, original);
+    return original;
+  };
+  const failed: Error[] = [], admitted: (string | undefined)[] = [];
+  const completion = (sender: string, id: string, path: string, allowed: () => Promise<boolean>) => {
+    const client = new Client(new MatrixStorage(path)), event = '$done-' + id;
+    client.events.set(event, { ...message(event), sender: executor, content: {
+      ...executorCompletion('$' + id, id), 'm.mentions': { user_ids: [sender] } } });
+    client.raw = { next_batch: id, ...timeline([encrypted(event)]) };
+    client.protocol = evidence.bind(sender, owner, allowed)!.observe;
+    client.on('worker.inbox_failure', error => failed.push(error));
+    return client;
+  };
+  const a = storage(t).filePath, b = storage(t).filePath, permit = async () => true;
+  const session = requesterSession(f, f.links);
+  await evidence.observe(bot, room, request(bot, 'A'), permit);
+  const history = f.read().requests;
+  assert.equal(history.$A.dispatch, 'A');
+  let resume!: (permitted: boolean) => void, checks = 0;
+  const gate = new Promise<boolean>(resolve => { resume = resolve; });
+  const first = completion(bot, 'A', a, () => { checks++; return gate; });
+  first.inbox = session.inbox;
+  await first.run();
+  assert.equal(checks, 1);
+
+  const other = request(worker, 'B');
+  const selected = readFileSync(f.stateFile);
+  const entry = stage === 'receipt' ? registry.reserve(peer, shared, bot, { dispatch: 'B' }, 'Ready') : undefined;
+  if (!entry) {
+    renameSync(f.ledger, f.ledger + '.saved');
+    await evidence.observe(worker, room, other, permit);
+    renameSync(f.ledger + '.saved', f.ledger);
+  }
+  writeFileSync(f.stateFile, JSON.stringify({ active: null }));
+  const runB = async () => {
+    const client = completion(worker, 'B', b, permit);
+    client.inbox = async (_target, observed) => { admitted.push(observed.event_id); };
+    await client.run();
+  };
+  let attempts = 0;
+  const unlink = fs.unlinkSync, rename = fs.renameSync, unavailable = Error('Storage unavailable');
+  const fault = entry ? t.mock.method(fs, 'renameSync', (...args: Parameters<typeof rename>) => {
+    if (args[1] === f.handoffs) { attempts++; throw unavailable; }
+    rename(...args);
+  }) : t.mock.method(fs, 'unlinkSync', (path: fs.PathLike) => {
+    if (path === held) throw unavailable;
+    unlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    if (!entry) await runB();
+    registry.invalidateRoom(room, owner);
+    resume(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(session.admitted, ['$done-A']);
+    assert.equal(checks, 1);
+    assert.equal((await session.flush()).length, 1);
+    assert.equal(new MatrixStorage(a).getSyncToken(), 'A');
+    assert.equal(new MatrixStorage(b).getSyncToken(), null);
+    assert.deepEqual(admitted, []);
+    if (entry) assert.equal(attempts, 1);
+    else assert.ok(fs.existsSync(held));
+  } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  if (entry) {
+    writeFileSync(f.stateFile, selected);
+    assert.throws(() => registry.recheck(entry));
+    assert.equal(JSON.parse(readFileSync(f.handoffs, 'utf8'))[entry.grant.id].cancelled, true);
+  }
+  await runB();
+  assert.deepEqual(failed, entry ? [] : [unavailable]);
+  assert.deepEqual(admitted, ['$done-B']);
+  assert.equal(new MatrixStorage(b).getSyncToken(), 'B');
+  assert.equal(fs.existsSync(held), false);
+  assert.deepEqual(f.read(), { requests: history, pending: {}, retired: ['A', 'B'] });
+});
+
+for (const stage of ['unlink', 'flush']) test('disk-full retry holds the checkpoint through fallback ' + stage, async t => {
+  const { start, original, done, f, ledger, state, read, store } = evidenceFixture(t);
+  const held = ledger + '.pending', waits: unknown[] = [], heads: unknown[] = [], failed: Error[] = [];
+  const commits: number[] = [];
+  const checkpoint = () => new MatrixStorage(store.filePath).getSyncToken();
+  const { inbox, admitted, flush } = requesterSession(f, f.links);
+  class Retry extends Client {
+    override stopAfterBatch = false;
+    protected override async waitForRetry() {
+      assert.deepEqual(read().retired, ['one']);
+      assert.equal(fs.existsSync(held), stage === 'unlink');
+      assert.equal(checkpoint(), null);
+      assert.equal(heads.length, 0);
+      waits.push([...admitted]);
+      if (waits.length > 2) throw Error('Unexpected retry');
+    }
+    protected override syncCommitted() { commits.push(waits.length); this.stop(); }
+  }
+  const client = start(undefined, Retry);
+  client.links.observe(bot, room, original);
+  client.links.observe(bot, room, { ...original, event_id: '$other', content: {
+    msgtype: 'm.text', body: original.content.body.replace('"build"', '"other"') } });
+  client.events.set('$success', { ...done, event_id: '$success', content: executorCompletion('$other', 'other') });
+  client.inbox = inbox;
+  client.history = { heads: () => ({}), save: value => heads.push(value), since: 0 };
+  client.on('worker.inbox_failure', error => failed.push(error));
+  client.raw = { next_batch: 'completed', ...timeline(['$success', '$done'].map(encrypted)) };
+  renameSync(ledger, ledger + '.saved');
+  await client.protocol!(room, original);
+  renameSync(ledger + '.saved', ledger);
+  writeFileSync(state, JSON.stringify({ active: null }));
+  const ballast = new DiskBallast(f.dir, 1, () => 2 ** 34);
+  await ballast.maintain();
+  configureBallast(ballast);
+  // The requester queue syncs the same directory independently.
+  const protocol = client.protocol!;
+  let observing = false;
+  client.protocol = async (...args) => {
+    observing = true;
+    try { await protocol(...args); } finally { observing = false; }
+  };
+  const sync = fs.fsyncSync, unlink = fs.unlinkSync, full = Object.assign(Error('Full'), { code: 'ENOSPC' });
+  const fault = stage === 'unlink' ? t.mock.method(fs, 'unlinkSync', (path: fs.PathLike) => {
+    if (path === held && waits.length < 2) throw full;
+    unlink(path);
+  }) : t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (observing && fs.fstatSync(fd).isDirectory() && !fs.existsSync(held) && waits.length < 2) throw full;
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  try { await client.run(); }
+  finally { configureBallast(); fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(failed, []);
+  assert.deepEqual(commits, [2]);
+  assert.deepEqual(waits, [['$success'], ['$success', '$success']]);
+  assert.equal(ballast.remaining, 0);
+  assert.deepEqual(admitted, ['$success', '$success', '$success', '$done']);
+  assert.equal(checkpoint(), 'completed');
+  assert.equal(heads.length, 1);
+  assert.equal(fs.existsSync(held), false);
+  assert.deepEqual(read().retired, ['one']);
+  const prompts = await flush();
+  for (const id of ['$success', '$done']) assert.equal(prompts.filter(prompt => prompt.includes(id)).length, 1);
+  const replay = start();
+  replay.inbox = inbox;
+  replay.raw = { next_batch: 'replay', ...timeline([encrypted('$done')]) };
+  await replay.run();
+  assert.equal(checkpoint(), 'replay');
+  assert.equal((await flush()).length, 2);
+});
+
+for (const failure of ['primary read', 'revision read']) test('a mixed batch admits both ordinary notices and recovers evidence without refetch, failed ' + failure, async t => {
   const { start, original, done, read, store, ledger, f } = evidenceFixture(t);
   const client = start(), { links } = client;
   const other = { ...original, event_id: '$other', content: { msgtype: 'm.text', body: original.content.body.replace('"build"', '"other"') } };
   for (const request of [original, other]) links.observe(bot, room, request);
   await client.protocol!(room, original);
-  client.events.set('$success', { ...done, event_id: '$success', content: executorCompletion('$other', 'other', 'succeeded') });
-  const admitted: string[] = [];
-  client.inbox = async (target, observed) => {
-    const notice = links.executorResult(bot, target, observed)!;
-    f.background.notify(notice.id, notice.target, notice.body, { group: notice.group, progress: notice.progress });
-    admitted.push(observed.event_id);
-  };
+  const success = { ...done, event_id: '$success', content: executorCompletion('$other', 'other', 'succeeded') };
+  client.events.set('$success', success);
+  const { inbox, admitted, flush } = requesterSession(f, links);
+  client.inbox = inbox;
   const failed: Error[] = [];
   client.on('worker.inbox_failure', error => failed.push(error));
-  renameSync(ledger, ledger + '.saved');
   client.raw = { next_batch: 'held', ...timeline(['$done', '$success'].map(encrypted)) };
-  await client.run();
+  if (failure === 'primary read') {
+    renameSync(ledger, ledger + '.saved');
+    await client.run();
+    renameSync(ledger + '.saved', ledger);
+  } else {
+    await failRevisionRead(t, ledger, () => client.run());
+    assert.equal(read().requests.$original.result.event, '$done');
+    assert.equal(fs.existsSync(ledger + '.pending'), false);
+  }
   assert.deepEqual(admitted, ['$done', '$success']);
-  const prompts = await requesterPrompts(f, links);
+  const prompts = await flush();
   assert.equal(prompts.filter(prompt => prompt.includes('$done')).length, 1);
   assert.equal(prompts.filter(prompt => prompt.includes('$success')).length, 1);
   assert.deepEqual(failed, []);
   const saved = () => new SimpleFsStorageProvider(store.filePath);
   assert.equal(saved().getSyncToken(), 'held');
   assert.equal(saved().readValue(JOURNAL) ?? null, null);
-  renameSync(ledger + '.saved', ledger);
   const retry = start();
-  retry.inbox = async (_room, observed) => { admitted.push(observed.event_id); };
-  retry.events.set('$later', { ...done, event_id: '$later' });
-  retry.raw = { next_batch: 'recovered', ...timeline([encrypted('$later')]) };
+  assert.equal(read().requests.$original.result.event, '$done');
+  retry.inbox = inbox;
+  retry.events.set('$success', success);
+  retry.raw = { next_batch: 'recovered', ...timeline(['$done', '$success'].map(encrypted)) };
   await retry.run();
   assert.equal(saved().getSyncToken(), 'recovered');
-  assert.equal(read().requests.$original.result.event, '$done');
-  assert.deepEqual(admitted, ['$done', '$success', '$later']);
+  assert.deepEqual(admitted, ['$done', '$success', '$done', '$success']);
   assert.deepEqual(retry.fetched, []);
-  assert.deepEqual(await requesterPrompts(f, links), []);
+  assert.equal((await flush()).length, 2);
+
+  // A distinct notification reaches the requester but cannot replace the first result.
+  const later = start();
+  later.inbox = inbox;
+  later.events.set('$later', { ...done, event_id: '$later' });
+  later.raw = { next_batch: 'later', ...timeline([encrypted('$later')]) };
+  await later.run();
+  const delivered = await flush();
+  assert.equal(delivered.length, 3);
+  assert.ok(delivered[2].includes('$later'));
+  assert.equal(read().requests.$original.result.event, '$done');
 });
 
 for (const access of ['valid', 'denied', 'unstable']) test('stale evidence access during sync, fresh access=' + access, async t => {
@@ -973,13 +1357,17 @@ for (const replace of [false, true]) test('same revision builds keep requester n
   const failure = { ...done, content: { ...done.content, body: 'Failed, exit code 1, ' + marker,
     'riftjack.executor_result': { ...done.content['riftjack.executor_result'], state: 'failed' } } };
   first.events.set('$other', sent.get('$other'));
-  first.events.set('$success', { ...done, event_id: '$success', content: { ...executorCompletion('$other', 'build-b', 'succeeded'), body: 'Passed' } });
+  const success = { ...done, event_id: '$success', content: { ...executorCompletion('$other', 'build-b', 'succeeded'), body: 'Passed' } };
+  first.events.set('$success', success);
   first.events.set('$done', failure);
-  first.inbox = requesterSession(f, links).inbox;
-  first.raw = { next_batch: 'missing-a', ...timeline(['$original', '$other', '$success', '$done'].map(encrypted)) };
+  const { inbox, admitted, flush } = requesterSession(f, links);
+  first.inbox = inbox;
+  const ids = ['$original', '$other', '$success', '$done'];
+  first.raw = { next_batch: 'missing-a', ...timeline(ids.map(encrypted)) };
   await first.run();
   assert.equal(checkpoint(), 'missing-a');
-  const prompts = await requesterPrompts(f, links);
+  const prompts = await flush();
+  assert.equal(prompts.length, 2);
   assert.ok(prompts.some(p => p.includes('build-b') && p.includes('$other') && p.includes('$success') && p.includes('Passed')));
   assert.ok(prompts.some(p => p.includes('$original') && p.includes('$done') && p.includes(marker)));
   assert.equal(read().active.from, peer);
@@ -990,6 +1378,7 @@ for (const replace of [false, true]) test('same revision builds keep requester n
   if (replace) writeFileSync(state, JSON.stringify({ active: { dispatch: 'two', from: peer },
     executorRequest: { room, sender: bot, id: 'next', text: request.text, requestedRevision } }));
   const recovered = start();
+  recovered.inbox = inbox;
   if (replace) assert.ok(recovered.evidenceTag!(room, request.text, 'next'));
   recovered.events.set('$original', sent.get('$original'));
   recovered.raw = { next_batch: 'after-key' };
@@ -1003,12 +1392,25 @@ for (const replace of [false, true]) test('same revision builds keep requester n
   assert.deepEqual(dispatchOutcome(read(), 'one'), replace ? undefined : { dispatch: 'one', requestedRevision, outcome: 'failed' });
   assert.equal(dispatchOutcome(read(), 'two'), undefined);
   assert.deepEqual(read().requests, expected);
+  assert.deepEqual(admitted, [...ids.slice(1), '$original']);
+  assert.equal((await flush()).length, 2);
   const before = read(), replay = start();
+  const restored = new State(join(f.dir, 'state.json')), background = new BackgroundTasks(f.queueFile, f.dir);
+  const history = new ConversationLinks(join(f.dir, 'links.json'), join(f.dir, 'history.json'), f.accounts, restored, owner);
+  for (const result of [failure, success]) assert.deepEqual(history.executorResult(bot, room, result)?.target, homeTarget);
+  const reopened = requesterSession({ ...f, state: restored, background }, history);
+  replay.inbox = reopened.inbox;
   replay.events.set('$original', sent.get('$original'));
+  replay.events.set('$other', sent.get('$other'));
+  replay.events.set('$success', success);
   replay.events.set('$done', failure);
-  replay.raw = { next_batch: 'duplicate', ...timeline(['$original', '$done'].map(encrypted)) };
+  replay.raw = { next_batch: 'duplicate', ...timeline(ids.map(encrypted)) };
   await replay.run();
   assert.equal(checkpoint(), 'duplicate');
+  assert.deepEqual(reopened.admitted, ids);
+  assert.deepEqual(await reopened.flush(), []);
+  assert.deepEqual(JSON.parse(readFileSync(f.queueFile, 'utf8')).notified.sort(),
+    [notificationId('executor:$done'), notificationId('executor:$success')].sort());
   assert.deepEqual(read(), before);
 });
 
