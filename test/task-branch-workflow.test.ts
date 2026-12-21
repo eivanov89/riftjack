@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs, { existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { configureBallast, DiskBallast } from '../src/disk-ballast.js';
 import { ExecutorJobs, type ExecutorClientTransport } from '../src/executor-jobs.js';
 import { parseExecutorRequest, type ExecutorOperation } from '../src/executor-protocol.js';
+import { ExecutorQueue, type ExecutorPost } from '../src/executor-queue.js';
 import { closeAbandonedTaskBranch, openTaskBranch, type TaskBranchGrant } from '../src/task-branch.js';
+import { executorCrypto } from './fixtures/executor-crypto.js';
 import { retire } from './fixtures/executor-rotation.js';
 import { taskBranchRepo } from './fixtures/task-branch-git.js';
 
@@ -30,7 +33,6 @@ exit 1
   const tip = () => git('--git-dir=' + fork, 'rev-parse', 'refs/heads/' + grant.branch);
   const sent: ExecutorOperation[] = [];
   const notices: string[] = [];
-  const delivery = { loseReplyFor: '' };
   const io: ExecutorClientTransport = {
     authorized: sender => sender === grant.owner, stopping: () => false, dmAllowed: async () => true, roomAllowed: async () => true,
     encrypt: async (_, content) => content, notify: id => { notices.push(id); },
@@ -45,7 +47,6 @@ exit 1
       assert.deepEqual(run.argv, [grant.wrapper, tip()]);
       assert.equal(spawnSync(run.argv[0], run.argv.slice(1)).status, 1);
       sent.push(event['riftjack.executor_request']);
-      if (run.id === delivery.loseReplyFor) throw Error('Lost build reply');
       return '$' + run.id;
     },
   };
@@ -78,11 +79,11 @@ exit 1
     try { return JSON.parse(String(db.prepare('SELECT step FROM branches WHERE task = ?').get(grant.task)!.step)); }
     finally { db.close(); }
   };
-  return { root, fork, git, initial, grant, file, route, tip, sent, notices, delivery, io, openJobs, host, open, fail, diagnostics, prepare, saved };
+  return { root, fork, git, initial, grant, file, route, tip, sent, notices, io, openJobs, host, open, fail, diagnostics, prepare, saved };
 }
 
-test('one authorized fix publishes and builds B once after two deliveries of the failure of A', async t => {
-  const { root, fork, git, initial, grant, file, host, open, fail, diagnostics, prepare, saved } = workflow(t, 1);
+async function checkFixLimit(t: TestContext, maxFixes: 0 | 1) {
+  const { root, fork, git, initial, grant, file, host, open, fail, diagnostics, prepare, saved } = workflow(t, maxFixes);
   // Count every push invocation, including a rejected or up-to-date attempt.
   const path = process.env.PATH!;
   t.after(() => { process.env.PATH = path; });
@@ -99,37 +100,38 @@ exec git "$@"
   await fail(first.jobId);
 
   // Deliver the same verified failure twice to the host, past transport deduplication.
-  const fix = await open().onFailure(first.jobId, prepare);
-  assert.ok(fix);
-  await open().onFailure(first.jobId, prepare);
-  await host.jobs.pump();
-  await fail(fix.jobId);
-  await assert.rejects(open().onFailure(fix.jobId, prepare), /another fix/);
+  const builds = [first];
+  if (maxFixes === 1) {
+    const fix = await open().onFailure(first.jobId, prepare);
+    assert.ok(fix);
+    builds.push(fix);
+    await open().onFailure(first.jobId, prepare);
+    await host.jobs.pump();
+    await fail(fix.jobId);
+    await assert.rejects(open().onFailure(fix.jobId, prepare), /another fix/);
+  } else {
+    await assert.rejects(open().onFailure(first.jobId, prepare), /another fix/);
+    await assert.rejects(open().onFailure(first.jobId, prepare), /another fix/);
+    await host.jobs.pump();
+  }
 
   const ref = 'refs/heads/' + grant.branch;
   const pushes = readFileSync(join(root, 'pushes'), 'utf8').trim().split('\n');
-  assert.equal(pushes.length, 2);
-  assert.ok(pushes[0].includes(initial));
-  assert.ok(pushes[1].includes(fix.head));
-  assert.equal(git('ls-remote', '--refs', fork), fix.head + '\t' + ref);
+  assert.equal(first.head, initial);
+  assert.equal(pushes.length, builds.length);
+  builds.forEach(({ head }, i) => assert.ok(pushes[i].includes(head)));
+  const last = builds.at(-1)!;
+  assert.equal(git('ls-remote', '--refs', fork), last.head + '\t' + ref);
   const jobs = JSON.parse(readFileSync(file, 'utf8')).jobs;
-  assert.deepEqual(jobs.map((job: { id: string }) => job.id), [first.jobId, fix.jobId]);
-  assert.deepEqual(readFileSync(grant.wrapper + '.runs', 'utf8').trim().split('\n'), [initial, fix.head]);
-  assert.deepEqual(diagnostics, [initial]); // No request for B's log to prepare C.
-  assert.equal(saved().fixes, 1);
-  await open().finish(fix.head);
-});
+  assert.deepEqual(jobs.map((job: { id: string }) => job.id), builds.map(build => build.jobId));
+  assert.deepEqual(readFileSync(grant.wrapper + '.runs', 'utf8').trim().split('\n'), builds.map(build => build.head));
+  assert.deepEqual(diagnostics, maxFixes ? [initial] : []); // No request for B's log to prepare C.
+  assert.equal(saved().fixes, maxFixes);
+  await open().finish(last.head);
+}
 
-test('permission to publish A alone does not authorize diagnosis or a fix', async t => {
-  const { host, open, fail, diagnostics, prepare, tip, saved } = workflow(t, 0);
-  const first = await open().start();
-  await host.jobs.pump();
-  await fail(first.jobId);
-  await assert.rejects(open().onFailure(first.jobId, prepare), /another fix/);
-  assert.deepEqual(diagnostics, []);
-  assert.equal(saved().fixes, 0);
-  assert.equal(tip(), first.head);
-});
+test('one authorized fix publishes and builds B once after two deliveries of the failure of A', t => checkFixLimit(t, 1));
+test('permission to publish A alone allows no diagnosis or fix after two deliveries', t => checkFixLimit(t, 0));
 
 test('a second bot with the same owner and executor has no publication grant', async t => {
   const { root, fork, git, grant, host, open, openJobs, route, fail, diagnostics, prepare, tip } = workflow(t, 1);
@@ -178,9 +180,64 @@ test('publication requires an isolated caller matching the assigned bot at each 
   assert.deepEqual(diagnostics, [first.head]);
 });
 
-for (const reset of ['before failure', 'while queued', 'none']) {
-  test('lost build reply, restart and archived replay with reset ' + reset, async t => {
-    const { root, fork, git, initial, grant, file, tip, sent, notices, delivery, io, openJobs, host, open, fail, diagnostics, prepare, saved } = workflow(t);
+// Hold back every observation of B until the connector has reopened its journal.
+async function buildWithLostReply(t: TestContext, f: ReturnType<typeof workflow>, jobId: string, retryFirst: boolean) {
+  const { root, grant, route, host, io, openJobs, sent } = f;
+  const crypto = await executorCrypto(t, grant.bot, route.recipient, route.room);
+  const runner = fileURLToPath(new URL('../scripts/executor-runner.mjs', import.meta.url));
+  const queue = new ExecutorQueue(join(root, 'executor'), route.recipient, {
+    workspace: grant.repository, rooms: [route.room], senders: [grant.bot], mode: 'limited', sudoActions: {},
+  }, dir => { execFileSync(process.execPath, [runner, dir]); });
+  const posts: ExecutorPost[] = [];
+  const tick = () => queue.tick({ allowed: async () => true, prepare: async () => ({}), send: async post => { posts.push(post); } });
+  const submissions: { txn: string; ciphertext: unknown }[] = [];
+  const { encrypt, send } = io;
+  io.encrypt = (_, content) => crypto.encrypt(content);
+  io.send = async (room, txn, ciphertext) => {
+    assert.equal(room, route.room);
+    assert.ok(txn);
+    submissions.push(structuredClone({ txn, ciphertext }));
+    // A Matrix retry can get a different event ID even with the same transaction.
+    const event = '$attempt' + submissions.length;
+    const message = await crypto.decrypt(event, ciphertext);
+    const operation = message.content['riftjack.executor_request'];
+    assert.equal(operation.jobId, jobId);
+    sent.push(operation);
+    await queue.receive(room, message, async () => true);
+    if (submissions.length === 1) throw Error('Lost build reply');
+    return event;
+  };
+  await assert.rejects(host.jobs.pump(), /Lost build reply/);
+  await tick(); // Launch the real wrapper synchronously before retrying.
+  assert.equal(posts[0].observation?.state, 'queued');
+  host.jobs = openJobs();
+  if (retryFirst) {
+    await host.jobs.pump();
+    assert.equal(submissions.length, 2);
+    assert.deepEqual(submissions[1], submissions[0]);
+  }
+  Object.assign(io, { encrypt, send });
+
+  // One post per tick. The retry receipt links its thread to the original result.
+  for (let i = 0; i < 3; i++) await tick();
+  const deliver = (post: ExecutorPost) => host.jobs.receive(route.room, { type: 'm.room.message', sender: route.recipient,
+    event_id: '$' + post.id, content: { msgtype: 'm.text', 'riftjack.executor_observation': post.observation,
+      'm.relates_to': { rel_type: 'm.thread', event_id: post.event } } });
+  if (retryFirst) {
+    const receipt = posts.find(post => post.event === '$attempt2');
+    assert.ok(receipt);
+    assert.equal(receipt.observation?.originalRequest, '$attempt1');
+    await deliver(receipt);
+  }
+  const failure = posts.find(post => post.event === '$attempt1' && post.observation?.state === 'failed');
+  assert.ok(failure);
+  return () => deliver(failure);
+}
+
+for (const order of ['result first', 'retry first']) for (const reset of ['before failure', 'while queued', 'none']) {
+  test('lost build reply, ' + order + ', archived replay with reset ' + reset, async t => {
+    const f = workflow(t);
+    const { root, fork, git, initial, grant, file, tip, sent, notices, io, openJobs, host, open, fail, diagnostics, prepare, saved } = f;
     // Restart begins after publication but before the journal accepts the build.
     io.stopping = () => git('--git-dir=' + fork, 'for-each-ref', '--format=%(objectname)', 'refs/heads/' + grant.branch) === initial;
     await assert.rejects(open().start(), /unavailable|stopping/);
@@ -195,12 +252,10 @@ for (const reset of ['before failure', 'while queued', 'none']) {
     const fix = await open().onFailure(first.jobId, prepare);
     assert.ok(fix);
     assert.equal(tip(), fix.head);
-    delivery.loseReplyFor = fix.jobId;
-    await assert.rejects(host.jobs.pump(), /Lost build reply/);
-
-    host.jobs = openJobs();
+    const retryFirst = order === 'retry first';
+    const deliverFailure = await buildWithLostReply(t, f, fix.jobId, retryFirst);
     if (reset === 'before failure') host.active = undefined;
-    await fail(fix.jobId);
+    await deliverFailure();
     assert.equal(notices.length, 2);
     if (reset === 'while queued') host.active = undefined;
 
@@ -218,6 +273,7 @@ for (const reset of ['before failure', 'while queued', 'none']) {
       }
       await host.jobs.pump();
       const runs = readFileSync(grant.wrapper + '.runs', 'utf8').trim().split('\n');
+      assert.equal(sent.filter(op => op.jobId === fix.jobId).length, retryFirst ? 2 : 1);
       assert.equal(runs.filter(head => head === fix.head).length, 1);
       assert.deepEqual(diagnostics, host.active ? [initial, fix.head] : [initial]);
     };
@@ -231,8 +287,10 @@ for (const reset of ['before failure', 'while queued', 'none']) {
     else assert.throws(status);
     await replay();
 
-    if (!host.active) {
-      // No live executor or native session is needed for operator reconciliation.
+    if (!host.active) assert.equal(sent.length, retryFirst ? 3 : 2);
+
+    // Reconciliation only needs the binding and observed tip. Check it once per reset.
+    if (!host.active && !retryFirst) {
       const close = (head: string | null, original = grant) => closeAbandonedTaskBranch(join(root, 'tasks'), original, head);
       await assert.rejects(close(fix.head, { ...grant, session: 'replacement' }));
       await assert.rejects(close(initial));
@@ -250,7 +308,6 @@ for (const reset of ['before failure', 'while queued', 'none']) {
       await assert.rejects(open().start());
       await assert.rejects(open().resume(), /closed/);
       assert.equal(git('ls-remote', '--refs', fork), observed ? observed + '\trefs/heads/' + grant.branch : '');
-      assert.equal(sent.length, 2);
     }
   });
 }

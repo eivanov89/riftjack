@@ -13,10 +13,10 @@ fails, prepare and build **one** fix while she is away. The host checks its
 publication policy for that bot and records the assignment with `maxFixes: 1`.
 Permission to publish alone authorizes no fixes (`maxFixes: 0`).
 
-The first [workflow test](../test/task-branch-workflow.test.ts) delivers the
-verified failure of A twice to the host. It counts Git push attempts, jobs in
-the executor journal, wrapper invocations and the first diagnostic request
-before each edit. The original session stays active throughout.
+The first two [workflow tests](../test/task-branch-workflow.test.ts) deliver
+the verified failure of A twice to the host and pump the executor client again.
+Both count Git push attempts, jobs in the executor journal, wrapper invocations
+and the first diagnostic request before each edit. The session stays active.
 
 | Event | Pushes of B | Builds of B | Requests for B's diagnostics to prepare C |
 | --- | ---: | ---: | ---: |
@@ -25,7 +25,7 @@ before each edit. The original session stays active throughout.
 
 The [failure handler](../src/task-branch.ts) checks the remaining fix count
 before entering `prepare`. The only diagnostic read in the first case is for A.
-The separate reset tests allow two fixes so the control can actually start C.
+With zero fixes, only A is published, recorded and run. No log is read.
 
 ## Trusted host interface
 
@@ -168,11 +168,17 @@ retry. The normal [executor recovery rules](executor.md#restarts-and-uncertainty
 still apply to accepted work.
 
 Run the example and focused checks with
-`node --import tsx --test test/task-branch*.test.ts`. The
-[workflow test](../test/task-branch-workflow.test.ts) uses real local pushes and
-a local build wrapper and the executor journal. It drops the reply after the
-wrapper runs, reopens the journal and replays both failure notifications
-before and after a simulated archive rotation. One invocation of B must
-appear in the wrapper log. Only the original assignment can start reading
-diagnostics for C. The test simulates Matrix delivery and the host's session
-lookup, including resets before and after the failure reaches the connector.
+`node --import tsx --test test/task-branch*.test.ts`.
+
+The recovery tests send B through `ExecutorQueue` and the local build
+wrapper. After the executor accepts B, the connector loses the acknowledgement
+and reopens its journal. If the result arrives first, the client sends nothing
+more for B. If the client retries first, the two sends have the same
+transaction ID, job ID and encrypted content. Even with distinct Matrix
+event IDs, B runs once.
+
+Both orderings allow two fixes. The tests replay the failure notifications
+before and after archiving B. A reset before the connector receives B's
+failure or while the notification is queued prevents any diagnostic request
+for C. With no reset the host reads B's log once. The tests simulate Matrix
+delivery, the host's session lookup and archive rotation.
