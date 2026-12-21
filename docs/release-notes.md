@@ -4,6 +4,14 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Unicode in shared-room observations
+
+Shared-room observation batches now keep UTF-16 surrogate pairs together.
+Offsets still count UTF-16 code units from the start of the message.
+After an upgrade, parts overlap by one code unit only if the saved offset
+falls inside a pair. Agents reassembling a message should place each part
+at its reported `offset`.
+
 ## Messages during a busy turn
 
 When the live update buffer fills, Riftjack queues your messages in order
