@@ -1,8 +1,9 @@
 import { criticalWrite } from './disk-ballast.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { saveJson } from '../scripts/executor-storage.mjs';
+import { replaceJson, syncDirectory } from '../scripts/executor-storage.mjs';
 import { NotificationQueueFullError, type BackgroundTarget } from './background-tasks.js';
 import { conversationKey, type MatrixEvent } from './bridge.js';
 import { validCommandArgv } from './command-argv.js';
@@ -115,10 +116,18 @@ export class ExecutorJobs {
     }
   }
   private healthy() { if (this.storageError) throw this.storageError; }
-  private save() {
+  private save(step: 'replace' | 'sync-directory' = 'replace') {
     this.healthy();
-    try { criticalWrite(() => saveJson(this.file, { version: this.retiredSha256 === undefined ? 1 : 2, jobs: this.jobs, retiredSha256: this.retiredSha256 })); }
-    catch (cause) {
+    try {
+      criticalWrite(() => {
+        if (step === 'replace') {
+          replaceJson(this.file, { version: this.retiredSha256 === undefined ? 1 : 2, jobs: this.jobs, retiredSha256: this.retiredSha256 });
+          // Once renamed, retry only the directory sync after releasing disk space.
+          step = 'sync-directory';
+        }
+        syncDirectory(dirname(this.file));
+      });
+    } catch (cause) {
       this.storageError = new PublicError('Executor client journal write failed. Repair storage and restart to recover saved work.', { cause });
       throw this.storageError;
     }
@@ -229,7 +238,10 @@ export class ExecutorJobs {
         this.healthy();
         // A crash from here through acknowledgement may follow a successful remote PUT.
         const retry = op.uncertain;
-        if (!retry) { op.uncertain = true; this.save(); }
+        // A reopened journal can show the uncertain marker even if its directory
+        // sync failed. Confirm the existing replacement before reusing the send.
+        if (retry) this.save('sync-directory');
+        else { op.uncertain = true; this.save(); }
         const event = await this.io.send(job.route.room, op.txn, op.ciphertext);
         if (!event || typeof event !== 'string') throw Error('Missing Matrix event ID.');
         if (op.request && op.request !== event && !retry) throw Error('Conflicting Matrix request references.');

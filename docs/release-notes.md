@@ -4,6 +4,12 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Executor retries after storage errors
+
+The executor client now flushes its journal directory before retrying a
+`send_uncertain` request. If the flush fails, repair storage and restart
+the connector. If you repeat the `run` call, reuse the original `request_id`.
+
 ## Messages during a busy turn
 
 When the live update buffer fills, Riftjack queues your messages in order

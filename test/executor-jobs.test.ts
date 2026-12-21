@@ -2,16 +2,19 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, realpathSync, renameSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, linkSync, realpathSync, renameSync, symlinkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SimpleFsStorageProvider } from '@vector-im/matrix-bot-sdk';
+import { syncDirectory } from '../scripts/executor-storage.mjs';
 import { MessageMatrixClient } from '../src/message-matrix-client.js';
 import { Bridge, sessionKey } from '../src/bridge.js';
 import { BackgroundTasks } from '../src/background-tasks.js';
 import { State } from '../src/state.js';
 import { CONFIG_EXIT_CODE } from '../src/restart.js';
+import { configureBallast, DiskBallast } from '../src/disk-ballast.js';
 import { ExecutorJobs, type ExecutorClientTransport } from '../src/executor-jobs.js';
 import { loadExecutorClients } from '../src/executor-clients.js';
 import { executorCrypto } from './fixtures/executor-crypto.js';
@@ -69,6 +72,102 @@ test('submission is durable, scoped, normalized and binds retries to the origina
   assert.equal(JSON.parse(resumed.call({ action: 'cancel', job_id: job.job_id }, origin)).cancel_requested, true);
   f.revoke(); await resumed.pump(); assert.equal(f.sent.length, 1);
 });
+
+function traceJournal(t: TestContext, f: ReturnType<typeof setup>, full: (stage: 'rename' | 'directory') => boolean) {
+  const events: string[] = [];
+  const journalDir = fs.statSync(f.dir, { bigint: true });
+  const { renameSync, fsyncSync } = fs;
+  const noSpace = () => {
+    events.push('ENOSPC');
+    throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+  };
+  const rename = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    const journal = to === join(f.dir, 'jobs.json');
+    if (journal && full('rename')) noSpace();
+    renameSync(from, to);
+    if (journal) events.push('rename');
+  });
+  const flush = t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    const directory = stat.isDirectory();
+    if (directory && (stat.dev !== journalDir.dev || stat.ino !== journalDir.ino)) return fsyncSync(fd);
+    if (directory && full('directory')) noSpace();
+    fsyncSync(fd);
+    events.push(directory ? 'directory' : 'file');
+  });
+  syncBuiltinESMExports();
+  t.after(() => { flush.mock.restore(); rename.mock.restore(); syncBuiltinESMExports(); });
+  const send = f.io.send;
+  f.io.send = async (...args) => { events.push('send'); return send(...args); };
+  return events;
+}
+
+for (const failure of ['rename', 'directory'] as const) {
+  const retry = failure === 'rename' ? 'replacement' : 'only directory sync';
+  test(`run retries ${retry} after releasing the reserve and reuses the saved job`, async t => {
+    const f = setup(t);
+    const ballast = new DiskBallast(f.dir, 1, () => 10 * 1024 ** 3);
+    await ballast.maintain();
+    assert.equal(ballast.remaining, 1);
+    configureBallast(ballast);
+    t.after(() => configureBallast());
+    const events = traceJournal(t, f, stage => stage === failure && ballast.remaining > 0);
+    const job = JSON.parse(f.open().call(run, origin));
+    assert.deepEqual(events, failure === 'rename'
+      ? ['file', 'ENOSPC', 'file', 'rename', 'directory']
+      : ['file', 'rename', 'ENOSPC', 'directory']);
+    assert.equal(ballast.remaining, 0);
+
+    const resumed = f.open();
+    assert.deepEqual(JSON.parse(resumed.call(run, origin)), job);
+    assert.equal(JSON.parse(readFileSync(join(f.dir, 'jobs.json'), 'utf8')).jobs.length, 1);
+    await resumed.pump();
+    await resumed.pump();
+    assert.deepEqual(f.sent.map(s => s.content['riftjack.executor_request'].jobId), [job.job_id]);
+  });
+}
+
+for (const failures of [2, 3, 4]) {
+  test('run waits for a successful directory sync across restarts after ' + failures + ' failures', async t => {
+    const f = setup(t);
+    let full = true;
+    const events = traceJournal(t, f, stage => stage === 'directory' && full);
+    // Flushing the workspace must neither consume a journal fault nor count as recovery.
+    syncDirectory(f.workspace);
+    assert.equal(events.length, 0);
+
+    const journal = () => JSON.parse(readFileSync(join(f.dir, 'jobs.json'), 'utf8')).jobs;
+    assert.throws(() => f.open().call(run, origin), /journal write failed/);
+    const id = journal()[0].id;
+    assert.equal(f.sent.length, 0);
+
+    // A rename can leave the job, ciphertext and finally the uncertain marker
+    // readable on successive restarts without any successful directory sync.
+    for (let i = 1; i < failures; i++) {
+      const client = f.open();
+      assert.equal(JSON.parse(client.call(run, origin)).job_id, id);
+      await assert.rejects(client.pump(), /journal write failed/);
+      assert.equal(f.sent.length, 0);
+    }
+    assert.equal(events.filter(event => event === 'ENOSPC').length, failures);
+
+    full = false;
+    const restart = events.length;
+    const recovered = f.open();
+    const receipt = JSON.parse(recovered.call(run, origin));
+    assert.equal(receipt.job_id, id);
+    assert.equal(receipt.state, failures === 2 ? 'pending_submission' : 'send_uncertain');
+    await recovered.pump();
+    await recovered.pump();
+    const throughSend = events.slice(restart, events.indexOf('send') + 1);
+    assert.deepEqual(throughSend, receipt.state === 'send_uncertain'
+      ? ['directory', 'send']
+      : ['file', 'rename', 'directory', 'send']);
+    assert.deepEqual(f.sent.map(s => s.content['riftjack.executor_request'].jobId), [id]);
+    assert.equal(journal().length, 1);
+  });
+}
+
 test('uncertain send retries identical ciphertext and transaction after restart', async t => {
   const f = setup(t), jobs = f.open();
   const send = f.io.send;
