@@ -56,6 +56,11 @@ const validCreditTime = (since: number, now: number) => Number.isSafeInteger(sin
 const QUOTE_LIMIT = 8000;
 const OBSERVATION_BUDGET = 12_000, OBSERVATION_OVERHEAD = 400, MIN_OBSERVATION_BUDGET = 512;
 
+// A batch limit or saved cursor can fall between the two UTF-16 units of a code point.
+function observationBoundary(body: string, offset: number): number {
+  return offset > 0 && offset < body.length && body.codePointAt(offset - 1)! > 0xffff ? offset - 1 : offset;
+}
+
 // Checked on top-level tokens only: examples nested in another fence, a quote
 // or a list are text, not mention requests.
 const isMentionBlock = (token: Token): token is Tokens.Code => token.type === 'code' && token.lang?.trim() === 'matrix-mentions';
@@ -555,9 +560,10 @@ export class ConversationLinks {
       if (excluded(entry)) {
         cursor = { seq: entry.seq + 1, offset: 0 }; continue;
       }
-      const start = entry.seq === cursor.seq ? cursor.offset : 0;
       if (budget < MIN_OBSERVATION_BUDGET) break;
-      const part = entry.body.slice(start, start + budget - OBSERVATION_OVERHEAD);
+      const start = entry.seq === cursor.seq ? observationBoundary(entry.body, cursor.offset) : 0;
+      const end = observationBoundary(entry.body, start + budget - OBSERVATION_OVERHEAD);
+      const part = entry.body.slice(start, end);
       const continues = start + part.length < entry.body.length;
       // The reply ID is internal grouping, not conversation content.
       const { reply: _reply, ...visible } = entry;
@@ -582,9 +588,11 @@ export class ConversationLinks {
       if (!log) continue;
       const batch = this.observations(bot, room, {}, OBSERVATION_BUDGET);
       if (!batch.unread.length || (!batch.remaining && batch.budget >= MIN_OBSERVATION_BUDGET)) continue;
-      const first = batch.unread[0];
+      const first = batch.unread[0], saved = log.readers[bot];
+      // Keep the same attempt ID even if the prompt backs up over a split pair.
+      const offset = saved?.seq === first.seq ? saved.offset : first.offset;
       const id = 'shared-backlog:' + createHash('sha256').update(JSON.stringify(
-        [bot, agent.session, room, log.members, first.id, first.seq, first.offset])).digest('hex');
+        [bot, agent.session, room, log.members, first.id, first.seq, offset])).digest('hex');
       if (log.backlog?.[bot] === id) continue;
       return { room, session: agent.session, event: { type: 'm.room.message', event_id: id, sender: agent.owner,
         origin_server_ts: Date.now(), content: { msgtype: 'm.text', [NOTICE]: 'shared-backlog',

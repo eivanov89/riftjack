@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConversationLinks } from '../src/conversation-links.js';
@@ -52,6 +53,65 @@ test('full batches use the prompt packing rules, without reading ahead or changi
   const tail = context(f.prompt()).unreadSharedMessages[0];
   assert.equal(tail.id, '$long');
   assert.equal(first.unreadSharedMessages.at(-1).body + tail.body, 'x'.repeat(9000));
+});
+
+test('a surrogate pair crossing the observation budget stays intact after restart', t => {
+  const f = fixture(t), prefix = 'a'.repeat(11599), body = prefix + '🌙';
+  f.add(body);
+  const first = context(f.prompt(f.links.backlog(bot)!.event)).unreadSharedMessages[0];
+  assert.equal(first.offset, 0);
+  assert.equal(first.continues, true);
+  assert.equal(first.body.length, 11599);
+  assert.equal(first.body, prefix);
+  f.links.acknowledge(bot);
+  assert.equal(JSON.parse(readFileSync(f.history, 'utf8'))[room].readers[bot].offset, 11599);
+
+  const restarted = f.load();
+  assert.equal(restarted.backlog(bot), undefined);
+  const tail = context(restarted.prompt(bot, room, event('Continue', '$turn', owner), 'Continue')).unreadSharedMessages[0];
+  assert.equal(tail.offset, 11599);
+  assert.equal(tail.continues, false);
+  assert.equal(tail.body, '🌙');
+  assert.equal(first.body + tail.body, body);
+});
+
+test('a saved observation cursor inside a surrogate pair resumes at the whole code point', t => {
+  const f = fixture(t);
+  f.add('a'.repeat(11599) + '🌙');
+  const history = JSON.parse(readFileSync(f.history, 'utf8'));
+  history[room].readers[bot] = { seq: 1, offset: 11600 };
+  writeFileSync(f.history, JSON.stringify(history));
+
+  const restarted = f.load();
+  const next = event('Continue', '$turn', owner);
+  const tail = context(restarted.prompt(bot, room, next, 'Continue')).unreadSharedMessages[0];
+  assert.equal(tail.offset, 11599);
+  assert.equal(tail.body, '🌙');
+  assert.equal(tail.continues, false);
+  restarted.acknowledge(bot);
+  assert.equal(context(f.load().prompt(bot, room, next, 'Continue')).unreadSharedMessages, undefined);
+});
+
+test('repairing a split cursor does not repeat an admitted backlog turn', t => {
+  const f = fixture(t);
+  f.add('a'.repeat(11599) + '🌙' + 'b'.repeat(12000));
+  const history = JSON.parse(readFileSync(f.history, 'utf8'));
+  const log = history[room], { id, seq } = log.messages[0];
+  log.readers[bot] = { seq, offset: 11600 };
+  // The earlier attempt was admitted under the original, unaligned cursor.
+  const key = [bot, 'pinned', room, log.members, id, seq, 11600];
+  const attempt = 'shared-backlog:' + createHash('sha256').update(JSON.stringify(key)).digest('hex');
+  log.backlog = { [bot]: attempt };
+  writeFileSync(f.history, JSON.stringify(history));
+
+  const restarted = f.load();
+  assert.equal(restarted.backlog(bot), undefined);
+  restarted.retryBacklog(bot, room, attempt);
+  const retry = restarted.backlog(bot)!.event;
+  assert.equal(retry.event_id, attempt);
+  const part = context(restarted.prompt(bot, room, retry, retry.content!.body!)).unreadSharedMessages[0];
+  assert.equal(part.offset, 11599);
+  assert.equal(part.body, '🌙' + 'b'.repeat(11598));
 });
 
 test('threshold includes metadata and minimum space; own and service messages do not fill it', t => {

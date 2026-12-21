@@ -325,10 +325,12 @@ keep their observer role. Human control remains tied to the configured owner.
   once per second. Existing queued turns take priority, and current access,
   room privacy and the pinned session are checked before admission. This applies
   to Codex, Claude, Pi and Grok; a Grok notice waits durably for its worker.
-  The threshold uses the same 12,000-character budget as prompt construction,
-  including 400 characters of allowance per observation. Long messages retain
-  their unread suffix. Smaller remainders wait for the next ordinary turn or
-  until more observations fill another batch.
+  The threshold and prompt use the same budget of 12,000 UTF-16 code units,
+  including an allowance of 400 units per observation. Offsets count these
+  units from the start of the message. Batches keep surrogate pairs together.
+  If a saved offset falls inside a pair, delivery resumes one unit earlier
+  and reports that starting offset. Smaller unread remainders wait for the
+  next ordinary turn or until more observations fill another batch.
 - The backlog notice explicitly says its primary purpose is delivering
   accumulated background context. It is not a new human request or approval and
   does not replenish peer credit. Its default is `NO_REPLY`, without read
