@@ -156,12 +156,17 @@ Every allowed requester must be a local linked agent in this shared, encrypted
 room. List the executor in the room’s `observers` and `executors` in
 `conversation-links.json`. Use a room separate from dedicated execution rooms.
 The requester can be a different agent from either handoff participant. Codex,
-Claude and Pi requesters retain ordinary background notifications. When
-the request correlates only through a decrypted echo after a lost send
-response, the notification uses the configured private home. Evidence
-does not recover an arbitrary originating thread. Grok requesters need `WORKER_PORT` and can submit
-evidence, but do not receive those notifications. Private notice restrictions
-still apply.
+Claude and Pi requesters retain ordinary background notifications. Grok
+requesters need `WORKER_PORT` and can submit evidence, but do not receive
+those notifications. Private notice restrictions still apply.
+
+After a lost send response, the connector sends a notice to the configured
+private home only if it finds a matching decrypted request echo when it
+processes the completion. Decrypting the request later, even in the same
+sync, can confirm dispatch evidence but does not replay the completion or
+send a notice. Replaying the whole batch can trigger a notice if the
+connector processes the request first. Evidence does not recover the
+originating thread.
 
 Stop the connector and initialize the private evidence ledger **once** in the
 connector data directory. Keep it outside every agent workspace. Only the

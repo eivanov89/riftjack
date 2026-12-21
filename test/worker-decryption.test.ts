@@ -954,8 +954,7 @@ function requesterSession(f: ReturnType<typeof linkedToolsFixture>, links: Conve
   return { inbox, admitted, flush: async () => { await pump(); await pump(); return prompts; } };
 }
 
-for (const origin of [home, shared]) for (const enabled of [false, true]) test(
-  'replay after a lost send response delivers once to the configured home, origin=' + origin + ', evidence=' + enabled, async t => {
+async function lostSendResponse(t: TestContext, origin: string, enabled: boolean) {
   const requestedRevision = 'f'.repeat(40);
   const { start, original, ledger, store, f, read } = evidenceFixture(t, { argv: ['/opt/build', requestedRevision] }, false, requestedRevision);
   const first = start(), { links, evidenceTag } = first;
@@ -971,12 +970,32 @@ for (const origin of [home, shared]) for (const enabled of [false, true]) test(
   await assert.rejects(send({ action: 'send', room, id: 'send-run', text: original.content.body }, signal()), /Lost Matrix/);
   assert.equal(!!accepted?.content?.['riftjack.dispatch'], enabled);
   if (!enabled) first.protocol = undefined;
-  const batch = () => ({ next_batch: 'replayed', ...timeline(['$original', '$done'].map(encrypted)) });
-  const errors: Error[] = [], failure = Error('Interrupted before checkpoint');
+  const batch = () => ({ next_batch: 'completion', ...timeline(['$original', '$done'].map(encrypted)) });
+  first.raw = batch();
   first.inbox = session.inbox;
+  const restart = () => {
+    const next = start();
+    if (!enabled) next.protocol = undefined;
+    next.events.set('$original', accepted);
+    next.inbox = session.inbox;
+    return next;
+  };
+  const assertEvidence = () => {
+    const snapshot = read();
+    assert.deepEqual(Object.keys(snapshot.requests), enabled ? ['$original'] : []);
+    if (enabled) assert.equal(snapshot.requests.$original.result?.event, '$done');
+    assert.deepEqual(dispatchOutcome(snapshot, 'one'),
+      enabled ? { dispatch: 'one', requestedRevision, outcome: 'unknown' } : undefined);
+  };
+  return { first, restart, batch, session, ledger, store, assertEvidence };
+}
+
+for (const origin of [home, shared]) for (const enabled of [false, true]) test(
+  'replay after a lost send response delivers once to the configured home, origin=' + origin + ', evidence=' + enabled, async t => {
+  const { first, restart, batch, session, ledger, store, assertEvidence } = await lostSendResponse(t, origin, enabled);
+  const errors: Error[] = [], failure = Error('Interrupted before checkpoint');
   first.on('worker.inbox_failure', error => errors.push(error));
   first.history = { heads: () => ({}), save: () => { throw failure; }, since: 0 };
-  first.raw = batch();
   if (enabled) renameSync(ledger, ledger + '.saved');
   await first.run();
   assert.deepEqual(errors, [failure]);
@@ -984,25 +1003,37 @@ for (const origin of [home, shared]) for (const enabled of [false, true]) test(
   assert.deepEqual(await session.flush(), []);
   if (enabled) renameSync(ledger + '.saved', ledger);
   for (let replay = 0; replay < 2; replay++) {
-    const next = start();
-    if (!enabled) next.protocol = undefined;
-    next.events.set('$original', accepted);
-    next.inbox = session.inbox;
+    const next = restart();
     next.raw = batch();
     await next.run();
-    assert.equal(new MatrixStorage(store.filePath).getSyncToken(), 'replayed');
+    assert.equal(new MatrixStorage(store.filePath).getSyncToken(), 'completion');
     const prompts = await session.flush();
     assert.equal(prompts.length, 1);
     assert.ok(prompts[0].includes('$original') && prompts[0].includes('$done'));
-    const snapshot = read();
-    const summaries = Object.keys(snapshot.requests).map(id => dispatchOutcome(snapshot, snapshot.requests[id].dispatch))
-      .filter(Boolean);
-    assert.equal(summaries.length, Number(enabled));
-    if (enabled) {
-      assert.equal(snapshot.requests.$original.result.event, '$done');
-      assert.deepEqual(summaries[0], { dispatch: 'one', requestedRevision, outcome: 'unknown' });
-    }
+    assertEvidence();
   }
+});
+
+for (const origin of [home, shared]) for (const enabled of [false, true]) test(
+  'a checkpointed completion after a lost send response gives no late notice, origin=' + origin + ', evidence=' + enabled, async t => {
+  const { first, restart, session, store, assertEvidence } = await lostSendResponse(t, origin, enabled);
+  await first.run();
+  const saved = new MatrixStorage(store.filePath);
+  assert.equal(saved.getSyncToken(), 'completion');
+  assert.deepEqual(JSON.parse(saved.readValue(JOURNAL)!), [reference('$original')]);
+  assert.deepEqual(session.admitted, ['$done']);
+  assert.deepEqual(await session.flush(), []);
+
+  const next = restart();
+  next.raw = { next_batch: 'after-key', ...timeline([]) };
+  await next.run();
+  const resumed = new MatrixStorage(store.filePath);
+  assert.equal(resumed.getSyncToken(), 'after-key');
+  assert.deepEqual(JSON.parse(resumed.readValue(JOURNAL)!), []);
+  assert.deepEqual(next.fetched, ['$original']);
+  assert.deepEqual(session.admitted, ['$done', '$original']);
+  assert.deepEqual(await session.flush(), []);
+  assertEvidence();
 });
 
 async function failRevisionRead<T>(t: TestContext, ledger: string, run: () => Promise<T>) {
