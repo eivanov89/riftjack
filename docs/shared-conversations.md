@@ -349,7 +349,9 @@ keep their observer role. Human control remains tied to the configured owner.
   session does not allow approval from another room or another bot.
 - `!status` shows the linked session and queued-message count. `!cancel` cancels
   the current conversation's task and queued messages, not another room's work.
-  The queue accepts 20 messages and explicitly reports overflow.
+  Once 20 messages are waiting, the queue stops accepting peer mentions.
+  Human messages keep their place in the queue even beyond that limit.
+  Riftjack processes up to 20 adjacent messages per turn within the prompt budget.
 
 Queued messages survive restart and access is checked again before execution.
 After restart, previously attempted human messages wait for the original sender

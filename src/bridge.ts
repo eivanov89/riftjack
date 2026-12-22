@@ -144,7 +144,7 @@ type Active = {
   room: string; event: MatrixEvent;
   key: string; backendKey: string; sender: string; controller: AbortController; running: boolean; failed: boolean;
   ready: Promise<void>; markReady: () => void; steering: Promise<void>; buffered: number; followups: Followup[];
-  inputIds: string[]; cancelled?: boolean;
+  inputIds: string[]; cancelled?: boolean; finishing?: boolean;
   cancelContinuations?: (() => void)[];
   interactions: Interactions; publication?: boolean; typing?: ReturnType<typeof taskTyping>;
 };
@@ -159,6 +159,7 @@ export function sessionKey(room: string, event: MatrixEvent) {
 }
 
 const RECOVERY_PAGE_SIZE = 25;
+const MAX_PENDING_UPDATES = 10;
 type RecoveryRoute = (room: string, event: MatrixEvent) => Promise<boolean>;
 
 function recoveryPage(events: MatrixEvent[], requestedPage: number) {
@@ -705,7 +706,9 @@ export class Bridge {
       const publicationStatus = publicationTarget ? this.approvalJobs().map(jobs => jobs.summary(publicationTarget)).join('') : '';
       const pending = this.pendingConfirmations({ room, event, key: backendKey });
       const pendingStatus = pending.length ? '\n\n**Pending confirmations**\n\n' + pending.map(item => pendingLine(room, item)).join('\n\n') : '';
-      const queued = current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '';
+      const waiting = o.state.queuedHumanInputs(o.botId, key);
+      const queued = (current?.key === key ? `\nQueued follow-ups: ${current.followups.length}. Pending updates: ${current.buffered}.` : '')
+        + (waiting ? `\nMessages queued for this conversation: ${waiting}.` : '');
       await this.reply(room, event, o.status(backendKey) + `\n\n**Task:** ${task}${queued}${pendingStatus}`
         + (o.linkedSession ? `\nMessages queued across linked rooms: ${o.state.queued(o.botId)}.` : '') + (o.state.quotaExhausted(o.botId) ? '\nProvider quota exhausted. A service check will run before queued events resume.' : '') + (o.journal?.summary(key) ?? '') + publicationStatus, true);
       return;
@@ -743,8 +746,9 @@ export class Bridge {
       await reply('This agent continues a pinned session across linked rooms. Reset is disabled; explicitly reconfigure its session link to replace that history.'); return;
     }
     const agentTurn = !!event.content?.[AGENT_TRIGGER];
-    if (o.recoverMessages && !automatic && !event.content?.[NOTICE] && !event.content?.[SERVICE] &&
-        verb === o.kind && (media || !prompt.startsWith('!')) && o.state.quotaExhausted(o.botId)) {
+    const liveHuman = o.recoverMessages && !automatic && !isConnectorInput(event) &&
+      verb === o.kind && (media || !prompt.startsWith('!'));
+    if (liveHuman && o.state.quotaExhausted(o.botId)) {
       const session = o.state.session(backendKey)[o.kind as 'codex' | 'claude' | 'pi'];
       o.state.queueForQuota(o.botId, { key: backendKey, session }, [{ room, event, feedback }], true);
       this.retained.add(event.event_id);
@@ -752,19 +756,30 @@ export class Bridge {
       await this.drainQueued();
       return;
     }
-    if (this.active || this.quotaCheck || (this.draining && !fromQueue) || (!fromQueue && o.linkedSession && o.state.queued(o.botId) > 0)) {
+    const active = this.active;
+    const queueEnabled = o.linkedSession || o.recoverMessages;
+    if (active || this.quotaCheck || (!fromQueue && (this.draining || (queueEnabled && o.state.queued(o.botId) > 0)))) {
+      const coding = verb === 'codex' || verb === 'claude' || verb === 'pi';
+      const full = active && active.buffered + active.followups.length >= MAX_PENDING_UPDATES;
+      // Once an update spills into the durable queue, later inputs from this
+      // conversation must stay behind it even if steering opens up again.
+      const queueUpdate = liveHuman && active?.key === key &&
+        (full || active.finishing || active.failed ||
+          active.controller.signal.aborted || active.publication || !o.steer || o.state.queuedHumanInputs(o.botId, key) > 0);
       if (agentTurn) {
         // Peer mentions are delivered as their own turn after the current one.
         if (o.state.enqueue(o.botId, { room, event, feedback })) void this.drainQueued().catch(o.report);
         else o.report(new PublicError('A peer mention was dropped because the linked-room queue is full.'));
-      } else if ((o.linkedSession || o.recoverMessages) && (verb === 'codex' || verb === 'claude' || verb === 'pi') &&
-          (!this.active || (this.active.key !== key && (o.recoverMessages || this.active.backendKey === backendKey)))) {
-        if (o.recoverMessages) this.retained.add(event.event_id);
+      } else if (queueEnabled && coding &&
+          (!active || queueUpdate || (active.key !== key && (o.recoverMessages || active.backendKey === backendKey)))) {
         const accepted = o.state.enqueue(o.botId, { room, event, feedback });
-        await reply(accepted ? 'Queued for this agent after its current conversation.' : (o.recoverMessages ? 'The live queue is full. Your message is saved for recovery after restart.' : 'The linked-room queue is full. Please resend after the agent finishes.'));
+        if (accepted && o.recoverMessages) this.retained.add(event.event_id);
         void this.drainQueued().catch(o.report);
-      } else if ((verb === 'codex' || verb === 'claude' || verb === 'pi') && this.active?.key === key && !this.active.publication && o.steer) {
-        await this.steer(this.active, room, event, prompt, feedback);
+        if (!feedback) await reply(accepted ? 'Queued. Riftjack will start a new turn automatically when the agent is free.'
+          : 'The queue is full. Please resend after the agent finishes.');
+      } else if (coding && active?.key === key && !active.publication && o.steer) {
+        if (full) await reply('Too many pending messages. Wait for the agent to catch up.');
+        else await this.steer(active, room, event, prompt, feedback);
       } else {
         if (o.recoverMessages) this.retained.add(event.event_id);
         await reply(this.active?.publication
@@ -1171,6 +1186,9 @@ export class Bridge {
           if (!quiet && mention?.error) await this.reply(room, responseEvent, mention.error);
         }
         while (current.buffered) await current.steering;
+        // No more steering will be drained after the final turn. An update
+        // arriving during completion or typing cleanup needs its own turn.
+        current.finishing = !current.followups.length;
         const completed = current.inputIds.filter(id => !current.followups.some(f => f.event.event_id === id));
         if (o.recoverMessages) o.state.completeMessages(o.botId, completed);
         for (const id of completed) this.retained.delete(id);
@@ -1224,6 +1242,7 @@ export class Bridge {
       }
       if (!delivered && !repeatedQuotaNotice) await reply(summary);
     } finally {
+      current.finishing = true;
       try {
         if (current.cancelled || !o.isAuthorized(current.sender)) {
           for (const cancel of current.cancelContinuations ?? []) {
@@ -1356,12 +1375,6 @@ export class Bridge {
 
   private async steer(active: Active, room: string, event: MatrixEvent, prompt: string, feedback = false): Promise<void> {
     const o = this.options;
-    if (active.buffered + active.followups.length >= 10) {
-      if (o.recoverMessages) this.retained.add(event.event_id!);
-      await this.reply(room, event, o.recoverMessages
-        ? 'Too many pending updates. Your message is saved for recovery after restart.'
-        : 'Too many pending messages. Wait for the agent to catch up.'); return;
-    }
     if (o.recoverMessages) {
       this.retained.add(event.event_id!);
       active.inputIds.push(event.event_id!);

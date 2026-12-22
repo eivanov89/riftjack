@@ -622,6 +622,121 @@ test('a pending restart notice cannot start the agent on its paused conversation
   assert.deepEqual(second.prompts, []); assert.equal(second.replies.length, 1);
 });
 
+test('live overflow starts bounded turns automatically, even when steering has room again', async t => {
+  const { create, file } = fixture(t), ready = gate(), finish = gate(), release = gate();
+  const prompts: string[] = [], steered: string[] = [];
+  const f = create({
+    status: () => 'online',
+    steer: async text => { steered.push(text); await release.promise; return true; },
+    run: async (_mode, prompt) => {
+      prompts.push(prompt);
+      if (prompt === 'first') { ready.resolve(); await finish.promise; }
+      return 'done';
+    },
+  });
+  const task = f.bridge.handle(room, event('$first', 'first'));
+  await ready.promise;
+  const ids = Array.from({ length: 32 }, (_, i) => '$update' + i);
+  const updates = ids.slice(0, 10).map(id => f.bridge.handle(room, event(id)));
+  for (const id of ids.slice(10, 31)) await f.bridge.handle(room, event(id));
+  release.resolve();
+  await Promise.all(updates);
+  await f.bridge.handle(room, event(ids[31]));
+  await f.bridge.handle(room, event(ids[10])); // Matrix redelivery
+  await f.bridge.handle(room, event('$status', '!status'));
+  const saved = new State(file);
+  finish.resolve(); await task;
+  while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(steered, ids.slice(0, 10));
+  assert.equal(saved.queued(bot), 22);
+  assert.deepEqual(saved.recoverable(bot).filter(m => !m.attempted).map(m => m.event.event_id), ids.slice(10));
+  assert.ok(f.replies.some(text => /queued.*22/i.test(text)));
+  assert.ok(!f.replies.some(text => /restart|resend/i.test(text)));
+  const batches = prompts.slice(1).map(prompt => JSON.parse(prompt.slice(prompt.indexOf('['))) as { id: string }[]);
+  assert.deepEqual(batches.map(batch => batch.length), [20, 2]);
+  assert.deepEqual(batches.flat().map(m => m.id), ids.slice(10));
+  assert.deepEqual(f.state.recoverable(bot), []);
+  const restarted = create();
+  await restarted.bridge.recoverMessages();
+  assert.deepEqual(restarted.prompts, []);
+});
+
+test('cancel removes overflow in its own conversation and leaves the next room runnable', async t => {
+  const ready = gate(), prompts: string[] = [];
+  const f = fixture(t).create({
+    steer: async () => false,
+    run: async (_mode, prompt, _key, signal) => {
+      prompts.push(prompt);
+      if (prompt === 'first') {
+        ready.resolve();
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        signal.throwIfAborted();
+      }
+      return 'done';
+    },
+  });
+  const task = f.bridge.handle(room, event('$first', 'first'));
+  await ready.promise;
+  for (let i = 0; i < 11; i++) await f.bridge.handle(room, event('$update' + i));
+  await f.bridge.handle('!other:example.com', event('$other'));
+  const queued = f.state.queued(bot);
+  await f.bridge.handle(room, event('$cancel', '!cancel'));
+  await task;
+  while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(queued, 2);
+  assert.deepEqual(prompts, ['first', '$other']);
+  assert.deepEqual(f.state.recoverable(bot), []);
+});
+
+test('an attachment arriving during final cleanup starts its own turn', async t => {
+  const marking = gate(), finish = gate(), inputs: string[] = [];
+  const f = fixture(t).create({
+    kind: 'claude',
+    steer: async () => assert.fail('The task has already finished'),
+    reply: async (_room, _event, _text, _markdown, _type, _mentions, sent) => { sent?.('$reply'); },
+    turnCompleted: async () => { marking.resolve(); await finish.promise; },
+    receive: async input => ({ path: '/file', name: input.content!.body!, image: false, mimetype: 'text/plain', size: 1 }),
+    run: async (_mode, prompt, _key, _signal, _sender, files) => {
+      inputs.push(files?.[0]?.name ?? prompt);
+      return 'done';
+    },
+  });
+  const first = f.bridge.handle(room, event('$first'));
+  await marking.promise;
+  await f.bridge.handle(room, { ...event('$file'), content: { msgtype: 'm.file', body: 'report.txt' } });
+  assert.equal(f.state.queued(bot), 1);
+  finish.resolve(); await first;
+  while (f.bridge.busy) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(inputs, ['$first', 'report.txt']);
+  assert.deepEqual(f.state.recoverable(bot), []);
+});
+
+test('a full linked queue retains human input across shutdown without admitting extra notices', async t => {
+  const { create } = fixture(t), ready = gate(), other = '!other:example.com';
+  const f = create({
+    linkedSession: () => 'linked',
+    run: async (_mode, _prompt, _key, signal) => {
+      ready.resolve();
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      throw signal.reason;
+    },
+  });
+  const task = f.bridge.handle(room, event('$active'));
+  await ready.promise;
+  const ids = Array.from({ length: 21 }, (_, i) => '$message' + i);
+  for (const id of ids) await f.bridge.handle(other, event(id));
+  const notice = event('$notice');
+  notice.content![SERVICE] = true;
+  assert.equal(f.state.enqueue(bot, { room: other, event: notice, feedback: true }), false);
+  f.bridge.stop(); await task;
+  const restarted = create({ linkedSession: () => 'linked' });
+  assert.equal(restarted.state.queued(bot), ids.length);
+  await restarted.bridge.recoverMessages();
+  assert.deepEqual(restarted.prompts, ids);
+  assert.equal(restarted.state.queued(bot), 0);
+  assert.deepEqual(restarted.state.recoverable(bot).map(m => m.event.event_id), ['$active']);
+});
+
 test('a definitely unsent follow-up runs immediately when its predecessor fails', async t => {
   const ready = gate(), finish = gate(), prompts: string[] = [];
   const f = fixture(t).create({ steer: async () => false, run: async (_mode, prompt) => {

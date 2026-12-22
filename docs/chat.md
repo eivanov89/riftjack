@@ -194,7 +194,15 @@ Only reactions from an authorized conversation partner to that bot's text messag
 
 Claude steers updates from the active conversation into the running task when its CLI supports `--replay-user-messages`. Delivery is confirmed by the CLI echo; an in-flight tool call is not interrupted. Without replay support, messages run as queued follow-ups. An unconfirmed update is not resent automatically. See [Claude Code](claude.md#files-and-follow-up-messages).
 
-**Codex steering:** while a Codex bot is working, send another message in the same room/thread from the same Matrix account. The connector delivers it to the active task with Codex App Server's `turn/steer`; it does not cancel or restart the task. Text, images, files, and audio attachments can all accompany an update. You receive an acknowledgement after Codex accepts it. During startup, updates wait until the active turn is ready. If the task has already finished, the message runs as the next turn in the same conversation. At most 10 updates/follow-ups can await delivery at once; each text/caption is limited to 16,000 characters. Delivery is serialized, and duplicate Matrix events are ignored.
+**Codex steering:** while a Codex bot is working, send another message in the same room/thread from the same Matrix account. The connector delivers it to the active task with Codex App Server's `turn/steer` without restarting the task. Text, images, files, and audio attachments can all accompany an update. You receive an acknowledgement after Codex accepts it. During startup, updates wait until the active turn is ready. Each text or caption is limited to 16,000 characters. Delivery is serialized, and duplicate Matrix events are ignored.
+
+For Codex, Claude and Pi, the active task can hold up to ten pending updates
+and follow-ups. When those slots fill, Riftjack saves additional messages in
+the queue and starts a new turn automatically when the bot is free. Later
+messages in the same conversation stay behind those already queued. Adjacent
+messages from the same sender in the same room and thread can share a turn.
+Use `!status` to see how many are waiting. You can leave the bot running
+without sending another message.
 
 Messages from a different account, room, thread, or bot cannot steer the current task. Different bots can run in parallel, but each bot has only one active task. Codex and Claude bots queue other-room messages for separate turns. `!reset` requires an idle bot; `!cancel` stops the current task and discards pending follow-ups. The task timeout covers steering and any immediate follow-ups; sending updates does not reset it. If the backend declines a live update before delivery, the bridge queues it for the next turn. If a task times out or delivery is uncertain, its unfinished follow-ups remain available for manual retry.
 

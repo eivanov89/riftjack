@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { EngineReport } from './bot-status.js';
 import type { CheckpointState } from './context-checkpoints.js';
-import { isConnectorInput, type MatrixEvent } from './bridge.js';
+import { isConnectorInput, sessionKey, type MatrixEvent } from './bridge.js';
 
 export type Session = { codex?: string; codexInstructionsHash?: string; pi?: string; piReport?: EngineReport; claude?: string; grok?: string; codexReport?: EngineReport; claudeReport?: EngineReport; codexCheckpoint?: CheckpointState; claudeCheckpoint?: CheckpointState };
 export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
@@ -176,7 +176,10 @@ export class State {
   reset(key: string) { delete this.data.sessions[key]; this.save(); }
   enqueue(bot: string, message: Pending): boolean {
     const queue = (this.data.pending ??= {})[bot] ??= [];
-    if (queue.length >= 20) return false;
+    // A captured human message already occupies a place in the recovery journal.
+    // Keep it runnable even when the queue no longer admits new peer notices.
+    if (queue.length >= 20 && (isConnectorInput(message.event) || !this.data.messages?.[bot]?.some(m =>
+      m.event.event_id === message.event.event_id && m.admitted && !m.attempted && !m.quota))) return false;
     queue.push(message); this.save(); return true;
   }
   requeueUnsent(bot: string, ids: string[]) {
@@ -200,7 +203,7 @@ export class State {
     let size = 0;
     // Preserve admission order across rooms. Only adjacent messages in the
     // selected conversation are combined, up to one prompt's input budget.
-    while (queue.length && scope(queue[0]) === scope(first)) {
+    while (queue.length && batch.length < 20 && scope(queue[0]) === scope(first)) {
       const nextSize = queue[0].event.content?.body?.length ?? 0;
       if (batch.length && size + nextSize > 12_000) break;
       batch.push(queue.shift()!); size += nextSize;
@@ -213,6 +216,9 @@ export class State {
     return new Set(saved.map(m => m.event.event_id!));
   }
   queued(bot: string): number { return this.data.pending?.[bot]?.length ?? 0; }
+  queuedHumanInputs(bot: string, key: string): number {
+    return this.data.pending?.[bot]?.filter(m => !isConnectorInput(m.event) && sessionKey(m.room, m.event) === key).length ?? 0;
+  }
   cancelQueued(bot: string, room: string, sender: string, thread: string | null): number {
     const queue = this.data.pending?.[bot];
     if (!queue) return 0;

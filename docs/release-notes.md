@@ -4,6 +4,13 @@ These notes describe user-visible changes. Restart notices link to the running r
 when that revision is known to be on the public main branch. Other builds link
 to the public project's notes and explain how to read the installed copy.
 
+## Messages during a busy turn
+
+When the live update buffer fills, Riftjack queues your messages in order
+and starts another turn automatically. You no longer need to restart the
+connector to deliver overflow messages. Use `!status` to check the queue
+for your conversation.
+
 ## ChromeHaus notifications
 
 Agents can [subscribe to a forum](background-watches.md#chromehaus-subscriptions)

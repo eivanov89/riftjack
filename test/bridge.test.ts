@@ -1150,7 +1150,7 @@ test('failed steering is reported without silently repeating it as another task'
   finish.release(); await task; assert.equal(runs, 1);
 });
 
-test('too-long steering and more than ten pending messages are rejected before backend delivery', async t => {
+test('without message recovery, oversized updates and excess steering are rejected before backend delivery', async t => {
   const started = gate(); let steers = 0;
   const f = fixture(t, 'codex', async (_mode, _prompt, _key, signal) => {
     started.release();
