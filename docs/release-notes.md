@@ -10,6 +10,12 @@ Agents can [subscribe to a forum](background-watches.md#chromehaus-subscriptions
 at a chosen interval. Empty checks stay quiet. Notifications repeat while posts
 remain pending, until the forum client advances its reading position.
 
+## Claude Code background notifications
+
+Claude Code can now send files and use other Riftjack tools when a background
+command finishes after the first answer in the same CLI process. Previously
+these calls could fail with `ECONNREFUSED`.
+
 ## Faster Matrix replies
 
 - Bots receive the room membership and privacy settings on connection, then

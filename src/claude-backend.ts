@@ -148,10 +148,13 @@ type ClaudeInput = { closed: AbortSignal; write: (message: object) => boolean; e
 // keepOpen leaves stdin open after input so control responses and live updates
 // can be written; consume must call end(). started receives the input at once.
 function runClaude(config: Config, args: string[], signal: AbortSignal, consume: (line: string, stdin: ClaudeInput) => void, input?: string, keepOpen = false,
-  started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0], submittingInput?: () => void): Promise<{ code: number; diagnostic: string }> {
+  started?: (stdin: ClaudeInput) => void, allowedExitCodes: readonly number[] = [0],
+  lifecycle?: { submittingInput?: () => void; stopTools: () => void }): Promise<{ code: number; diagnostic: string }> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(config.claudePath, args, { cwd: config.workspace, env: claudeEnvironment(), stdio: 'pipe', detached: process.platform !== 'win32' });
+    // A descendant can keep stdout or stderr open long after the CLI exits.
+    if (lifecycle) child.once('exit', lifecycle.stopTools);
     const operation = args[0] === 'auth' ? 'auth' : args.includes('--help') ? 'help' : args[1] === '/usage' ? 'usage' : 'task';
     const diagnostic = new ClaudeDiagnostics(config.dataDir, operation, child.pid);
     let failure: unknown;
@@ -167,6 +170,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
     };
     const stop = () => {
       if (killTimer) return;
+      lifecycle?.stopTools();
       kill('SIGTERM');
       killTimer = setTimeout(() => kill('SIGKILL'), 2000);
       // A descendant can keep the pipes open after the CLI exits.
@@ -216,7 +220,7 @@ function runClaude(config: Config, args: string[], signal: AbortSignal, consume:
       else resolve({ code, diagnostic: diagnostic.hint() });
     });
     if (signal.aborted) return abort();
-    try { if (child.pid) submittingInput?.(); }
+    try { if (child.pid) lifecycle?.submittingInput?.(); }
     catch (error) { failure = error; stop(); return; }
     if (keepOpen) child.stdin.write(input ?? ''); else child.stdin.end(input);
     started?.(stdin);
@@ -484,19 +488,24 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     let web: Awaited<ReturnType<typeof startFetchMcp>> | undefined;
     let diagram: Awaited<ReturnType<typeof startDrawioMcp>> | undefined;
     let delivery: ReturnType<typeof attachmentDelivery> | undefined;
-    const turnLifetime = new AbortController();
+    // Claude may handle a background notification in this process after a
+    // successful result. It still needs MCP even though stdin is finished.
+    const toolLifetime = new AbortController();
+    const stopTools = () => toolLifetime.abort();
     const confirmationFailure = new AbortController();
     let tools: Awaited<ReturnType<typeof startBackendTools>> | undefined;
     // Ends the turn's input: no further updates, unconfirmed ones are reported.
-    const expireTurn = () => {
+    let inputFinished = false;
+    const expireInput = () => {
+      inputFinished = true;
       accepting = false; clearTimeout(grace);
-      unconfirmed(); close(); turnLifetime.abort();
+      unconfirmed(); close();
     };
-    const finish = () => { expireTurn(); stdinRef?.end(); };
+    const finish = () => { expireInput(); stdinRef?.end(); };
     try {
       stage('tool server startup');
       tools = await startBackendTools({ kind: 'claude', config, outbox, hooks, publish,
-        allowPublication: !!interact, signal: AbortSignal.any([signal, turnLifetime.signal]), beforeAttachments: () => progress });
+        allowPublication: !!interact, signal: AbortSignal.any([signal, toolLifetime.signal]), beforeAttachments: () => progress });
       ({ releaseNotes, detached, confirmation, github, background, web, publication, diagram, rooms, delivery, media } = tools);
       stage('CLI startup (before first protocol message)');
       const args = claudeArguments(config, savedSession, interactive,
@@ -566,7 +575,7 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
         return;
       }
       if (message.type === 'control_request') {
-        if (turnLifetime.signal.aborted || (interactive && stdin.closed.aborted)) return;
+        if (inputFinished || (interactive && stdin.closed.aborted)) return;
         sendProgress(pendingProgress);
         pendingProgress = '';
         if (!interactive) throw new PublicError('Claude requested interactive permission. Configure its permissions on the host; the connector does not bypass approval checks.');
@@ -649,11 +658,12 @@ export function createClaudeBackend(configuration: Config | (() => Config), stat
     }, input, interactive || replay, stdin => {
       stdinRef = stdin;
       stdin.closed.addEventListener('abort', close, { once: true });
-    }, [0], hooks?.submittingInput);
+    }, [0], { submittingInput: hooks?.submittingInput, stopTools });
     } finally {
       // Once the CLI exits, expire input and confirmations before Matrix delivery can block.
       if (live.get(key) === steerHere) live.delete(key);
-      expireTurn();
+      expireInput();
+      stopTools();
       await compactions.close(); await tools?.close(); await progress.catch(() => {});
       await checkpointSender?.settled();
     }

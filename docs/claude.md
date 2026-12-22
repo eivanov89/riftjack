@@ -51,6 +51,12 @@ Send the example request in a Matrix thread, keeping the value out of the messag
 
 ## Files and follow-up messages
 
+When Claude Code handles a background notification after its first result,
+it can still use the task’s MCP tools, including `send_attachments` and
+`background_tasks`. The same conversation and permissions apply. Closing
+stdin ends interactive CLI approvals. The [MCP connections](operation-lifetimes.md)
+close when the CLI exits or the task is stopped.
+
 Claude supports encrypted images, files and audio, `!reset`, `!cancel`, and owner-only `!restart`. Riftjack sends PNG, JPEG, GIF and WebP images up to 5 MiB each as inline image inputs. For larger images within `MAX_MEDIA_BYTES`, Claude receives the original file's local path, size and media type. The attachment metadata marks these images with `"delivery":"local_file"`. This also applies to updates during a running task. The caption and other images keep their usual order.
 
 Documents and audio are also available as local files. Optional [local audio transcription](audio-transcription.md) adds transcript metadata and is disabled by default. Results use the same outbox manifest as Codex.

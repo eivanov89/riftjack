@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startAttachmentMcp } from '../../src/attachment-mcp.js';
 import { attachmentDelivery } from '../../src/attachment-delivery.js';
+import { DeliveryReceipts } from '../../src/delivery-receipts.js';
 import { Bridge, type MatrixEvent } from '../../src/bridge.js';
 import { createBackend } from '../../src/backends.js';
 import { loadConfig } from '../../src/config.js';
@@ -154,6 +155,76 @@ require('node:readline').createInterface({input:process.stdin}).on('line',async 
   assert.equal(connections.length, 3);
   assert.notEqual(connections[0].headers.Authorization, connections[1].headers.Authorization);
   for (const connection of connections) await assert.rejects(post(connection, 10));
+});
+
+test('Claude can use attachments and background tasks after its first result until the CLI exits', async t => {
+  const root = fixture(t), cli = join(root, 'background.cjs');
+  writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('node:fs'), args = process.argv.slice(2);
+const send = message => console.log(JSON.stringify({ session_id: 'example', ...message }));
+// Hold stderr open while checking that MCP closes independently of pipe EOF.
+if (args[0] === 'drain') {
+  async function check() {
+    const deadline = Date.now() + 3000;
+    do {
+      try { await fetch(args[1], { headers: { Connection: 'close' } }); }
+      catch (error) { if (error.cause?.code === 'ECONNREFUSED') return 'closed'; }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    } while (Date.now() < deadline);
+    return 'still listening';
+  }
+  check().then(status => fs.writeFileSync(__filename + '.status', status));
+  return;
+}
+if (args.includes('--help')) { console.log(${JSON.stringify(claudeHelp + ' --replay-user-messages')}); process.exit(); }
+if (args[0] === 'auth') { send({ loggedIn: true, authMethod: 'claude.ai' }); process.exit(); }
+const servers = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers;
+async function call(server, name, input) {
+  const response = await fetch(server.url, {
+    method: 'POST', headers: { ...server.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: input } }),
+  });
+  const { result } = await response.json();
+  return result.isError ? 'error' : 'ok';
+}
+process.stdin.once('data', () => {
+  send({ type: 'system', subtype: 'init' });
+  send({ type: 'result', subtype: 'success', result: 'Started' });
+});
+// Replay keeps stdin open until Riftjack has processed the first result.
+process.stdin.once('end', async () => {
+  send({ type: 'system', subtype: 'task_notification' });
+  const prompt = args[args.indexOf('--append-system-prompt') + 1];
+  const outbox = JSON.parse(prompt.match(/outbox: ("[^\\n]+?")\\. It is/)[1]);
+  fs.writeFileSync(require('node:path').join(outbox, 'report.txt'), 'ready');
+  const files = servers.riftjack_attachments, tasks = servers.riftjack_tasks;
+  const results = await Promise.all([
+    call(files, 'send_attachments', { id: 'report', files: [{ path: 'report.txt' }] }),
+    call(tasks, 'background_tasks', { action: 'list' }),
+  ].map(p => p.catch(error => error.cause?.code ?? error.name)));
+  send({ type: 'result', subtype: 'success', result: results.join(' ') });
+  if (results.every(result => result === 'ok')) {
+    require('node:child_process').spawn(process.execPath, [__filename, 'drain', files.url],
+      { stdio: ['ignore', 'ignore', 'inherit'] }).unref();
+  }
+});
+`, { mode: 0o700 });
+  const config = loadConfig({ MATRIX_HOMESERVER: 'https://matrix.test', MATRIX_OWNER_ID: '@alice:test', RIFTJACK_WORKSPACE: root, CLAUDE_PATH: cli });
+  const backend = createBackend(config, new State(join(root, 'state.json')));
+  const receipts = new DeliveryReceipts(join(root, 'deliveries.json')).scoped({
+    room: '!room:test', sender: '@alice:test', key: 'example', session: 'example',
+  }, 'attachments');
+  const sent: string[] = [], requests: unknown[] = [];
+  const reply = await backend('claude', 'Prepare a report.', 'example', AbortSignal.timeout(10_000), '@alice:test', [], undefined, undefined, {
+    deliveryReceipts: async () => receipts,
+    sendAttachments: async files => { sent.push(readFileSync(files[0].path, 'utf8')); },
+    background: async input => { requests.push(input); return '[]'; },
+  });
+  assert.equal(reply, 'Started\n\nok ok');
+  assert.deepEqual(sent, ['ready']);
+  assert.equal(JSON.parse(receipts.read('report')).status, 'sent');
+  assert.deepEqual(requests, [{ action: 'list' }]);
+  assert.equal(readFileSync(cli + '.status', 'utf8'), 'closed');
 });
 
 test('the attachment tool returns a correctable missing path without exposing the host directory', async t => {

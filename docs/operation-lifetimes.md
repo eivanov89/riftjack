@@ -1,8 +1,13 @@
 # Operation lifetimes
 
-Closing a model turn closes its MCP connections. That should cancel work which
-only has meaning inside that turn, but it must not silently discard an admitted
-publication or the result of an independently running task.
+Riftjack closes the task's MCP connections when the backend finishes or the
+task is cancelled. This cancels work scoped to the task. Admitted publications
+and independently running tasks keep their own lifetimes.
+
+Claude Code can return a result and then handle a background notification in
+the same process. The task's MCP tools remain available until the CLI exits,
+even after Riftjack closes stdin. A descendant holding stdout or stderr open
+can delay the final reply without keeping the tools available.
 
 ## Publication
 
